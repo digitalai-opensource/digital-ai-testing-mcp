@@ -1,0 +1,30 @@
+version: 2
+
+updates:
+
+  # npm — watches package.json for dependency updates
+  - package-ecosystem: "npm"
+    directory: "/"             # where package.json lives (repo root)
+    schedule:
+      interval: "weekly"       # opens PRs every Monday
+    open-pull-requests-limit: 5 # max open PRs at once to avoid noise
+    ignore:
+      # typescript-eslint does not support TS 7.x yet ("typescript-eslint does not
+      # support TS 7.0"), so `npm run lint` fails. Remove once it ships TS 7 support.
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
+    labels: []                 # no labels — nothing filters or automates on them
+
+  # Docker — watches FROM lines in the Dockerfile
+  - package-ecosystem: "docker"
+    directory: "/"             # where the Dockerfile lives
+    schedule:
+      interval: "weekly"
+    labels: []
+
+  # GitHub Actions — watches uses: lines in all workflow files
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    labels: []

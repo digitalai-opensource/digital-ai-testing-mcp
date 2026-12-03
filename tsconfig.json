@@ -1,0 +1,17 @@
+{
+  // Editor / type-check config: covers src AND tests so VS Code resolves Node types in test files.
+  // Emitting builds use tsconfig.build.json (src only, rootDir ./src).
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "types": ["node"],
+    "noEmit": true
+  },
+  "include": ["src/**/*", "tests/**/*"],
+  "exclude": ["node_modules", "dist"]
+}
