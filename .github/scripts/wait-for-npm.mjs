@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Waits until a just-published version can really be installed, so the release can move `latest`/`next` to it only
 // then. The registry lists a new version minutes before its tarball can be downloaded; a channel moved at publish time
-// sent every `npx …@latest` in that gap to a 404 for several minutes.
+// would send `npx …@latest` in that gap to a 404.
 //
 // Two phases:
 //   1. The version document and the tarball, both with a cache-busting query: the origin has the file. These requests

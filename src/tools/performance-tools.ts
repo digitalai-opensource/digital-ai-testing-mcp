@@ -51,7 +51,7 @@ const METRIC_LABEL: Record<string, string> = {
 
 
 // Force speedIndex to be present and first so it always anchors outlier exclusion
-// and delta ranking. Returns the normalized list and whether it was adjusted (v42 FP2).
+// and delta ranking. Returns the normalized list and whether it was adjusted.
 function normalizeMetrics(requested: string[] | undefined): { metrics: PerfMetric[]; adjusted: boolean } {
   const base = (requested && requested.length ? [...requested] : ['speedIndex']) as PerfMetric[];
   if (base[0] === 'speedIndex') return { metrics: base, adjusted: false };
@@ -288,16 +288,16 @@ export function registerPerformanceTools(server: McpServer): void {
     'throttling profile ("3G-average", "wifi", …) when constrained network conditions ARE what you want to measure. ' +
     'WORKFLOW for a comparison sample series: per comparison point, repeat [start → run the SAME verified flow → end] ' +
     'N times. The flow MUST be verified first (real selectors from get_element_tree — never fabricated), or every ' +
-    'sample is garbage. ' +
+    'sample is unusable. ' +
     'PRE-REQUISITE: the NV server for the device\'s region must be ONLINE and tunnel-connected — verify with ' +
-    'list_nv_servers(region=<device region>) BEFORE starting, or the transaction silently records nothing. ' +
+    'list_nv_servers(region=<device region>) BEFORE starting, or no transaction is recorded (and no error is shown). ' +
     'CAVEATS: (1) a THROTTLING profile activates NV shaping immediately — an app doing background network on the ' +
     'measured screen may ANR; keep the window tight. "Monitor" is pass-through and carries no such risk. ' +
     '(2) The recorded transaction appears in the reporter ~1 minute AFTER end (not instantly) — wait, then read it ' +
     'with list_transactions(transactionName, deviceName, startDate) → get_transaction. ' +
     '(3) networkProfile must exist on the NV server ("Monitor" is broadly guaranteed; others are deployment-specific; "NONE" = no profile). ' +
     '(4) A transaction is capped at 5 minutes and cancelled when the session quits; no HAR is recorded while NV tunneling is on. ' +
-    '(5) A report that holds a transaction cannot be deleted afterwards (platform 400) — stop_inspection_session reports that and the record stays. ' +
+    '(5) A report that holds a transaction cannot be deleted afterwards — stop_inspection_session reports that and the record stays. ' +
     'Pass forApplication to sample one app instead of the whole device. ' +
     'All access levels — project keys see only their own project\'s transactions.',
     {
@@ -305,7 +305,7 @@ export function registerPerformanceTools(server: McpServer): void {
       action: z.enum(['start', 'end']).describe('"start" begins measurement (needs networkProfile); "end" finalizes it (needs transactionName).'),
       networkProfile: z.string().optional().describe('NV network profile for action:"start". Use "Monitor" to observe without throttling (default choice); "3G-average"/"wifi" apply network conditions. Required to start; must exist on the NV server.'),
       transactionName: z.string().optional().describe('Name for action:"end", e.g. "Login". This is how you find the record afterward via list_transactions.'),
-      forApplication: z.string().optional().describe('For action:"start": sample CPU/memory/battery for THIS app only (Android package / iOS bundle id) instead of the whole device — seetest:client.startPerformanceTransactionForApplication. The start takes ~18 s (the platform attaches to the process). Omit for the device-wide transaction.'),
+      forApplication: z.string().optional().describe('For action:"start": sample CPU/memory/battery for THIS app only (Android package / iOS bundle id) instead of the whole device. The start takes longer, about 20 seconds. Omit for the device-wide transaction.'),
     },
     async (args) => {
       try {

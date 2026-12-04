@@ -114,7 +114,7 @@ const isObject = (v: unknown): v is Loose => !!v && typeof v === 'object' && !Ar
 /**
  * Read a report spec the way a careful reader would, so a near miss costs a note and not a second call.
  *
- * A refused spec is expensive: the agent sends the WHOLE outline again (seen in Claude Desktop: a valid KPI
+ * A refused spec is expensive: the agent sends the WHOLE outline again (for example, a valid KPI
  * block with one extra key "kpis" was refused, and the report came a full retype later). So:
  *  - a habitual field name is read as the field the block takes (kpis → items, labels → categories, data → values);
  *  - a key the spec does not know is left out and NAMED in the answer, never dropped silently;
@@ -198,10 +198,11 @@ export function specWarnings(spec: ReportSpec): string[] {
 
 // ── Delivery ──────────────────────────────────────────────────────────────────────────────────────────────────────
 // The report goes BACK TO THE AGENT, which saves it where the conversation keeps its files (Claude Desktop: Outputs).
-// Where a finished report goes. Never a personal folder on its own, and never an opened browser. Allowed: a path the user names
+// Where a finished report goes. Never a personal folder on its own (no uninvited writes to the user's
+// Documents, and no browser opened on its own). Allowed: a path the user names
 // (outputPath), a folder they configured (MCP_REPORT_DIR), a folder their client shares with the conversation (MCP roots),
 // and the system temp folder. The agent saving the attached HTML costs about the file size in output tokens (Claude
-// Desktop retyped a 28 KB report in ~1-1.5 min), so the answer leads with a path whenever one exists.
+// Desktop retypes it, which takes a minute or more), so the answer leads with a path whenever one exists.
 //   1. outputPath / MCP_REPORT_DIR / a shared folder → written there; the agent only names it (no attachment).
 //   2. otherwise, local install → temp folder + one copy command, plus the attachment for an agent whose shell cannot
 //      reach this machine (Claude Desktop's sandbox).
@@ -220,16 +221,16 @@ let localClient: () => boolean = () => false;
 /**
  * index.ts: whether the connected client works on this machine (it shares workspace folders, or is a coding agent).
  * Such a client reaches a saved report by its path, so the steps for a sandboxed agent are left out of its answers:
- * in a coding agent every report answer carried about seven lines to read and discard.
+ * in a coding agent every report answer would otherwise carry about seven lines to read and discard.
  */
 export function setLocalClientProvider(fn: (() => boolean) | null): void { localClient = fn ?? (() => false); }
-const isLocalClient = (): boolean => { try { return localClient(); } catch { return false; } };
+export const isLocalClient = (): boolean => { try { return localClient(); } catch { return false; } };
 
 export const SHARED_REPORT_SUBFOLDER = 'digital-ai-reports';
 export const reportTempDir = () => join(tmpdir(), 'digital-ai-testing-reports');
 const TEMP_KEEP_MS = 24 * 3_600_000;
 
-type Placement = { kind: 'configured' | 'shared' | 'temp'; dir: string; source?: 'env' | 'setup' } | { kind: 'none' };
+type Placement = { kind: 'configured' | 'shared' | 'temp'; dir: string; source?: 'env' | 'data-dir' | 'setup' } | { kind: 'none' };
 
 async function reportFolder(): Promise<Placement> {
   const configured = configuredReportFolder();
@@ -416,7 +417,7 @@ export async function deliver(file: ReportFile, extra: string[] = [], opts: { at
   const { place, path, writeError } = await writeToReportFolder(file);
   if (path && (place.kind === 'configured' || place.kind === 'shared')) {
     const where = place.kind === 'shared' ? 'the folder shared with this conversation'
-      : place.source === 'setup' ? 'the report folder set with setup' : 'the folder set for reports (MCP_REPORT_DIR)';
+      : place.source === 'setup' ? 'the report folder set with setup' : place.source === 'data-dir' ? 'the reports folder of the data folder (MCP_DATA_DIR)' : 'the folder set for reports (MCP_REPORT_DIR)';
     metaPath = path;
     if (viewActive()) return inline(`It is also saved at ${path} (${where}).`);
     // A client that shares its workspace, or any other client on this machine, opens the file by its path.
@@ -426,7 +427,7 @@ export async function deliver(file: ReportFile, extra: string[] = [], opts: { at
     }
     // A configured folder is a path on the user's machine; an agent in a sandbox (Claude Desktop) sees it only as a folder
     // added to the conversation, under another path. Asked to judge whether it "can reach" the path, it skipped the copy
-    // (seen live: saved, no link, although the folder was added). One command decides instead: it looks for the file by name.
+    // even when the folder was added. One command decides instead: it looks for the file by name.
     return said([`✅ Report saved: ${path} (${kb} KB, one self-contained HTML file that works offline), in ${where}.`,
       'It is already saved: do not re-create or paste it.',
       'NEXT STEP, before you answer, if you work in a sandbox with an outputs folder (Claude Desktop): run this ONE command as it ' +
@@ -556,11 +557,11 @@ function comparisonSidesError(sides?: PerformanceSideSpec[]): string | null {
 interface RunCtx { signal?: AbortSignal; progress?: (text: string) => void; timeoutMs?: number; prefetched?: ReservationRow[] }
 
 const defaultDays = (r: Recipe) => (r === 'usage-summary' || r === 'test-trend' || r === 'performance-overview' ? 90 : r === 'test-breakdown' || r === 'device-coverage' || r === 'device-utilization' ? 30 : 7);
-/** test-reliability reads counts per test NAME for two periods: 30 days of a busy project is 60,000 names and 10 MB. */
+/** test-reliability reads counts per test NAME for two periods: a month of a busy project can hold tens of thousands of names. */
 const RELIABILITY_MAX_DAYS = 31;
 /**
- * license-usage reads one row per session, row by row: 3 days 31,011 sessions in 6.9 s, 7 days 50,435 in 10.5 s;
- * 30 days 172,916 sessions, 48 MB. A month is what people ask for ("the last 30 days").
+ * license-usage reads one row per session, row by row, so a long range is a large download.
+ * A month is what people ask for ("the last 30 days").
  */
 const LICENSE_MAX_DAYS = 31;
 const BREAKDOWN_KEYS_HELP = 'groupBy takes one or two of: platform, device, model, "os version", manufacturer, framework, browser, "browser version", ' +
@@ -572,7 +573,7 @@ const WHERE_RECIPES: Recipe[] = ['test-breakdown', 'test-trend', 'test-reliabili
 const keyOf = (k: string, asWritten?: boolean) => (asWritten ? k.trim() : reportKey(k));
 const whereFilter = (where?: Record<string, string>, asWritten?: boolean) => (where && Object.keys(where).length ? Object.fromEntries(Object.entries(where).map(([k, v]) => [keyOf(k, asWritten), v])) : undefined);
 
-/** Runs `fn` over `items`, at most `limit` at a time, keeping their order. The reporter barely overlaps parallel requests. */
+/** Runs `fn` over `items`, at most `limit` at a time, keeping their order, so the reporter gets a bounded number of requests at once. */
 async function inWaves<T, R>(items: T[], limit: number, fn: (x: T) => Promise<R>, signal?: AbortSignal): Promise<R[]> {
   const out: R[] = new Array(items.length);
   let next = 0;
@@ -626,7 +627,7 @@ async function runRecipeUnscoped(recipe: Recipe, o: RecipeOpts, ctx: RunCtx = {}
       const cur = all.filter((r) => Date.parse(r.start_time) >= from);
       const prev = compare ? all.filter((r) => Date.parse(r.start_time) < from) : null;
       // Newest first: once a run older than the window was read, the window itself is complete and only the comparison
-      // period was cut. Saying "the range is incomplete" then was wrong (7 days of 7,000 runs + compare, limit 10,000).
+      // period was cut, so the window is not reported as incomplete.
       const windowCapped = capped && !(sorted && prev != null && prev.length > 0);
       const minId = minTestId(cur);
       ctx.progress?.('counting by platform and device');
@@ -718,7 +719,7 @@ async function runRecipeUnscoped(recipe: Recipe, o: RecipeOpts, ctx: RunCtx = {}
       return buildDeviceCoverage({ devices, byDevice, byVersion, from: start, to: now, days, projectName: o.projectName ?? own });
     }
     case 'license-usage': {
-      if (days > LICENSE_MAX_DAYS) throw new Error(`license-usage reads every session of the range (about 6,000 a day on a busy instance) and takes up to ${LICENSE_MAX_DAYS} days. For a longer range use usage-summary (hours), or run it month by month.`);
+      if (days > LICENSE_MAX_DAYS) throw new Error(`license-usage reads every session of the range and takes up to ${LICENSE_MAX_DAYS} days. For a longer range use usage-summary (hours), or run it month by month.`);
       if (o.projectName) throw new Error('license-usage covers every project: licenses are shared by the whole instance. Leave projectName out; the report has a table by project.');
       const endDay = isoDay(now), startDay = isoDay(addDays(now, -(days - 1)));
       ctx.progress?.('reading the license usage report');
@@ -740,7 +741,7 @@ async function runRecipeUnscoped(recipe: Recipe, o: RecipeOpts, ctx: RunCtx = {}
       return buildDeviceUtilization({ usage, devices, from: Date.parse(`${startDay}T00:00:00Z`), to: Date.parse(`${endDay}T23:59:59Z`), days, projectName: project?.name });
     }
     case 'performance-overview': {
-      // The list is one call for everything the key sees (no server-side filter exists); the range is cut here.
+      // The list is one call for everything the key sees; the range is cut here.
       ctx.progress?.('reading the performance transactions');
       const all = (await listTransactions()).filter((t) => !o.projectName || (t.projectName ?? '').toLowerCase() === o.projectName.toLowerCase());
       const start = o.allDates ? null : dayStart(addDays(now, -(days - 1)));
@@ -776,9 +777,9 @@ async function runRecipeUnscoped(recipe: Recipe, o: RecipeOpts, ctx: RunCtx = {}
       const recentDays = Math.min(o.recentDays ?? 30, days);
       const endDay = isoDay(now), startDay = isoDay(addDays(now, -(days - 1)));
       if (!o.projectName) {
-        // Every project: the aggregated reports (small files for any range). All projects:
-        // Devices Usage 30 days 11 s, 180 days 18 s; Users Usage 30 days 17 s, 180 days over 30 s (the three together
-        // took 56-60 s, at the limit a client gives a tool call). So the per-user report is asked for only up to
+        // Every project: the aggregated reports (small files for any range). The per-user report of every project takes
+        // longest and grows with the range (the three together can approach the time a client gives a tool call).
+        // So the per-user report is asked for only up to
         // OVERVIEW_USERS_MAX_DAYS, and neither extra is worth a failed report.
         const cap = { signal: ctx.signal, timeoutMs: ctx.timeoutMs ?? OVERVIEW_TIMEOUT_MS };
         const withUsers = days <= OVERVIEW_USERS_MAX_DAYS;
@@ -792,7 +793,7 @@ async function runRecipeUnscoped(recipe: Recipe, o: RecipeOpts, ctx: RunCtx = {}
         if (ctx.signal?.aborted) throw new Error('cancelled');
         return buildUsageOverview({ devices, recentDevices, users, from: Date.parse(`${startDay}T00:00:00Z`), to: Date.parse(`${endDay}T23:59:59Z`), recentDays,
           usersNote: users ? undefined : withUsers ? 'The per-user report did not arrive in time, so users are not shown.'
-            : `Users are not shown: over more than ${OVERVIEW_USERS_MAX_DAYS} days the per-user report of every project takes about a minute to build. Ask for ${OVERVIEW_USERS_MAX_DAYS} days or less, or name one project.` });
+            : `Users are not shown: users are shown for ranges of up to ${OVERVIEW_USERS_MAX_DAYS} days across every project. Ask for ${OVERVIEW_USERS_MAX_DAYS} days or less, or name one project.` });
       }
       const project = await cloudProjectId(o.projectName);
       const rows = ctx.prefetched ?? (await reservationRows(project.id, startDay, endDay, {
@@ -810,23 +811,22 @@ async function estimateRecipe(recipe: Recipe, o: RecipeOpts): Promise<WorkEstima
   const now = Date.now();
   const days = o.days ?? defaultDays(recipe);
   const windowMs = now - addDays(now, -(days - 1));
-  // Counts for every reporter project: 85 projects in about 12 s; one project is a single call.
+  // Counts for every reporter project, project by project; one project is a single call.
   if (recipe === 'test-inventory') return { ms: o.projectName ? 8_000 : INVENTORY_ESTIMATE_MS, basis: 'the platform\'s own counts, project by project' };
-  // Counts for a window: about 1 s to find its first run, then one grouped call (7 s for 230,000 runs).
+  // Counts for a window: about 1 s to find its first run, then one grouped call.
   if (recipe === 'test-breakdown') return { ms: 12_000, basis: 'the platform\'s own counts for the range' };
-  // Local periods: one shared id search for up to ~32 boundaries, then one count each (7 days 6.6 s,
-  // 30 days 11.4 s, 365 days 11.5 s).
+  // Local periods: one shared id search for up to ~32 boundaries, then one count each.
   if (recipe === 'test-trend') return { ms: 15_000, basis: 'the platform\'s own counts per local day, week or month' };
-  // Two id searches (3-4 s each, in parallel) and two counts by test name (2-4 s each for 7 to 30 days).
+  // Two id searches (in parallel) and two counts by test name.
   if (recipe === 'test-reliability') return { ms: 12_000 + Math.min(days, RELIABILITY_MAX_DAYS) * 300, basis: 'the platform\'s own counts per test for two periods' };
   if (recipe === 'performance-overview' || recipe === 'performance-comparison') return { ms: 5_000, basis: 'one list of the performance transactions' };
   if (recipe === 'release-readiness') return { ms: 14_000 + Math.min(days, RELIABILITY_MAX_DAYS) * 300, basis: 'the platform\'s own counts per test, platform and classification' };
-  if (recipe === 'license-usage') return { ms: 7_000 + Math.min(days, LICENSE_MAX_DAYS) * 600, basis: 'a session-by-session usage report of about 2 MB a day' };
+  if (recipe === 'license-usage') return { ms: 7_000 + Math.min(days, LICENSE_MAX_DAYS) * 600, basis: 'a session-by-session usage report' };
   if (recipe === 'device-coverage') return { ms: 15_000, basis: 'the platform\'s own counts per device and the device list' };
-  // Devices Usage, every project: 30 days 11 s, 180 days 18 s.
+  // Devices Usage, every project: grows slowly with the range.
   if (recipe === 'device-utilization') return { ms: 14_000 + days * 30, basis: 'the aggregated device usage report' };
   if (recipe === 'usage-summary') {
-    // Every project: small aggregated reports, 11-18 s each.
+    // Every project: small aggregated reports.
     if (!o.projectName) return { ms: OVERVIEW_ESTIMATE_MS, basis: 'the aggregated usage reports of every project' };
     const project = await cloudProjectId(o.projectName);
     return estimateUsageRecipe(project.id, isoDay(addDays(now, -(days - 1))), isoDay(now));
@@ -1091,7 +1091,7 @@ async function createHandler({ recipe, days, recentDays, projectName, passRateGo
 
 // One entry point per recipe, named the way people ask. Claude Desktop does NOT pass this server's instructions to the
 // agent, and in tasks that load tools on demand the agent picks from tool NAMES alone: asked for a "test summary report",
-// it chose get_daily_execution_trend + summarize_test_failures over create_report twice.
+// it chose get_daily_execution_trend + summarize_test_failures over create_report.
 const RECIPE_TOOLS: Array<{ name: string; recipe: Recipe; description: string; keys: Array<keyof typeof createShape> }> = [
   { name: 'create_test_summary_report', recipe: 'test-summary', keys: ['days', 'projectName', 'passRateGoal', 'compare', 'maxRecords', 'background', 'title', 'outputPath'],
     description: 'Test summary report (test execution summary, pass rate report, test report) as a finished Digital.ai-branded HTML report in one call: ' +
@@ -1110,7 +1110,7 @@ const RECIPE_TOOLS: Array<{ name: string; recipe: Recipe; description: string; k
   { name: 'create_test_inventory_report', recipe: 'test-inventory', keys: ['projectName', 'title', 'outputPath'],
     description: 'Test report inventory (all-time report counts, how many test reports exist, reports by project or by user, report storage) as a ' +
       'finished Digital.ai-branded HTML report in ONE call of about 20 seconds: every test report on the instance, all dates, by project, user ' +
-      'and status, with storage per project. The platform\'s own counts: millions of reports, nothing sampled. Use it instead of paging ' +
+      'and status, with storage per project. The platform\'s own counts, nothing sampled. Use it instead of paging ' +
       'list_test_reports or calling get_grouped_test_reports per project.' },
   { name: 'create_test_breakdown_report', recipe: 'test-breakdown', keys: ['groupBy', 'days', 'allDates', 'projectName', 'passRateGoal', 'where', 'exactCase', 'keysAsWritten', 'title', 'outputPath'],
     description: 'Test results broken down by one or two keys (results by platform, Android vs iOS, pass rate per device, model, OS version, ' +
@@ -1141,7 +1141,7 @@ const RECIPE_TOOLS: Array<{ name: string; recipe: Recipe; description: string; k
     description: 'License usage report (license utilization, peak concurrency, concurrent sessions, are we near our license limit, do we need more ' +
       'licenses, automated versus manual use) as a finished Digital.ai-branded HTML report: the peak number of sessions open at once per license ' +
       'type against the licensed number, peaks per day, session types, busiest hours, use by project. Exact peaks. Every project. Cloud Admin. ' +
-      'days default 7, up to 31 (about 10 s for 7 days, 25 s for 30).' },
+      'days default 7, up to 31 (a longer range takes longer).' },
   { name: 'create_performance_overview_report', recipe: 'performance-overview', keys: ['days', 'allDates', 'projectName', 'title', 'outputPath'],
     description: 'Performance overview report (performance transactions, Speed Index, app performance summary, slowest transactions, performance ' +
       'by app version or network profile) as a finished Digital.ai-branded HTML report in one call: median Speed Index, duration, CPU and ' +

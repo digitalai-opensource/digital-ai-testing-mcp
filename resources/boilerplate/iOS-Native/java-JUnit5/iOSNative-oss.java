@@ -21,8 +21,8 @@ public class LocaliOSTest {
         options.setCapability("digitalai:testName", "[Enter Test Name here]");
         options.setCapability("digitalai:accessKey", "[Enter Your Access key here]");
         options.setCapability("digitalai:deviceQuery", "@os='ios' and @category='[Enter PHONE/TABLET here]'");
-        options.setApp("cloud:com.experitest.ExperiBank");
-        options.setBundleId("com.experitest.ExperiBank");
+        options.setApp("[APP_CLOUD_REF]");
+        options.setBundleId("[BUNDLE_ID]");
         driver = new IOSDriver(URI.create("[Enter Instance here]/wd/hub").toURL(), options);
     }
 
@@ -33,19 +33,21 @@ public class LocaliOSTest {
     }
 
     @Test
-    public void quickStartiOSNativeDemo() {
+    public void [TEST_METHOD]() {
         // [BEGIN_DEMO_STEPS]
-        find(AppiumBy.accessibilityId("usernameTextField")).sendKeys("company");
-        find(AppiumBy.accessibilityId("passwordTextField")).sendKeys("company");
-        find(AppiumBy.accessibilityId("loginButton")).click();
-        find(AppiumBy.accessibilityId("makePaymentButton")).click();
-        find(AppiumBy.accessibilityId("phoneTextField")).sendKeys("0501234567");
-        find(AppiumBy.accessibilityId("nameTextField")).sendKeys("John Snow");
-        find(AppiumBy.accessibilityId("amountTextField")).sendKeys("50");
-        find(AppiumBy.accessibilityId("countryButton")).click();
-        find(AppiumBy.accessibilityId("Switzerland")).click();
-        find(AppiumBy.accessibilityId("sendPaymentButton")).click();
-        find(AppiumBy.accessibilityId("Yes")).click();
+        // Use case: log in to the ExperiBank sample app and send a payment to Switzerland.
+        // Expected outcome: the payment is confirmed and the app is back on its home screen.
+        find(AppiumBy.accessibilityId("usernameTextField")).sendKeys("company");  // Enter the user name -> expect: the field holds it
+        find(AppiumBy.accessibilityId("passwordTextField")).sendKeys("company");  // Enter the password (the report records typed text: use a test-only account) -> expect: the field holds it
+        find(AppiumBy.accessibilityId("loginButton")).click();  // Log in -> expect: the home screen with Make Payment
+        find(AppiumBy.accessibilityId("makePaymentButton")).click();  // Open Make Payment -> expect: the payment form
+        find(AppiumBy.accessibilityId("phoneTextField")).sendKeys("0501234567");  // Enter the phone number -> expect: the field holds it
+        find(AppiumBy.accessibilityId("nameTextField")).sendKeys("John Snow");  // Enter the payee name -> expect: the field holds it
+        find(AppiumBy.accessibilityId("amountTextField")).sendKeys("50");  // Enter the amount -> expect: the field holds it
+        find(AppiumBy.accessibilityId("countryButton")).click();  // Open the country list -> expect: the list of countries
+        find(AppiumBy.accessibilityId("Switzerland")).click();  // Pick Switzerland -> expect: the form shows Switzerland
+        find(AppiumBy.accessibilityId("sendPaymentButton")).click();  // Send the payment -> expect: a confirmation dialog
+        find(AppiumBy.accessibilityId("Yes")).click();  // Confirm the payment -> expect: back on the home screen
         // [END_DEMO_STEPS]
     }
 

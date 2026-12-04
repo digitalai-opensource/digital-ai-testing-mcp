@@ -172,7 +172,7 @@ export function formatApplicationList(apps: Application[]): string {
   const androidApps = apps.filter((a) => a.osType === 'ANDROID');
 
   const formatApp = (a: Application): string => {
-    const uploaded = a.createdAtFormatted || new Date(a.createdAt).toISOString().split('T')[0];
+    const uploaded = appUploadedAt(a);
     const unique = a.uniqueName ? ` | Unique: ${a.uniqueName}` : '';
     const identifier = a.osType === 'IOS' ? a.bundleIdentifier : a.packageName;
     const ident = identifier ? ` | ${identifier}` : '';
@@ -266,7 +266,7 @@ export function formatRepositoryFileList(files: RepositoryFile[]): string {
 
 export function formatTestReport(report: TestReport): string {
   const statusEmoji = report.status === 'Passed' ? '✅' : report.status === 'Failed' ? '❌' : '⚠️';
-  const durationSec = report.duration != null ? (report.duration / 1000).toFixed(1) : 'n/a';
+  const durationSec = report.duration != null ? fmtTestDurationSec(report.duration, 's') : 'n/a';
   const started = new Date(report.start_time).toLocaleString('en-US', {
     month: 'short', day: 'numeric', year: 'numeric',
     hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
@@ -275,7 +275,7 @@ export function formatTestReport(report: TestReport): string {
   const lines: string[] = [
     `${statusEmoji} ${report.name}`,
     `   UUID: ${report.uuid} | ID: ${report.test_id}`,
-    `   Status: ${report.status} | Duration: ${durationSec}s | Started: ${started}`,
+    `   Status: ${report.status} | Duration: ${durationSec} | Started: ${started}`,
   ];
 
   if (report.projectName || report.devicePool) {
@@ -340,7 +340,7 @@ export function formatFailureSummary(s: FailureSummary): string {
 
 /**
  * list_test_reports fields: "compact" — the six columns callers actually use plus the requested keys. A full record is
- * ~475 characters (a limit-40 call was 19 KB); compact drops the built-in columns that
+ * ~475 characters (a limit-40 call is about 19 KB); compact drops the built-in columns that
  * repeat on every record (has_attachment, create_time, success, status_code, attachment_count, …).
  */
 export const COMPACT_REPORT_FIELDS = ['test_id', 'uuid', 'name', 'status', 'start_time', 'duration'] as const;
@@ -356,7 +356,7 @@ export function formatCompactReportList(reports: TestReport[], keys: string[] = 
   if (reports.length === 0) return 'No test reports found.';
   return reports.map((report) => {
     const r = compactReport(report, keys);
-    const dur = typeof r.duration === 'number' ? ` ${(r.duration / 1000).toFixed(1)}s` : '';
+    const dur = typeof r.duration === 'number' ? ` ${fmtTestDurationSec(r.duration, 's')}` : '';
     const extra = keys.filter((k) => r[k] !== undefined).map((k) => `${k}=${String(r[k])}`).join(' ');
     // compactReport drops null fields — print what is there, never the word "undefined".
     const head = [`#${r.test_id ?? '?'}`, r.status, r.start_time].filter((v) => v !== undefined).join(' ');
@@ -439,12 +439,13 @@ export function formatProjectTestSummary(
   counts: StatusCounts,
   timeWindow: string,
   topFailures: string[],
-  topErrors: string[] = []
+  topErrors: string[] = [],
+  countsInWindow = false
 ): string {
   const lines = [
     `📊 Project Test Summary`,
     ``,
-    `   All-time counts (${counts.total} total):`,
+    `   ${countsInWindow ? 'Counts in the window' : 'All-time counts'} (${counts.total} total):`,
     ...statusCountLines(counts, '     '),
   ];
 
@@ -585,7 +586,7 @@ export function formatTransactionList(transactions: Transaction[]): string {
       const cpu = fmt1(t.cpuAvg, '%');
       const mem = t.memAvg != null ? `${t.memAvg.toFixed(0)}MB` : 'n/a';
       const net = `↑${fmtBytes(t.totalUploadedBytes)} ↓${fmtBytes(t.totalDownloadedBytes)}`;
-      // Speed Index is a composite visual-progress score (lower = better), NOT a duration — labelled "SI" to avoid the ms confusion (v42).
+      // Speed Index is a composite visual-progress score (lower = better), NOT a duration — labelled "SI" so it is not read as milliseconds.
       const si = t.speedIndex != null ? `${t.speedIndex.toFixed(0)} SI` : 'n/a';
       return (
         `• [${t.id}] "${t.name}" — ${t.appName} v${t.appVersion || '?'} | ` +
@@ -618,3 +619,21 @@ export function formatTransaction(t: Transaction): string {
   return lines.join('\n');
 }
 
+
+
+/**
+ * An application's upload time with its zone. The platform's createdAtFormatted carries none, and an agent read a UTC
+ * time as a time in the future; createdAt (epoch ms) gives the instant.
+ */
+export function appUploadedAt(a: Pick<Application, 'createdAt' | 'createdAtFormatted'>): string {
+  const ms = Number(a.createdAt);
+  if (Number.isFinite(ms) && ms > 0) return `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+  return a.createdAtFormatted ?? '';
+}
+
+
+/** Over 30 days is no real test run: the platform has stored a duration with no start (one record held ~1.8e12 ms, the epoch). */
+export const IMPLAUSIBLE_TEST_DURATION_MS = 30 * 86_400_000;
+function fmtTestDurationSec(ms: number, unit = ''): string {
+  return ms > IMPLAUSIBLE_TEST_DURATION_MS ? `${(ms / 1000).toFixed(1)}${unit} (not a real duration: the platform recorded no start)` : `${(ms / 1000).toFixed(1)}${unit}`;
+}

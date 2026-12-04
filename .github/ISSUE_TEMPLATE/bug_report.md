@@ -15,11 +15,11 @@ What went wrong, in a sentence or two.
 
 **Environment**
 - MCP server version (from `get_server_info`): [e.g. 2.0.0]
-- Install: [npm (`MCP_DEPLOYMENT_MODE=local`) / Docker (image tag) / from source]
+- Install: [npx / npm / Docker (image tag) / from source]
 - Node.js version (npm installs): [e.g. 22.x]
 - AI client and version: [Claude Code / Claude Desktop / Cursor / VS Code / other]
 - `MCP_TOOLSETS`: [unset / value]
-- `MCP_DEBUG_MODE`: [false / true]
+- `MCP_FEEDBACK_REPORTING` (`MCP_DEBUG_MODE` before 3.0): [false / true]
 - Access level (from `list_environments`): [Cloud Admin / Project Admin / Project User]
 - Project type, if relevant: [Appium Server / Appium Grid]; device platform and region, if relevant
 
@@ -31,8 +31,8 @@ What went wrong, in a sentence or two.
 **Expected behavior**
 What you expected to happen instead.
 
-**Remediation note**
-If debug mode was on, attach the relevant `remediation/*.md` file after reviewing it for customer data.
+**Feedback notes**
+If feedback reporting (called debug mode before 3.0) was on, attach the relevant `mcp-feedback/*.md` file (`remediation/*.md` in older versions) after reviewing it for customer data.
 
 **Additional context**
 Anything else that helps.

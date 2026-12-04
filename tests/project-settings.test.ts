@@ -1,5 +1,5 @@
 /**
- * v1 project settings — wire format (checked with no-op writes):
+ * v1 project settings — wire format verified with no-op writes:
  *  - every setter takes its value in the QUERY STRING; a JSON body → 400 "Required <type> parameter ... is not present"
  *  - getters wrap the value in a one-key object of STRINGS ({ maxQueuedTests: "50" })
  *  - webhook cleanup lives at /webhook-cleanup (/web-hook-cleanup → 404)

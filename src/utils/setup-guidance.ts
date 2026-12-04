@@ -1,8 +1,8 @@
 /**
  * Setup mode — what the server says when it starts without credentials.
  *
- * Before: a missing DIGITAL_AI_BASE_URL / DIGITAL_AI_ACCESS_KEY made the process exit, and the client showed only
- * "-32000 Failed to reconnect". Now the server starts, the server instructions open with a SETUP REQUIRED block, and
+ * A missing DIGITAL_AI_BASE_URL / DIGITAL_AI_ACCESS_KEY does not stop the process (an exit would show the client only
+ * "-32000 Failed to reconnect"): the server starts, the server instructions open with a SETUP REQUIRED block, and
  * every tool answers with the same instructions instead of running (index.ts passes `setupModeHandler` as the
  * registerWithToolsets wrapper). Nothing calls the API in this state.
  *
@@ -15,7 +15,7 @@
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import { getServerVersion, npxCommand, packageSpec } from './version.js';
+import { getServerVersion, npxCommand, setupSpec } from './version.js';
 
 export type SetupContext = 'client-config' | 'docker' | 'source';
 
@@ -45,7 +45,7 @@ function whereToSet(ctx: SetupContext): string {
   switch (ctx) {
     case 'client-config':
       return (
-        `Easiest: run "${npxCommand()} -y ${packageSpec(getServerVersion())} setup" in a terminal — it checks the key and saves it in ` +
+        `Easiest: run "${npxCommand()} -y ${setupSpec(getServerVersion())} setup" in a terminal — it checks the key and saves it in ` +
         'the credential store (the OS keychain), where this server finds it. Or add them to the `env` block of this ' +
         "server's entry in the AI client's MCP configuration (for example claude_desktop_config.json, .vscode/mcp.json, " +
         '.cursor/mcp.json, ~/.claude.json or ~/.codex/config.toml).'

@@ -19,8 +19,8 @@ const REPORT_TYPE_ENUM = z.enum([
 ]);
 
 // Columns and guidance below reflect real live samples, not the object-type name alone — pick the
-// NARROWEST report that has the field you need; "License Usage" is the largest and slowest (~27 MB
-// for one unfiltered month) and should be a last resort, not a default.
+// NARROWEST report that has the field you need; "License Usage" is the largest and slowest
+// and should be a last resort, not a default.
 const REPORT_TYPE_DESCRIPTION =
   'Which platform usage-report CSV to fetch. Device Reservations and Users Usage are MULTI-SECTION CSVs: a per-project ' +
   'summary table, a blank line, then a second table with its own header (summarize_usage_report picks the section that ' +
@@ -60,9 +60,9 @@ const CONFIRM_LARGE_DESC =
   'Set true ONLY when the user has explicitly agreed to a large export (up front, or after you told them it may be very ' +
   'large) — never on your own initiative. Otherwise offer to narrow by project/user or shorten the range.';
 
-/** Transfer time, not generation time — the platform has the CSV ready in seconds; moving the bytes takes minutes. */
+/** Transfer time, not generation time: the platform has the CSV ready in seconds; moving the bytes takes minutes. */
 const FETCH_TIME_NOTE =
-  'TIMING: an unfiltered month of Device Reservations or Users Usage is ~12 MB (~40k per-row lines) and takes 1–4 minutes ' +
+  'TIMING: an unfiltered month of Device Reservations or Users Usage can be tens of MB and take minutes ' +
   'to TRANSFER (generation itself is seconds). summarize_usage_report with a groupBy/sumColumn from the summary section ' +
   '(e.g. Project + "Total Reservation Time (hours)") stops reading after that section and returns in seconds; a ' +
   'per-row groupBy (Device Name, Username, Release Reason…) or download_usage_report reads it all — use a projectId/userId ' +
@@ -80,7 +80,7 @@ export function registerUsageReportTools(server: McpServer): void {
     'download_usage_report',
     'Downloads one of six platform usage-report CSVs — Device Reservations, Users Usage, Devices Usage, Browser Usage, ' +
       'Users Statistics, or License Usage. Cloud Admin only. Unfiltered multi-week exports can be large and slow ' +
-      '(for example ~27 MB for one unfiltered month of License Usage, ~6.4 MB for one unfiltered week of Device ' +
+      '(for example an unfiltered month of License Usage or of Device ' +
       `Reservations) — beyond ${MAX_UNSCOPED_RANGE_DAYS} days with no project/user filter, a size guard blocks the ` +
       'download until you narrow the request or pass confirmLargeExport: true. ' +
       FETCH_TIME_NOTE +

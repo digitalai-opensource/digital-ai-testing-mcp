@@ -1,6 +1,6 @@
 /**
  * get_root_cause_analysis — read-only view of the platform's AI Root Cause Analysis.
- * Fixtures mirror live payloads (2026-10-09): a COMPLETED analysis stored in keyValuePairs (rca.description /
+ * Fixtures mirror live payloads: a COMPLETED analysis stored in keyValuePairs (rca.description /
  * rca.evidence JSON / rca.id), an exhausted submission_failed record, and a non-Appium report.
  */
 import { describe, it, beforeAll, afterAll } from 'vitest';
@@ -107,7 +107,7 @@ describe('get_root_cause_analysis (handler)', () => {
   });
 });
 
-describe('list_test_reports names the test.framework filter (debug-mode note 2026-11-12: 5 calls lost guessing "framework")', () => {
+describe('list_test_reports names the test.framework filter', () => {
   it('the filter property description lists test.framework with real values, test.run.id and rca.status', async () => {
     const { tools } = await client.listTools();
     const t = tools.find((x) => x.name === 'list_test_reports')!;

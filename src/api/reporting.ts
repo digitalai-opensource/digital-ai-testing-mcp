@@ -19,9 +19,8 @@ import type {
 // List endpoints return {count, data} directly; single-resource endpoints return
 // the object directly with camelCase fields — normalised to TestReport before returning.
 
-// Filter properties the reporter API refuses for access-key calls, for every credential type and role.
-// (test_id works and is not listed.)
-const CSRF_BLOCKED_FILTER_PROPS = new Set(['start_time', 'create_time', 'uuid']);
+// Filter properties the reporter API refuses for access-key calls.
+const UNSUPPORTED_FILTER_PROPS = new Set(['start_time', 'create_time', 'uuid']);
 
 // Server-side sort is ATTEMPTED for every role (ProjectAdmin and User keys get
 // results identical to a full scan). If the platform
@@ -67,8 +66,8 @@ function normalizeSingleTest(raw: RawSingleTest): TestReport {
     test_id: raw.id,
     name: raw.name,
     status: raw.status as TestReport['status'],
-    // status_code and project_id are not in the single-record response — they used to be filled with 0, which
-    // contradicted the list record for the same test. Omitted now; projectName is set below.
+    // status_code and project_id are not in the single-record response, so they are omitted (a 0 would contradict the list record).
+    // projectName is set below.
     success: raw.success,
     start_time: raw.startTime,
     create_time: raw.startTime,
@@ -115,7 +114,7 @@ export async function getTestByUuid(uuid: string): Promise<TestReport> {
   }
 }
 
-// ─── AI Root Cause Analysis (platform 26.8+, premium) ────────────────────────
+// ─── AI Root Cause Analysis (platform 26.8+) ────────────────────────
 // Endpoints used:
 //  - GET  /reporter/api/rca/info                  → { enabled, pollIntervalSec, jobTimeoutMins }
 //  - GET  /reporter/api/reports/{uuid}/rca/status → { attemptCount, lastStatus, lastRcaId }
@@ -225,12 +224,11 @@ export interface ReportShare {
 
 /**
  * Create (or return the existing) public share link for a report — POST /reporter/api/reports/{uuid}/share
- * (platform 26.5; endpoint used by the reporter UI):
+ * (platform 26.5):
  *  - the response is { testReportShare: <token>, expires: <ISO> }; the link is <base>/reporter/html-report/public/<token>
  *  - re-sharing is idempotent — the same token and expiry come back, so the 14-day window is NOT extended
- *  - unauthenticated readers get the report page, its JSON (/reporter/api/public/reports/<token>, incl. keyValuePairs)
- *    and its video
- *  - there is no revoke endpoint: deleting the report makes the link 404
+ *  - anyone with the link can open the report page, its data and its video
+ *  - deleting the report ends the link
  *  - 400 = sharing disabled for the project (reporter project setting reportSharingEnabled)
  */
 export async function shareTestReport(uuid: string): Promise<ReportShare> {
@@ -260,6 +258,37 @@ export async function getTestById(testId: number): Promise<TestReport> {
   } catch (e) {
     throw new Error(`getTestById failed: ${(e as Error).message}`);
   }
+}
+
+/** The single-report record as the reporter returns it (keyValuePairs kept): GET /reporter/api/reports/{uuid}. */
+export interface RawReport {
+  uuid: string;
+  id: number;
+  name: string;
+  startTime?: string;
+  duration?: number | null;
+  status: string;
+  projectName?: string;
+  keyValuePairs?: Record<string, unknown>;
+  video?: { videoStartTimeStamp?: number } | null;
+}
+
+export async function getRawReport(uuid: string): Promise<RawReport> {
+  return apiGet<RawReport>(`/reporter/api/reports/${encodeURIComponent(uuid)}`);
+}
+
+/**
+ * The step tree of a report: GET /reporter/api/reports/{uuid}/testdata/steps:
+ * an array of { data: { id, parentId, title, logLine, text,
+ * status, timestamp, endTimestamp, … } } for Appium Server and Appium Grid runs; Cloud Admin, Project Admin and Project
+ * User keys read their own projects' reports; a report of a project the USER is not a member of → 403 "You have no
+ * permission to access the desired project."; an unknown uuid → 404 "Test with uuid: … was not found"; an empty array
+ * for runs that recorded none. The raw nodes can hold typed text and page sources: parse them with
+ * summarizeSteps (src/utils/report-steps.ts), never return them.
+ */
+export async function getReportSteps(uuid: string): Promise<unknown[]> {
+  const res = await apiGet<unknown>(`/reporter/api/reports/${encodeURIComponent(uuid)}/testdata/steps`);
+  return Array.isArray(res) ? res : [];
 }
 
 /**
@@ -297,18 +326,19 @@ export async function getTestByReportApiId(
 }
 
 // Reject filter properties the reporter API does not accept before calling it and coerce the
-// 'success' value from string to boolean (only the boolean form is accepted). Shared by listTests
+// 'success' value from string to boolean (only the boolean form is accepted).
+// Shared by listTests
 // and getGroupedTests — both endpoints accept the same filter syntax.
 function sanitizeReporterFilter(filter: TestFilterField[]): TestFilterField[] {
   const blocked = [...new Set(
     filter
-      .filter((f) => CSRF_BLOCKED_FILTER_PROPS.has(f.property))
+      .filter((f) => UNSUPPORTED_FILTER_PROPS.has(f.property))
       .map((f) => f.property)
   )];
   if (blocked.length > 0) {
     throw new Error(
-      `Filter properties [${blocked.join(', ')}] are not supported via API key authentication — ` +
-      `the Digital.ai reporter API does not accept them as filters. ` +
+      `Filter properties [${blocked.join(', ')}] are not supported via API key authentication. ` +
+
       `Supported filter properties: status, name, user, has_attachment, success, test_id, project_id, device.os, duration, attachment_count, attachments_size, status_code. ` +
       `For a time range use the tool's own parameters instead: startDate / endDate (list_test_reports, get_grouped_test_reports) or days (get_grouped_test_reports).`
     );
@@ -337,7 +367,7 @@ export function sanitizeReporterKeys(keys: string[] | undefined): string[] | und
 
 const COMPARISON_OPERATORS = new Set(['>', '<', '>=', '<=']);
 
-/** The reporter's 400 for a comparison on a text-valued key is opaque — say what to check. */
+/** For the reporter's 400 on a comparison with a text-valued key, say what to check. */
 export function reporterFilter400Hint(message: string, filter: TestFilterField[] | undefined): string {
   if (!/\[400\]/.test(message)) return '';
   const compared = (filter ?? []).filter((f) => COMPARISON_OPERATORS.has(f.operator)).map((f) => f.property);
@@ -368,7 +398,7 @@ export async function listTests(
       finalRequest = { ...finalRequest, sort: undefined };
     }
 
-    // projectId (numeric) is not accepted on any reporter endpoint — only projectName works; an id is mapped to its name.
+    // Reporter endpoints take projectName, not a numeric projectId; an id is mapped to its name.
     projectName = await resolveReporterProjectName(projectId, projectName);
     const params: Record<string, unknown> = {};
     if (projectName) params['projectName'] = projectName;
@@ -420,8 +450,7 @@ export async function listTestsSortedDesc(
   let page = 1;
   let scanCapped = false;
   // The scan is capped, so its length is NOT the total. When the caller asked for a total, take it from the server
-  // on page 1 (unsorted counts are fine) — reporting the capped scan length as `count` made get_project_test_summary
-  // print exactly "failed: 5000" for a tenant with 29k failures.
+  // on page 1 (unsorted counts are fine), never the capped scan length.
   let serverTotal: number | undefined;
   while (true) {
     const batch = await listTests(
@@ -471,8 +500,8 @@ export function bucketFailures(
 }
 
 // Summarize WHY tests failed by bucketing them on a dimension. The reporter LIST omits errorClassification /
-// errorCategory by default but returns them when asked through `keys`: identical to the
-// single-record fetch for 120 of 120 Failed reports, and 1.5 s instead of 12.5 s for 200 failures. The old per-report
+// errorCategory by default but returns them when asked through `keys` (identical to the
+// single-record fetch, and much faster). The old per-report
 // fetch (N+1) remains only as a fallback for a platform that ignores the keys (the property is then absent from every
 // record, rather than present and null).
 export async function summarizeTestFailures(opts: {
@@ -492,7 +521,7 @@ export async function summarizeTestFailures(opts: {
     if (opts.nameFilter) filter.push({ property: 'name', operator: 'contains', value: opts.nameFilter });
 
     // Same window-scan strategy as list_test_reports: start_time filtering is
-    // not accepted, so fetch (server-sorted desc when the platform allows it, to enable early-exit)
+    // not accepted as a filter, so fetch (server-sorted desc when the platform allows it, to enable early-exit)
     // and filter the date window client-side.
     const startTs = opts.startDate ? new Date(opts.startDate).getTime() : 0;
     const endTs = opts.endDate ? new Date(opts.endDate).getTime() : Date.now();
@@ -584,7 +613,7 @@ export async function getGroupedTests(
     if (request.filter && request.filter.length > 0) {
       finalRequest = { ...request, filter: sanitizeReporterFilter(request.filter) };
     }
-    // projectId (numeric) is not accepted on reporter endpoints — use projectName only; an id is mapped to its name.
+    // Reporter endpoints take projectName, not a numeric projectId; an id is mapped to its name.
     projectName = await resolveReporterProjectName(projectId, projectName);
     const params: Record<string, unknown> = {};
     if (projectName) params['projectName'] = projectName;
@@ -597,9 +626,8 @@ export async function getGroupedTests(
 
 /**
  * The same grouped query for EVERY reporter project this credential can see, four at a time, each row tagged with its
- * project. A grouped query without a project answers for the key's own project only (one row,
- * a fraction of the records), so an instance-wide count has to ask project by project. For example, 85 projects
- * by user and status took 12.3 s; the two largest took 12.3 s and 7.3 s, every other one under 0.3 s.
+ * project. A grouped query without a project answers for the key's own project only,
+ * so an instance-wide count has to ask project by project.
  * A Project User key cannot list reporter projects (the list comes back empty): that is an error here, not "no data".
  */
 export async function reporterProjectNames(): Promise<string[]> {
@@ -678,8 +706,8 @@ export async function getDistinctKeyValues(
     const msg = (e as Error).message;
     if (msg.includes('[401]') || msg.toLowerCase().includes('csrf')) {
       throw new Error(
-        'PLATFORM_LIMITATION: The distinct-key-values endpoint requires browser session authentication ' +
-        'on this platform. It is not accessible via API key on your deployment. ' +
+        'PLATFORM_LIMITATION: The distinct-key-values query is not available ' +
+        'with an access key on this deployment. ' +
         'Use get_grouped_test_reports with the same keys as groupBy as an alternative.'
       );
     }
@@ -719,8 +747,7 @@ export function logTypeOf(entryName: string): AttachmentLogType | null {
 
 /**
  * The requested log, or — when it is absent and the report has exactly ONE log — that log, with `fellBackFrom` set so
- * the caller says so. Many reports carry only device.log, and the old error ("No appium log found …
- * Available log files: device.log") cost four calls before the agent retried with logType "device".
+ * the caller says so (many reports carry only device.log).
  */
 export async function extractAttachmentLog(
   uuid: string,
@@ -763,8 +790,8 @@ export async function extractAttachmentLog(
  * Session video, without the rest of the attachment ZIP. GET /reporter/api/reports/{uuid}/video
  * and /reporter/api/tests/{id}/video both serve video/mp4 with Accept-Ranges: bytes — "bytes=0-0" → 206 with
  * Content-Range "bytes 0-0/<total>", suffix ("bytes=-100") and open ("bytes=1000-") ranges work, an out-of-bounds
- * range → 416, an unknown UUID → 404. The report's `videos` field is NOT a reliable "has video" signal (null on a
- * report whose video endpoint served 627 KB), so ask the endpoint. Prefer the UUID: numeric ids collide across projects.
+ * range → 416, an unknown UUID → 404. The report's `videos` field can be null when a video exists, so ask the
+ * endpoint. Prefer the UUID: numeric ids collide across projects.
  */
 export function testVideoPath(ref: ReportRef): string {
   return ref.kind === 'uuid' ? `/reporter/api/reports/${ref.uuid}/video` : `/reporter/api/tests/${ref.testId}/video`;

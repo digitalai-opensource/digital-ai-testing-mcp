@@ -9,7 +9,7 @@ class LoginScreen extends AppScreen {
 
     async login(user, pass) {
         await this.type(this.username, user);
-        await this.type(this.password, pass);
+        await this.type(this.password, pass);  // the report records typed text: use a test-only account
         await this.tap(this.loginButton);
         return new DashboardScreen();
     }

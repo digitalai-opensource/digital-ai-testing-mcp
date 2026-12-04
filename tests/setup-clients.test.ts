@@ -69,7 +69,7 @@ describe('buildLaunchEntry', () => {
     const link = 'C:\\Users\\u\\AppData\\Local\\fnm_multishells\\38400_1794907852984';
     const present = [`${alias}\\node.exe`, `${alias}\\node_modules\\npm\\bin\\npx-cli.js`];
 
-    // Default location (live layout 2026-11-18), with and without FNM_DIR
+    // Default location, with and without FNM_DIR
     for (const env of [{}, { FNM_DIR: fnm }]) {
       const e = buildLaunchEntry(fakeCtx('win32', `${link}\\node.exe`, present, env));
       expect(e.command).toBe(`${alias}\\node.exe`);
@@ -97,11 +97,15 @@ describe('buildLaunchEntry', () => {
   });
 
   it('setupCommand names the install that is running (a bare command can start an old global copy)', () => {
-    expect(setupCommand('npx', '2.4.0-beta.4', 'darwin')).toBe('npx -y digital-ai-testing-mcp@next setup');
+    // A prerelease names itself: @next may already be a newer beta than the one under test.
+    expect(setupCommand('npx', '2.4.0-beta.4', 'darwin')).toBe('npx -y digital-ai-testing-mcp@2.4.0-beta.4 setup');
     expect(setupCommand('npx', '2.4.0', 'linux')).toBe('npx -y digital-ai-testing-mcp@latest setup');
     // Windows: npx.cmd — Windows PowerShell 5.1 refuses npm's npx.ps1 under the default execution policy.
     expect(setupCommand('npx', '2.4.0', 'win32')).toBe('npx.cmd -y digital-ai-testing-mcp@latest setup');
     expect(setupCommand('npm', '2.4.0')).toBe('digital-ai-testing-mcp setup');
+    // The local copy (setup clients add) puts nothing on PATH: its hints run npx with the exact version.
+    expect(setupCommand('managed', '2.6.0-beta.11', 'win32')).toBe('npx.cmd -y digital-ai-testing-mcp@2.6.0-beta.11 setup');
+    expect(setupCommand('managed', '2.6.0', 'linux')).toBe('npx -y digital-ai-testing-mcp@latest setup');
     expect(setupCommand('source', '2.4.0')).toBe('node dist/index.js setup');
   });
 
@@ -122,6 +126,15 @@ describe('buildLaunchEntry', () => {
     expect(beta.notes[0]).toMatch(/^This is a beta \(2\.4\.0-beta\.1\)/);
     const fallback = buildLaunchEntry({ ...fakeCtx('linux', '/odd/node', []), version: '2.4.0-rc.1' });
     expect(fallback.args).toEqual(['-y', 'digital-ai-testing-mcp@next']);
+  });
+
+  it('--pin: the entry starts exactly the running version, beta or release', () => {
+    const present = ['/opt/homebrew/lib/node_modules/npm/bin/npx-cli.js'];
+    const beta = buildLaunchEntry({ ...fakeCtx('darwin', '/opt/homebrew/bin/node', present), version: '2.6.0-beta.8', pin: true });
+    expect(beta.args).toEqual([present[0], '-y', 'digital-ai-testing-mcp@2.6.0-beta.8']);
+    expect(beta.notes[0]).toMatch(/^Pinned to 2\.6\.0-beta\.8/);
+    const rel = buildLaunchEntry({ ...fakeCtx('win32', 'D:\\odd\\node.exe', []), version: '2.5.2', pin: true });
+    expect(rel.args).toEqual(['/c', 'npx', '-y', 'digital-ai-testing-mcp@2.5.2']);
   });
 
   it('nvm: versioned path with a note; npx-cli.js missing: plain npx from the client PATH', () => {
@@ -775,5 +788,76 @@ describe('warm start after writing client entries', () => {
   it('gives up after the limit on a server that never answers', async () => {
     const r = await warmStart(server('silent.cjs', `process.stdin.resume(); process.stdin.on('end', () => process.exit(0)); setInterval(() => {}, 1000);`), 1500);
     expect(r).toMatchObject({ ok: false, error: 'no answer within 2 s' });
+  });
+});
+
+// ─── The local copy and contexts derived from another ─────────────────────────
+
+describe('the local copy when setup runs as another version', async () => {
+  const { entryScript, readPointer, writePointer } = await import('../src/utils/managed-install.js');
+  let root: string;
+  const fake = (v: string) => { const f = entryScript(root, v); mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, '', 'utf8'); };
+  beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'dai-setup-managed-')); });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+  const withCopy = (version: string) => { const t = io(); t.s.clients = { ...ctx, version, manage: { root, kind: 'npm', modulePath: join(root, 'setup.js') } }; return t; };
+
+  it('a copy that follows a channel and has already updated itself is not moved back by an older setup', async () => {
+    fake('3.0.0'); fake('3.0.1');
+    writePointer(root, { version: '3.0.1', previous: '3.0.0', policy: { channel: 'latest' }, policySource: 'command', checkedAt: 123 });
+    // npx can serve an older cached version: this setup runs as 3.0.0.
+    const t = withCopy('3.0.0');
+    await runSetupCli(['clients', 'add'], t.s);
+    const p = readPointer(root)!;
+    expect(p.version).toBe('3.0.1');
+    expect(p.previous).toBe('3.0.0');
+    expect(p.checkedAt).toBe(123);
+    expect(t.all()).toMatch(/Local copy: 3\.0\.1 is newer than this setup \(3\.0\.0\), so it is kept/);
+  });
+
+  it('a pin to this setup\u2019s version does move it, and a newer setup moves it forward as before', async () => {
+    fake('3.0.0'); fake('3.0.1');
+    writePointer(root, { version: '3.0.1', previous: '3.0.0', policy: { channel: 'latest' }, policySource: 'command' });
+    const pinned = withCopy('3.0.0');
+    await runSetupCli(['clients', 'add', '--pin', '--yes'], pinned.s);
+    expect(readPointer(root)).toMatchObject({ version: '3.0.0', policy: { channel: 'pinned', version: '3.0.0' } });
+    expect(pinned.all()).toContain('Updates: changed from follows releases (latest) to stays on 3.0.0 (--pin).');
+    fake('3.0.2');
+    writePointer(root, { version: '3.0.1', policy: { channel: 'latest' }, policySource: 'command' });
+    await runSetupCli(['clients', 'add'], withCopy('3.0.2').s);
+    expect(readPointer(root)).toMatchObject({ version: '3.0.2', previous: '3.0.1' });
+  });
+});
+
+describe('the update policy named by the command', async () => {
+  const { entryScript, readPointer, writePointer } = await import('../src/utils/managed-install.js');
+  const { createHash } = await import('node:crypto');
+  let root: string;
+  beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'dai-setup-policy-')); });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  it('an exact version with --yes says that the policy changed and why', async () => {
+    const f = entryScript(root, '3.0.0'); mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, '', 'utf8');
+    writePointer(root, { version: '3.0.0', policy: { channel: 'next' }, policySource: 'command' });
+    // npx keeps a package typed as <name>@3.0.0 in a folder named after the hash of that spec.
+    const hash = createHash('sha512').update('digital-ai-testing-mcp@3.0.0').digest('hex').slice(0, 16);
+    const modulePath = join(root, '_npx', hash, 'node_modules', 'digital-ai-testing-mcp', 'dist', 'index.js');
+    const t = io(); t.s.clients = { ...ctx, version: '3.0.0', manage: { root, kind: 'npx', modulePath } };
+    await runSetupCli(['clients', 'add', '--yes'], t.s);
+    expect(readPointer(root)).toMatchObject({ policy: { channel: 'pinned', version: '3.0.0' } });
+    expect(t.all()).toContain('Updates: changed from follows betas (next) to stays on 3.0.0 (the command named an exact version).');
+  });
+});
+
+describe('a context derived from another (as setup adds the local copy or --pin)', () => {
+  it('still resolves an fnm per-terminal link to its real folder: nothing of the base context is lost', () => {
+    const fnm = 'C:\\Users\\u\\AppData\\Roaming\\fnm';
+    const link = 'C:\\Users\\u\\AppData\\Local\\fnm_multishells\\38400_1794907852984';
+    const real = `${fnm}\\node-versions\\v22.22.3\\installation`;
+    const base: ClientContext = { ...fakeCtx('win32', `${link}\\node.exe`, [`${real}\\node_modules\\npm\\bin\\npx-cli.js`]), realPath: () => real };
+    // The way setup derives a context: the base as prototype, one own property.
+    const derived = Object.assign(Object.create(base) as ClientContext, { pin: true });
+    const e = buildLaunchEntry(derived);
+    expect(e.command).toBe(`${real}\\node.exe`);
+    expect(JSON.stringify(e)).not.toContain('fnm_multishells');
   });
 });

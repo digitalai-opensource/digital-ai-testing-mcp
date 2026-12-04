@@ -1,6 +1,6 @@
 /**
  * Playwright runs through the Execution Service API (execute_playwright_run + the UUID branch of get_test_run_status /
- * cancel_test_run). Wire format: multipart type/project/conf to POST /api/v1/executions,
+ * cancel_test_run). Wire format multipart type/project/conf to POST /api/v1/executions,
  * UUID run ids, QUEUED with "Reason for Queue", PUT …/actions/cancel → CANCELED, logs as a zip.
  */
 import { describe, it, beforeAll, afterAll } from 'vitest';
@@ -60,7 +60,7 @@ beforeAll(async () => {
       z.addFile('run.log', Buffer.from('chromium: 1 passed'));
       return reply(200, [z.toBuffer()]);
     }
-    // As live (2026-11-26): one Reporter record per test, found by test.run.id.
+    // As live: one Reporter record per test, found by test.run.id.
     if (req.path === '/reporter/api/tests/list' && (req.json.filter ?? []).some((f: { property: string; value: unknown }) => f.property === 'test.run.id' && f.value === RUN)) {
       return { count: 3, data: [{ test_id: 1, name: 'login-ok-chromium', status: 'Passed' }, { test_id: 2, name: 'cart-chromium', status: 'Failed' }, { test_id: 3, name: 'pay-chromium', status: 'Skipped' }] };
     }

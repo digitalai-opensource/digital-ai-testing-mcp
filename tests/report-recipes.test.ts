@@ -1,6 +1,7 @@
 /**
  * create_report recipes — the pure builders (data in, report spec + highlights out) and the tool's offline paths.
- * Live behaviour (scan speed, grouped counts with a numeric test_id bound) is described in src/api/report-recipes.ts.
+ * Live behaviour (scan speed, grouped counts with a numeric test_id bound) was checked against a live tenant
+ *; see src/api/report-recipes.ts.
  */
 import { describe, it } from 'vitest';
 import assert from 'node:assert/strict';
@@ -74,10 +75,10 @@ describe('recipe helpers', () => {
   });
 
   it('classification text is honest about unclassified failures', () => {
-    assert.match(classificationMeans(100, 0, 0, [['Unclassified', 100]]), /did not classify/);
+    assert.match(classificationMeans(100, 0, 0, [['Unclassified', 100]]), /None of these failures is classified/);
     // Most failures unclassified: the split of the rest as numbers, and no verdict about where the problem is.
     const mostly = classificationMeans(100, 28, 4, [['Unclassified', 72], ['Assertion', 24]]);
-    assert.match(mostly, /left 72% of failures unclassified, so the classification cannot say where the problem is\. Of the 28 classified failures, 14% point at the lab .* and 86% at the test or the app\./);
+    assert.match(mostly, /72% of failures are unclassified, so the classification cannot say where the problem is\. Of the 28 classified failures, 14% point at the lab .* and 86% at the test or the app\./);
     assert.ok(!/not the main problem|fix the lab before/.test(mostly), mostly);
     assert.match(mostly, /Read the most common causes before deciding where to look\.$/);
     assert.match(classificationMeans(100, 28, 4, [['Unclassified', 72]], { n: 66, classified: false }), /The most common cause \(66 failures\) is among the unclassified ones/);
@@ -221,7 +222,7 @@ describe('report wording', () => {
     ];
     const r = buildFailureAnalysis({ failures: fails, totalRuns: 50, from: T0, to: T0 + 2 * DAY, days: 3 });
     const means = String(section(r.spec, /Failures by Classification/).whatItMeans);
-    assert.match(means, /left 70% of failures unclassified, so the classification cannot say where the problem is/);
+    assert.match(means, /70% of failures are unclassified, so the classification cannot say where the problem is/);
     assert.match(means, /The most common cause \(7 failures\) is among the unclassified ones/);
     assert.ok(!/not the main problem/.test(means), means);
     const causes = String(section(r.spec, /Most Common Causes/).whatItMeans);
@@ -254,8 +255,14 @@ describe('report wording', () => {
   it('test summary: mostly unclassified failures give no lab headline', () => {
     const det = [...Array.from({ length: 8 }, () => run(0, 'Failed', 'Web', { cause: 'x' })), run(0, 'Failed', 'Login', { errorCategory: 'device', cause: 'y' })];
     const r = buildTestSummary({ runs: det, previous: null, failures: det, platforms: null, devicesUsed: 1, from: T0, to: T0 + 7_200_000, days: 1 });
-    assert.ok(r.highlights.some((h) => /left 89% of failures unclassified/.test(h)), r.highlights.join(' | '));
+    assert.ok(r.highlights.some((h) => /89% of failures are unclassified/.test(h)), r.highlights.join(' | '));
     assert.ok(!r.highlights.some((h) => /point at the lab/.test(h)));
+  });
+
+  it('device health titles the long-offline table by the statuses it holds', () => {
+    const dev = (k: number, status: string) => ({ name: `Phone ${k}`, serial: `S${k}`, os: 'Android', model: 'M', status, statusAgeMin: 3000, region: 'US', agent: 'a' } as DeviceRow);
+    const r = buildDeviceHealth({ devices: [dev(1, 'Offline'), dev(2, 'Unauthorized')], deviceCounts: null, failures: [], days: 3, now: T0 + 3 * DAY });
+    assert.ok(section(r.spec, /^Offline, in Error or Unauthorized for More Than a Day$/));
   });
 
   it('device health lists every long-offline device', () => {
@@ -693,7 +700,7 @@ describe('test breakdown and trend (counts from the platform, never cut short)',
     assert.deepEqual(bars.partial, [bars.categories[0], bars.categories[13]], 'the week holding the start and the current week are partial');
     const plat = section(r.spec, /Results by Platform/).blocks[0] as Extract<Section['blocks'][number], { type: 'bar' }>;
     assert.deepEqual(plat.categories, ['iOS', 'Web or no device'], 'case variants merged');
-    assert.match(String(section(r.spec, /Failures by Classification/).whatItMeans), /left 63% of them unclassified, so this chart cannot say where the problem is/);
+    assert.match(String(section(r.spec, /Failures by Classification/).whatItMeans), /63% of them are unclassified, so this chart cannot say where the problem is/);
     assert.match(String(r.spec.source), /counts per week and status, Aug\. 28, 2026 to Nov\. 25, 2026, in local time \(UTC\)/);
     const days14 = trendPeriods(Date.parse('2026-11-12T00:00:00Z'), to, 14);
     assert.equal(buildTestTrend({ periods: days14.map((t) => ({ start: t, counts: c(1) })), platforms: null, classes: null, from: days14[0], to, days: 14 }).spec.subtitle, 'Runs and pass rate per day, last 14 days');
@@ -1429,7 +1436,7 @@ describe('license usage (peak concurrent sessions against the license)', () => {
   });
 });
 
-describe('report wording, part 2', () => {
+describe('report wording', () => {
   const c = (passed: number, failed = 0) => ({ passed, failed, error: 0, incomplete: 0, skipped: 0, healed: 0, total: passed + failed });
 
   it('failure analysis: the no-device bucket is web or no-device runs, never "a device problem"', () => {

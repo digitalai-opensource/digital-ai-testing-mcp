@@ -281,6 +281,9 @@ describe('update steps follow the install', () => {
     assert.match(updateSteps('npm', 'linux'), /`npx -y digital-ai-testing-mcp@latest`/);
     assert.match(updateSteps('npx'), /^Restart your AI client.*digital-ai-testing-mcp@latest/);
     assert.doesNotMatch(updateSteps('npx'), /npm install/);
+    // A pinned local copy: a beta is moved to betas with its OWN setup (2.5.2's setup has no update-policy), a release to releases.
+    assert.match(updateSteps('managed', 'win32', '2.6.0-beta.12'), /npx\.cmd -y digital-ai-testing-mcp@2\.6\.0-beta\.12 setup update-policy next` to follow betas/);
+    assert.match(updateSteps('managed', 'linux', '2.6.0'), /npx -y digital-ai-testing-mcp@latest setup update-policy latest` to follow releases/);
     assert.match(updateSteps('source'), /git pull.*npm ci.*npm run build/);
     assert.match(updateSteps('docker'), /docker pull ghcr\.io\/digitalai-opensource\/digital-ai-testing-mcp:latest/);
     assert.doesNotMatch(updateSteps('docker'), /npm install/);

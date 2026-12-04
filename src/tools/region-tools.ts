@@ -7,7 +7,7 @@ import { outputFormatParam, respond } from '../utils/output-format.js';
 export function registerRegionTools(server: McpServer): void {
   server.tool(
     'list_regions',
-    'List all geographic regions in the Digital.ai platform — US1, UK1, SG1, DE1, AU1, CA1, US2, CH1. Shows status, host, and whether a region is the master. Cloud Admin only.',
+    'List all geographic regions of this Digital.ai environment (e.g. US1, UK1). Shows status, host, and whether a region is the master. Cloud Admin only.',
     {
       outputFormat: outputFormatParam,
     },

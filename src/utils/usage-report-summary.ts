@@ -2,7 +2,7 @@ import type { ParsedCsv } from './csv.js';
 
 // Pure in-memory aggregation over an already-parsed usage-report CSV. Exists so
 // a caller can get "session counts by username" (or any other column) without
-// ever writing the CSV to disk — the file-isolation problem found live (the
+// ever writing the CSV to disk — the file-isolation problem (the
 // MCP server's container filesystem is not the caller's, so a written file is
 // frequently unreachable) doesn't apply when nothing is written at all.
 
@@ -12,7 +12,7 @@ export interface SummarizeOptions {
   topN?: number;
   /**
    * Split comma-separated cells into one bucket per value. Defaults to true for a tag column (the 26.2 "User Tag"
-   * cell holds e.g. "team-a, team-b, team-c") and false otherwise.
+   * cell holds e.g. "team-a, team-b, mobile-qa") and false otherwise.
    */
   splitValues?: boolean;
 }
@@ -31,6 +31,8 @@ export interface SummaryResult {
   availableColumns: string[];
   /** True when multi-value cells were split — a row then counts (and sums) once in EACH of its values. */
   valuesSplit?: boolean;
+  /** Every group has one row (the section holds one row per group): counts rank nothing, a sum does. */
+  note?: string;
   /** Wall-clock time to fetch the CSV — minutes for a full unfiltered month, seconds when stopped after the first section. */
   fetchMs?: number;
   /** Bytes of CSV actually read (only the first section's when stopped early), discarded after aggregation. */
@@ -65,8 +67,8 @@ export function summarizeRows(parsed: ParsedCsv, opts: SummarizeOptions): Summar
     }
   }
 
-  // User Tag, Device Tag and Device Group (26.10) cells hold comma-separated lists — one
-  // Device Group cell named up to eight groups.
+  // User Tag, Device Tag and Device Group (26.10) cells hold comma-separated lists (one
+  // Device Group cell can name several groups).
   const splitValues = opts.splitValues ?? MULTI_VALUE_COLUMN_RE.test(headers[groupIdx]);
   const buckets = new Map<string, { count: number; sum: number }>();
   let countedRows = 0;
@@ -98,6 +100,10 @@ export function summarizeRows(parsed: ParsedCsv, opts: SummarizeOptions): Summar
     truncated,
     availableColumns: headers,
     ...(splitValues ? { valuesSplit: true } : {}),
+    // One row per group (a per-project summary section): a count of 1 everywhere ranks nothing; the hours do.
+    ...(sumIdx === -1 && sorted.length > 1 && sorted.every((g) => g.count === 1)
+      ? { note: `Every group has exactly one row, so the counts rank nothing. To rank by use, pass sumColumn with an hours or time column, e.g. ${headers.find((h) => /hour|time|duration/i.test(h)) ?? 'the hours column'}.` }
+      : {}),
   };
 }
 

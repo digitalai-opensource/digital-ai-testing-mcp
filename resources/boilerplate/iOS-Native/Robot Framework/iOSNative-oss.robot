@@ -16,23 +16,36 @@ ${TEST_NAME}        [Enter Test Name here]
 ...                 digitalai:accessKey=${ACCESS_KEY}
 ...                 digitalai:testName=${TEST_NAME}
 ...                 digitalai:deviceQuery=@os='ios' and @category='[Enter PHONE/TABLET here]'
-...                 appium:app=cloud:com.experitest.ExperiBank
-...                 appium:bundleId=com.experitest.ExperiBank
+...                 appium:app=[APP_CLOUD_REF]
+...                 appium:bundleId=[BUNDLE_ID]
 
 *** Test Cases ***
-Quick Start iOS Native Demo
+[TEST_METHOD]
     Start Steps Group    Test steps
     # [BEGIN_DEMO_STEPS]
+    # Use case: log in to the ExperiBank sample app and send a payment to Switzerland.
+    # Expected outcome: the payment is confirmed and the app is back on its home screen.
+    # Enter the user name -> expect: the field holds it
     Wait And Input    accessibility_id=usernameTextField    company
+    # Enter the password (the report records typed text: use a test-only account) -> expect: the field holds it
     Wait And Input    accessibility_id=passwordTextField    company
+    # Log in -> expect: the home screen with Make Payment
     Wait And Click    accessibility_id=loginButton
+    # Open Make Payment -> expect: the payment form
     Wait And Click    accessibility_id=makePaymentButton
+    # Enter the phone number -> expect: the field holds it
     Wait And Input    accessibility_id=phoneTextField    1234567
+    # Enter the payee name -> expect: the field holds it
     Wait And Input    accessibility_id=nameTextField    Jon Snow
+    # Enter the amount -> expect: the field holds it
     Wait And Input    accessibility_id=amountTextField    50
+    # Open the country list -> expect: the list of countries
     Wait And Click    accessibility_id=countryButton
+    # Pick Switzerland -> expect: the form shows Switzerland
     Wait And Click    accessibility_id=Switzerland
+    # Send the payment -> expect: a confirmation dialog
     Wait And Click    accessibility_id=sendPaymentButton
+    # Confirm the payment -> expect: back on the home screen
     Wait And Click    accessibility_id=Yes
     # [END_DEMO_STEPS]
     Stop Steps Group

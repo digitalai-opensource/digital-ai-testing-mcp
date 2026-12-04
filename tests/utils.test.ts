@@ -9,7 +9,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { formatDeviceTimestamp } from '../src/utils/timestamp.js';
-import { getStatusEmoji, formatProvisioningProfileList, formatTestReport } from '../src/utils/response-formatter.js';
+import { getStatusEmoji, formatProvisioningProfileList, formatTestReport, appUploadedAt } from '../src/utils/response-formatter.js';
 import type { ProvisioningProfile, TestReport } from '../src/types/digital-ai.js';
 import { getDeploymentMode, setContainerOverrideForTests } from '../src/utils/deployment-mode.js';
 import { serverFsDownloadNotice, serverFsOutputParam, commandGeneratorNotice, staleBuildRemedy } from '../src/utils/locality.js';
@@ -338,6 +338,14 @@ describe('formatTestReport', () => {
   it('shows an accessibility line only when the run has an Axe report', () => {
     assert.match(formatTestReport({ ...base, accessibility_report: true }), /Accessibility: Axe report/);
     assert.doesNotMatch(formatTestReport({ ...base, accessibility_report: false }), /Accessibility/);
+  });
+  it('says a duration of decades is no real duration, and shows a normal one in seconds', () => {
+    assert.match(formatTestReport(base), /Duration: 1\.0s \|/);
+    assert.match(formatTestReport({ ...base, duration: 1_796_256_322_750 }), /not a real duration: the platform recorded no start/);
+  });
+  it('an application upload time carries its zone', () => {
+    assert.equal(appUploadedAt({ createdAt: Date.UTC(2026, 11, 3, 2, 10, 9), createdAtFormatted: '2026-12-03 02:10:09' }), '2026-12-03 02:10 UTC');
+    assert.equal(appUploadedAt({ createdAt: 0, createdAtFormatted: '2026-12-03 02:10:09' }), '2026-12-03 02:10:09');
   });
 });
 

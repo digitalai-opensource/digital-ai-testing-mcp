@@ -25,8 +25,8 @@ export interface ScanOptions { filter?: TestFilterField[]; keys?: string[]; sign
 /**
  * Reporter runs newer than `cutoff`, newest first. The reporter cannot filter on start_time, so this
  * pages a server-sorted list and stops at the cutoff — the early exit is valid only on sorted pages (sortApplied).
- * Plain 1,000-row pages read ~835 runs/s; asking for device/cause keys halves that, and
- * parallel requests barely overlap on the server — so the full scan stays plain and only failures carry details.
+ * Plain pages read fastest; asking for device/cause keys slows them, and
+ * parallel requests gain little — so the full scan stays plain and only failures carry details.
  */
 export async function scanRuns(cutoff: number, maxRecords: number, projectName?: string, o: ScanOptions = {}): Promise<{ runs: TestRun[]; capped: boolean; /** Pages came newest first: everything newer than the oldest run read was read. */ sorted: boolean }> {
   const runs: TestRun[] = [];
@@ -167,8 +167,7 @@ export async function reservationRows(projectId: number, startDate: string, endD
 
 /**
  * Reserved hours per device per project, from the Devices Usage report (projectId 0 = every project). The platform
- * aggregates it, so it stays small for any range: all projects over 180 days was 35 KB / 511 rows, about 18 s —
- * where the per-reservation report for one busy project over the same range is 169 MB.
+ * aggregates it, so it stays small for any range, far smaller than the per-reservation report.
  */
 export async function deviceUsageRows(projectId: number, startDate: string, endDate: string, opts: FetchUsageReportOptions = {}): Promise<DeviceUsageRow[]> {
   const { data } = await fetchUsageReportCsv('Devices Usage', { startDate, endDate, projectId }, opts);
@@ -185,15 +184,15 @@ export async function deviceUsageRows(projectId: number, startDate: string, endD
 /**
  * Every session of the License Usage report for a UTC date range, all projects: start, end, session type (Mobile execution,
  * Browsers, Manual testing, Development, Virtual Devices) and license type (Dedicated Devices, Browsers, Virtual Devices).
- * One row per session: 3 days were about 25,000 rows and 6 MB; 30 days about 170,000 rows and 48 MB, downloaded in 16 s.
- * Read row by row, keeping five values of each: building the whole table first would be four million strings.
+ * One row per session, so a month can be tens of MB.
+ * Read row by row, keeping five values of each, rather than building the whole table first.
  */
 export async function licenseSessions(startDate: string, endDate: string, opts: FetchUsageReportOptions = {}): Promise<{ sessions: LicenseSession[]; bytes: number }> {
   const { data } = await fetchUsageReportCsv('License Usage', { startDate, endDate }, opts);
   const sessions: LicenseSession[] = [];
   let cols: number[] | null = null;
   let ended = false;
-  // A few dozen distinct names repeat on 170,000 rows: keep one copy of each.
+  // A few dozen distinct names repeat across many rows: keep one copy of each.
   const seen = new Map<string, string>();
   const one = (v: string | undefined) => { const k = v ?? ''; let s = seen.get(k); if (s === undefined) { s = k; seen.set(k, s); } return s; };
   scanCsvRows(data, (r) => {
@@ -219,7 +218,7 @@ export async function licenseLimits(): Promise<LicenseLimits | null> {
   return getLicenseInfo().then((l) => ({ dedicatedDevices: Number(l.dedicatedDevices) || 0, sharedDevices: Number(l.sharedDevices) || 0, virtualDevices: Number(l.virtualDevices) || 0, browsers: Number(l.browsers) || 0 })).catch(() => null);
 }
 
-/** Reserved hours per user per project: the per-user section of the Users Usage report (all projects, 30 days: 5 KB, ~17 s live). */
+/** Reserved hours per user per project: the per-user section of the Users Usage report. */
 export async function userUsageRows(startDate: string, endDate: string, opts: FetchUsageReportOptions = {}): Promise<UserUsageRow[]> {
   const { data } = await fetchUsageReportCsv('Users Usage', { startDate, endDate, projectId: 0 }, opts);
   const sec = parseCsvSections(data.toString('utf8')).find((s) => s.headers.some((h) => /^username$/i.test(h)));
@@ -231,8 +230,8 @@ export async function userUsageRows(startDate: string, endDate: string, opts: Fe
 
 /**
  * Every test report this access key can see, counted by project, user and status. No window: these are the platform's
- * own counts (the grouped endpoint), so nothing is read run by run and nothing is capped — 4,011,046 reports in 85
- * projects took about 12 s, where paging the runs would have been 8,000 list calls.
+ * own counts (the grouped endpoint), so nothing is read run by run and nothing is capped.
+ * Paging the runs instead would take thousands of list calls.
  * Mobile reports carry the user in "user", web (Selenium) reports in "digitalai:user": both are grouped and a row is filed
  * under whichever it has. `projectName` limits it to one project. A key that cannot list reporter projects (Project User)
  * gets its own project, the only one it can see.
@@ -257,7 +256,7 @@ export async function inventoryData(o: { projectName?: string; signal?: AbortSig
     const own = await getMyAccountInfo().then((a) => a.project?.name).catch(() => undefined);
     return single(undefined, own ?? 'This access key\'s project', 'own');
   }
-  // Reporter projects with no cloud project of the same name (old POCs whose cloud project was deleted).
+  // Reporter projects with no cloud project of the same name (for example, a cloud project that was deleted).
   const cloud = await getAllProjects().then((ps) => new Set(ps.map((p) => p.name.toLowerCase()))).catch(() => null);
   // Storage and quota per reporter project (the same list the counts were asked from).
   const storage = await getReporterProjects().then((ps) => ps.map((p) => ({ project: String(p.name), mb: Number(p.currentDiskStorageInMB) || 0, quotaMb: Number(p.diskStorageThresholdInMB) || 0 }))).catch(() => null);
@@ -276,9 +275,9 @@ export async function inventoryData(o: { projectName?: string; signal?: AbortSig
 /**
  * The id of the first test that started at or after `t`, or null when none did. The reporter cannot filter on
  * start_time, but it filters on a numeric test_id and ids grow with time, so the window's first id is found by a binary
- * search over ids: each step asks for the one record with the smallest id >= mid. For example, 90 days back in a
- * project of 830,000 reports took 19 steps and 1.0 s. With that id, counts for any window come from the grouped
- * endpoint (230,158 runs of 90 days in 7 s) where reading the runs stops at 25,000.
+ * search over ids: each step asks for the one record with the smallest id >= mid. Few steps are needed even in a large
+ * project. With that id, counts for any window come from the grouped
+ * endpoint, where reading the runs stops at 25,000.
  */
 export async function firstTestIdSince(t: number, projectName?: string): Promise<number | null> {
   return (await firstTestIdsSince([t], projectName))[0];
@@ -288,8 +287,7 @@ export async function firstTestIdSince(t: number, projectName?: string): Promise
  * The cut point for each time: the run id from which every run started at or after it (null: no run since). One search
  * for all of them: ids grow with time, so each probe is guessed by interpolating between the closest ids already seen
  * (every second step halves the interval instead, so bursty hours cannot slow it down), and every probe's answer is
- * shared by all the searches. For the 30 local days of a trend, 30 independent bisections were
- * about 630 probes and 37.6 s.
+ * shared by all the searches. This costs far fewer probes than one independent bisection per time.
  */
 export async function firstTestIdsSince(times: number[], projectName?: string, concurrency = 4): Promise<Array<number | null>> {
   const one = async (request: Parameters<typeof listTests>[0]) => {
@@ -336,10 +334,10 @@ export async function firstTestIdsSince(times: number[], projectName?: string, c
 /**
  * Counts by one or two report keys with a status pivot, from `minTestId` on (null: all dates). Keys that work as
  * group keys: device.os, device.name, device.model, device.version, device.manufacture, test.framework,
- * browserName, browserVersion, device.pool.actual, errorCategory, user, name, date (a day, "YYYY-MM-DD"), and custom
+ * browserName, browserVersion, device.pool.actual, errorCategory, user, name, date (a day, "2026-11-24"), and custom
  * digitalai:<key> columns. A grouping by user also groups by digitalai:user (web reports keep the user there).
  * Letter case: group values that differ only in case are one row, and `where` matches every stored spelling of its value
- * (the platform's "=" matches one: browserName = "chrome" 1,243 runs, = "Chrome" 809) unless `exactCase`.
+ * (the platform's "=" matches one spelling only) unless `exactCase`.
  */
 export async function breakdownCounts(keys: string[], minTestId: number | null, projectName?: string, /** Exclusive upper bound: the period before a window. */ belowTestId?: number,
   /** Only runs whose column equals the value. Equality filters combine with the id bound. */ where?: Record<string, string>,
@@ -363,8 +361,8 @@ export async function breakdownCounts(keys: string[], minTestId: number | null, 
     return plan ? plan.apply(raw).rows : raw;
   };
   // Web (Selenium) reports keep their user in digitalai:user, so a scope on user also counts that key and the rows are
-  // added up (the two sets are disjoint: a report has its user in one key or the other). Before, a report scoped to a
-  // user counted the mobile runs only (a user with 364 mobile and 110 web runs showed 364).
+  // added up (the two sets are disjoint: a report has its user in one key or the other). Without it, a report scoped to a
+  // user would count the mobile runs only.
   const webTwin = where && 'user' in where && !('digitalai:user' in where)
     ? Object.fromEntries(Object.entries(where).map(([k, v]) => [k === 'user' ? 'digitalai:user' : k, v])) : null;
   const [mobile, web] = await Promise.all([count(where), webTwin ? count(webTwin) : Promise.resolve([])]);
@@ -427,17 +425,17 @@ export async function estimateReporterRecipe(o: { windowMs: number; extraWindowM
 }
 
 /**
- * Usage CSV time model, from samples on one busy project: the platform BUILDS the CSV before
- * sending anything, ~1 s + 0.2 s per MB (7 d 1.8 MB 1.2 s, 30 d 24 MB 6.8 s, 90 d 121 MB 25 s, 180 d 169 MB 35 s); the
+ * Usage CSV time model, from samples: the platform builds the CSV before
+ * sending anything, ~1 s + 0.2 s per MB; the
  * transfer then ran at 2-3 MB/s; parsing and layout ~20 MB/s. Size per day varies a lot between weeks, so the size is
  * scaled from several small slices spread over the range rather than from one.
  */
 export function usageEstimateMs(totalBytes: number, msPerMb = 480): number {
-  // End to end (build + transfer + parse) the live runs took 14 s for 24 MB, 48 s for 121 MB, 87 s for 169 MB.
+  // End to end (build + transfer + parse): about 0.5 s per MB plus a fixed start.
   return Math.round(3_000 + (totalBytes / 1_048_576) * msPerMb);
 }
 
-/** Exact reserved hours of a project in a range, from the small Devices Usage report (~1.3 s even for 180 days, live). */
+/** Exact reserved hours of a project in a range, from the small Devices Usage report (fast even for long ranges). */
 export async function reservedHours(projectId: number, startDate: string, endDate: string): Promise<number | null> {
   try {
     const { data } = await fetchUsageReportCsv('Devices Usage', { startDate, endDate, projectId }, { timeoutMs: 20_000 });
@@ -467,7 +465,7 @@ export async function estimateUsageRecipe(projectId: number, startDate: string, 
     }
   }
   // The exact reserved hours of the range (cheap), and eight 1-day samples spread over it for bytes per reserved hour
-  // (three samples missed the burst days of many short reservations and put 169 MB at 100 MB).
+  // (fewer samples can miss burst days of many short reservations).
   const N = Math.min(8, days);
   const starts = Array.from({ length: N }, (_, k) => t0 + Math.round((k * (days - 1)) / Math.max(1, N - 1)) * DAY);
   const [hours, samples] = await Promise.all([
@@ -482,17 +480,20 @@ export async function estimateUsageRecipe(projectId: number, startDate: string, 
   const sampledHours = samples.reduce((n, x) => n + x.hours, 0);
   const perDay = sampled / samples.length;
   // Bytes follow the number of reservations; reserved hours track that far better than calendar days (bursty weeks).
-  // Sample days still vary (12-36 KB per hour live), so the point estimate leans half on the long-run ratio measured
-  // over whole ranges (17-22 KB per hour) and the range spans both.
+  // Sample days still vary, so the point estimate leans half on the long-run ratio measured
+  // over whole ranges and the range spans both.
   const PRIOR = 18_000;
   const sampleRatio = sampledHours >= 5 ? sampled / sampledHours : PRIOR;
   const perHour = (sampleRatio + PRIOR) / 2;
   const total = hours != null ? hours * perHour : perDay * days;
+  // Runs came in over the estimate every time it was measured (65-87 s against 63-80 s; a run of 1 min 42 s against
+  // 1 min 12 s): the build and the report around the CSV take longer than the transfer alone. Leaning later.
+  const LATE = 1.2;
   const rangeMs: [number, number] | undefined = hours != null
-    ? [usageEstimateMs(hours * Math.min(sampleRatio, PRIOR)), usageEstimateMs(hours * Math.max(sampleRatio, PRIOR))]
+    ? [usageEstimateMs(hours * Math.min(sampleRatio, PRIOR)), Math.round(usageEstimateMs(hours * Math.max(sampleRatio, PRIOR)) * 1.4)]
     : undefined;
   return {
-    ms: usageEstimateMs(total),
+    ms: Math.round(usageEstimateMs(total) * LATE),
     rangeMs,
     basis: hours != null
       ? `about ${(total / 1_048_576).toFixed(0)} MB of reservations (${Math.round(hours).toLocaleString('en-US')} reserved hours, ${(perHour / 1024).toFixed(0)} KB per hour in ${N} sample days); the platform builds the whole CSV before sending it`

@@ -1,16 +1,16 @@
 /**
  * Test Run API — run Espresso, XCUITest and Maestro suites on the cloud (no client-side driver).
  *
- * Behaviour seen with a passing Maestro run (a login flow on an Android phone, 76 s):
+ * API behaviour:
  *  - POST /api/v1/test-run/execute-test-run-async, multipart. deviceQueries goes in the QUERY STRING (repeat for several).
- *    cloudApp is the NUMERIC application id — a name 400s ("Failed to convert ... to required type 'java.lang.Long'").
+ *    cloudApp is the NUMERIC application id: a name is rejected with 400.
  *  - Maestro: the flow ZIP is the `tests` field and MUST contain a flows/ directory ("Maestro bundle should contain a
  *    'flows' directory with at least one flow file"). Android devices only.
- *  - Response: { data: { "Test Run Id": "27971404", "Link to Reporter": "..." } }
+ *  - Response: { data: { "Test Run Id": "<id>", "Link to Reporter": "..." } }
  *  - GET /api/v1/test-run/{id}/status → { data: { "Test Run State": Starting|Running|Finished, "Number of ... tests": "<n>" } }.
  *    Counts are strings and can briefly read "-1" mid-run. Unknown id → 404 "Test Run with id : N does not exist".
  *  - Each test lands in the Reporter with test.run.id=<id> and test.framework (e.g. Maestro).
- * Espresso (a minimal app + androidTest APK built with Gradle):
+ * Espresso (an app APK + androidTest APK):
  *  - `app` = app APK, `testApp` = androidTest APK — a plain .apk is accepted, not only a .zip.
  *  - Each @Test is its own Reporter record named <fullClassName>.<method>; fastFeedback can spread one run over devices.
  *  - Uploaded APKs do NOT land in the application repository.
@@ -18,7 +18,7 @@
  *    agent already holds UiAutomation) and passes with it. UiAutomator is also the only way to drive preinstalled apps:
  *    Espresso can only instrument an app signed with the same key as the test APK.
  * XCUITest fields (provisioningProfileUuid, …) follow the "Manage Test Run with the API" reference and are not yet
- * exercised live (needs a Mac to build the test runner).
+ * exercised against a live run.
  */
 import { createReadStream, existsSync, statSync } from 'fs';
 import FormData from 'form-data';
@@ -85,8 +85,8 @@ export interface TestRunStatus {
 }
 
 /**
- * Multipart field names for the test bundle. The FILE field is `tests` for Maestro and `testApp` for Espresso
- * (XCUITest assumed the same as Espresso); the URL / cloud-id variants are the reference's testAppUrl /
+ * Multipart field names for the test bundle. The FILE field is `tests` for Maestro and `testApp` for Espresso (both
+ * XCUITest assumed the same as Espresso); the URL / cloud-id variants are the reference's testAppUrl /
  * cloudTestApp for all.
  */
 export function testsFieldName(t: TestRunExecutionType): { file: string; url: string; cloud: string } {
@@ -97,14 +97,13 @@ export function testsFieldName(t: TestRunExecutionType): { file: string; url: st
 export function validateTestRunRequest(r: TestRunRequest): string | null {
   const appSources = [r.appPath, r.appUrl, r.cloudAppId].filter((v) => v != null && v !== '').length;
   if (appSources !== 1) return 'Provide exactly one app source: appPath, appUrl or cloudAppId (numeric application id from list_applications).';
-  // Maestro accepts only a file bundle, so name only what works (a generic message would suggest
-  // testsUrl/cloudTestAppId, which Maestro can't use).
+  // Maestro accepts only a file bundle, so name only what works (not testsUrl/cloudTestAppId).
   const maestroBundle = 'MAESTRO needs the flow bundle as a file: pass testsPath (a .zip containing flows/*.yaml — generate_maestro_flow can build it).';
   const testSources = [r.testsPath, r.testsUrl, r.cloudTestAppId].filter((v) => v != null && v !== '').length;
   if (r.executionType === 'MAESTRO' && testSources === 0) return maestroBundle;
   if (testSources !== 1) return 'Provide exactly one test source: testsPath, testsUrl or cloudTestAppId.';
   if (r.executionType === 'MAESTRO' && !r.testsPath) {
-    // The platform demands the multipart file field ("tests is required when Execution type is MAESTRO").
+    // the platform demands the multipart file field ("tests is required when Execution type is MAESTRO").
     return maestroBundle;
   }
   if (r.deviceQueries.length === 0) return 'Provide at least one deviceQuery, e.g. "@os=\'android\' and @category=\'PHONE\'".';

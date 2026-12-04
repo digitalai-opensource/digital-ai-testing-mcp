@@ -3,7 +3,7 @@
  * server's entry in each one's configuration file. The entry never contains a key: the server reads credentials from
  * the credential store (or from whatever the user sets in the client themselves).
  *
- * The launch command (checked on Windows with fnm-installed Node 22 and PATH stripped to the system folder):
+ * The launch command (on Windows, when the client starts the server with only the system folder on PATH):
  *   - plain `npx` fails twice when the client does not pass the user's PATH (Xcode's agents, macOS GUI apps, apps started
  *     outside a shell that sets up a Node version manager): the client cannot find npx, and npx's second step cannot
  *     find `node` ('"node" is not recognized');
@@ -18,8 +18,10 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
-import { dirname } from 'node:path';
-import { getServerVersion, npxCommand, PACKAGE_NAME, packageSpec } from '../utils/version.js';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { installRoot, LAUNCHER_FILE } from '../utils/managed-install.js';
+import { getServerVersion, npxCommand, PACKAGE_NAME, packageSpec, setupSpec } from '../utils/version.js';
 import { installKind, type InstallKind } from '../utils/update-check.js';
 
 export const SERVER_ENTRY_NAME = 'digital-ai-testing';
@@ -28,7 +30,7 @@ export { PACKAGE_NAME, packageSpec };
 
 /**
  * How to run setup again from THIS install, for the hints setup prints. A bare `digital-ai-testing-mcp setup` can start
- * a different, older global install (an old global copy can answer with its pre-setup FATAL
+ * a different, older global install (an old global copy that predates setup answers with an outdated
  * error) — so a setup started through npx names npx, and a source checkout names its own entry point.
  */
 export function setupCommand(
@@ -36,7 +38,8 @@ export function setupCommand(
   version: string | undefined = getServerVersion(),
   platform: NodeJS.Platform = process.platform
 ): string {
-  if (kind === 'npx') return `${npxCommand(platform)} -y ${packageSpec(version)} setup`;
+  // The managed local copy has no command of its own on PATH: a bare package name could start an old global install.
+  if (kind === 'npx' || kind === 'managed') return `${npxCommand(platform)} -y ${setupSpec(version)} setup`;
   if (kind === 'source') return 'node dist/index.js setup';
   return `${PACKAGE_NAME} setup`;
 }
@@ -50,6 +53,8 @@ export interface ClientContext {
   execPath: string;
   /** The version of the running setup (package.json) — a prerelease selects the `next` channel. */
   version?: string;
+  /** `setup clients add --pin`: the entry starts exactly `version`, never the @latest / @next channel. */
+  pin?: boolean;
   exists(path: string): boolean;
   /** Folder listing (default readdirSync); tests fake it to check Windows layouts on any OS. */
   listDir?(path: string): string[];
@@ -59,6 +64,13 @@ export interface ClientContext {
   claudeCli?(): ClaudeCli | undefined;
   /** Starts the entry once and times the first answer (default warmStart). Absent → setup skips the warm start. */
   warmStart?(entry: LaunchEntry): Promise<WarmResult>;
+  /**
+   * The managed local copy (src/utils/managed-install.ts): where it lives and how this setup was started. Only the real
+   * context has it; tests that fake a context keep the npx entry.
+   */
+  manage?: { root: string; kind: InstallKind; modulePath: string };
+  /** Set once the local copy and its launcher exist: the entry then starts <managedRoot>/start.mjs with node. */
+  managedRoot?: string;
 }
 
 export function defaultClientContext(): ClientContext {
@@ -69,6 +81,9 @@ export function defaultClientContext(): ClientContext {
     execPath: process.execPath,
     exists: existsSync,
     version: getServerVersion(),
+    manage: { root: installRoot(), kind: installKind(), modulePath: fileURLToPath(import.meta.url) },
+    // An existing launcher makes it the entry everywhere (clients, doctor) even before this setup run refreshes it.
+    ...(existsSync(join(installRoot(), LAUNCHER_FILE)) ? { managedRoot: installRoot() } : {}),
     claudeCli() {
       return findClaudeCli(this);
     },
@@ -131,7 +146,7 @@ export function stableNodeDir(ctx: ClientContext): { dir: string; versionSpecifi
   const dir = parentDir(ctx, ctx.execPath);
 
   // fnm's per-terminal link (<state dir>/fnm_multishells/<id>[/bin]) — set up by `fnm env` in every shell and deleted
-  // later, so it must never reach a client's config (npx from an fnm shell runs node from there).
+  // later, so it must never reach a client's config (npx started from an fnm shell runs node from there).
   if (FNM_MULTISHELL_RE.test(dir)) {
     for (const fnmDir of fnmDirCandidates(ctx)) {
       const alias = fnmAlias(ctx, fnmDir);
@@ -139,7 +154,9 @@ export function stableNodeDir(ctx: ClientContext): { dir: string; versionSpecifi
     }
     const real = ctx.realPath?.(dir);
     if (real && !FNM_MULTISHELL_RE.test(real)) {
-      return stableNodeDir({ ...ctx, execPath: pathJoin(ctx, real, ctx.platform === 'win32' ? 'node.exe' : 'node') });
+      // Derived, not spread: a context can itself be derived from another (setup adds managedRoot / pin that way), and a
+      // spread copies own properties only, which would drop exists, platform and the rest.
+      return stableNodeDir(Object.assign(Object.create(ctx) as ClientContext, { execPath: pathJoin(ctx, real, ctx.platform === 'win32' ? 'node.exe' : 'node') }));
     }
     return { dir, versionSpecific: true, temporary: true };
   }
@@ -166,8 +183,14 @@ function systemPath(ctx: ClientContext): string[] {
 export function buildLaunchEntry(ctx: ClientContext): LaunchEntry {
   const win = ctx.platform === 'win32';
   const notes: string[] = [];
-  const spec = packageSpec(ctx.version);
-  if (spec.endsWith('@next')) {
+  // --pin: the entry starts exactly this version; a channel tag such as @next can move to a newer build at any time.
+  const pinned = !!ctx.pin && !!ctx.version;
+  const spec = pinned ? `${PACKAGE_NAME}@${ctx.version}` : packageSpec(ctx.version);
+  if (pinned) {
+    notes.push(
+      `Pinned to ${ctx.version}: the entry never updates. "${npxCommand(ctx.platform)} -y ${PACKAGE_NAME}@latest setup clients add --yes" moves it back to releases.`
+    );
+  } else if (spec.endsWith('@next')) {
     notes.push(
       `This is a beta (${ctx.version}), so the entry starts the beta channel (${spec}) and updates with each beta. ` +
         `Once a release includes setup, "${npxCommand(ctx.platform)} -y ${PACKAGE_NAME}@latest setup clients add --yes" moves the entries back to releases.`
@@ -185,6 +208,14 @@ export function buildLaunchEntry(ctx: ClientContext): LaunchEntry {
     );
   } else if (versionSpecific) {
     notes.push(`Node.js is at a version-specific path (${dir}). After switching Node versions, run "${setupCommand(undefined, undefined, ctx.platform)} clients add" again.`);
+  }
+  // The managed local copy: node runs the launcher, which starts the installed version (no npx, no registry at start).
+  if (ctx.managedRoot) {
+    const launcher = pathJoin(ctx, ctx.managedRoot, LAUNCHER_FILE);
+    if (ctx.exists(launcher)) {
+      const keep = notes.filter((n) => !/^(Pinned to|This is a beta)/.test(n));
+      return { command: node, args: [launcher], env, notes: keep };
+    }
   }
   if (!ctx.exists(npxCli)) {
     // Unusual layout: fall back to plain npx and rely on the client's PATH.
@@ -227,10 +258,10 @@ function appData(ctx: ClientContext): string {
 }
 
 /**
- * Claude Desktop's folders on Windows, newest layout first (as found on a real install):
+ * Claude Desktop's folders on Windows, newest layout first:
  *   %LOCALAPPDATA%\Claude-Data\claude_<package id>\ — where current versions keep settings and the config file (the
  *       folder's own README.txt says so, and that "older files of Claude's may also be left in %APPDATA%\Claude");
- *   %LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Roaming\Claude — the Store package's virtualised AppData (empty there);
+ *   %LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Roaming\Claude — the Store package's virtualised AppData;
  *   %APPDATA%\Claude — older versions and the documented path.
  */
 function claudeDesktopDirs(ctx: ClientContext): string[] {
@@ -255,7 +286,7 @@ export const CLAUDE_DESKTOP_FILE = 'claude_desktop_config.json';
 /**
  * Claude Desktop's target. macOS has one documented folder. On Windows the location differs by install type and
  * version — and the app's own "Edit Config" button has been reported to open a different file than the MSIX build reads
- * (community bug reports, 2026) — so the file is chosen only when EXACTLY ONE candidate folder holds a config file.
+ * — so the file is chosen only when EXACTLY ONE candidate folder holds a config file.
  * Several files, or none yet: `choices` lists them and nothing is written until the user picks one with --config.
  */
 function claudeDesktopTarget(ctx: ClientContext): ClientTarget | undefined {
@@ -328,11 +359,11 @@ export function manualClients(): ManualClient[] {
  * Code strips backslashes when it saves a server entry, and the entry was verified to start with forward slashes in
  * the command, the script path and PATH.
  *
- * Claude Code's option parser (as of 2.1.326): `-e KEY=value` takes EVERY following argument as
+ * Claude Code's option parser (as of version 2.1.326): `-e KEY=value` takes EVERY following argument as
  * another variable — it swallowed the server name ("missing required argument 'name'") and, with the name first, the
  * command after `--`; and an argument such as npx's `-y` after `--` is still rejected ("unknown option '-y'"). So each
  * variable is one `--env=KEY=value` argument, and npx's -y becomes `npm_config_yes=true` (npm reads its config from
- * npm_config_* variables). The resulting command was added and showed "Connected".
+ * npm_config_* variables).
  */
 export function claudeCodeCommand(entry: LaunchEntry, platform: NodeJS.Platform): string {
   const win = platform === 'win32';
@@ -650,7 +681,7 @@ function codexKept(ours: string[], e: LaunchEntry): CodexKept {
 
 /**
  * Our entry as it will be written over `old`: setup's command, arguments and variables, plus everything else the old
- * entry had (other fields such as "disabled" or "timeout", and variables that are not credentials, e.g. MCP_DEBUG_MODE
+ * entry had (other fields such as "disabled" or "timeout", and variables that are not credentials, e.g. MCP_FEEDBACK_REPORTING
  * or MCP_TOOLSETS). Credential variables and PATH are setup's to decide.
  */
 export function mergedJsonEntry(format: ClientFormat, e: LaunchEntry, old: unknown): Json {
@@ -842,6 +873,48 @@ export function removeClientEntry(target: ClientTarget): EditResult & { removed?
   }
 }
 
+/**
+ * Removes these variables from OUR entry's environment (and nothing else), with a backup. `removed` names the ones that
+ * were there. Not for Claude Code's file, which Claude Code rewrites while it runs: setup changes that through its CLI.
+ */
+export function removeEntryVars(target: ClientTarget, names: string[]): EditResult & { removed: string[] } {
+  try {
+    if (!existsSync(target.file)) return { ok: true, removed: [] };
+    if (target.format === 'codex-toml') {
+      const text = readFileSync(target.file, 'utf8');
+      const { before, ours, after } = splitCodex(text);
+      let inEnv = false;
+      const removed: string[] = [];
+      const kept = ours.filter((line) => {
+        const h = line.trim();
+        if (CODEX_HEADER_RE.test(h)) { inEnv = h.endsWith('.env]'); return true; }
+        const m = /^\s*("([^"]+)"|[A-Za-z0-9_]+)\s*=/.exec(line);
+        const key = m ? (m[2] ?? m[1]) : undefined;
+        if (inEnv && key && names.includes(key)) { removed.push(key); return false; }
+        return true;
+      });
+      if (!removed.length) return { ok: true, removed };
+      const b = backup(target.file);
+      const body = [before.join('\n').replace(/\s+$/, ''), kept.join('\n').trim(), after.join('\n').replace(/^\s+/, '').replace(/\s+$/, '')].filter((s) => s).join('\n\n');
+      writeFileSync(target.file, body + '\n', 'utf8');
+      return { ok: true, removed, backup: b };
+    }
+    const r = readJson(target.file);
+    if (r.error || !r.data) return { ok: false, removed: [], error: `${target.file}: ${r.error}` };
+    const container = r.data[containerKey(target.format)] as Json | undefined;
+    const entry = container?.[SERVER_ENTRY_NAME];
+    const env = envOf(target.format, entry);
+    const removed = names.filter((n) => n in env);
+    if (!removed.length) return { ok: true, removed };
+    for (const n of removed) delete env[n];
+    const b = backup(target.file);
+    writeFileSync(target.file, JSON.stringify(r.data, null, 2) + '\n', 'utf8');
+    return { ok: true, removed, backup: b };
+  } catch (err) {
+    return { ok: false, removed: [], error: `${target.file}: ${(err as Error).message}` };
+  }
+}
+
 /** The entry as JSON for a person to paste (Xcode, a JSONC file setup will not rewrite). */
 export function pasteSnippet(format: ClientFormat, e: LaunchEntry): string {
   return JSON.stringify({ [containerKey(format)]: { [SERVER_ENTRY_NAME]: entryFor(format, e) } }, null, 2);
@@ -861,7 +934,7 @@ export interface WarmResult {
  * Starts the server exactly as the AI clients will (the entry's command, args and env), sends `initialize`, and times
  * the answer. With `@latest`/`@next` the first start of a new version makes npx download it and its dependencies; a
  * client with a fixed connect limit (Claude Code: 30 s) can time out on that start — and, since each timeout stops the
- * process, keep timing out (seen right after a release). Run once by setup, the download happens
+ * process, keep timing out. Run once by setup, the download happens
  * here, and the clients' first start is quick. Started from the temp folder so no project .env is read. Never throws.
  */
 export function warmStart(entry: LaunchEntry, timeoutMs = 180_000): Promise<WarmResult> {

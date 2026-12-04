@@ -1,6 +1,6 @@
 /**
  * Device tool handlers against a stub API (tests/api/devices.test.ts covers the live API itself).
- * Regression target — debug-mode intake 2026-10-16 (3 notes, 2 sessions, 13 wasted calls): idle emulator/simulator
+ * Regression target — debug-mode intake (3 notes, 2 sessions, 13 wasted calls): idle emulator/simulator
  * templates are not devices, so list_devices returned 0 and agents guessed template names from test history.
  *  - list_virtual_device_templates reads /api/v2/virtual-devices/load and normalises both record schemas seen live
  *    (imageName on one platform version; only a "ModelKey[...]" name on another)
@@ -26,6 +26,8 @@ const FULL_PAGE = Array.from({ length: 500 }, (_, i) => ({ id: i + 1, name: 'Mod
 let ignoreSkip = false;
 let devicesFixture: unknown[] = [];
 let runningFixture: unknown[] | 'fail' = [];
+let reservationsFixture: unknown[] = [];
+let sessionsFixture: unknown = [];
 
 let api: StubApi;
 let tools: ToolClient;
@@ -40,6 +42,8 @@ beforeAll(async () => {
     }
     if (req.path === '/api/v1/devices') return { status: 'SUCCESS', data: devicesFixture, code: 'OK' };
     if (req.path === '/api/v2/test-requests/running') return runningFixture === 'fail' ? { other: true } : { runningTestRequests: runningFixture };
+    if (req.path === '/api/v1/device-reservations') return { status: 'SUCCESS', data: reservationsFixture, code: 'OK' };
+    if (req.path === '/api/v2/sessions') return sessionsFixture;
     return undefined;
   });
   tools = await connectTools(registerDeviceTools);
@@ -148,7 +152,7 @@ describe('list_devices with an emulator query', () => {
   });
 });
 
-describe('find_available_device skips devices marked do-not-use (intake 2026-10-19)', () => {
+describe('find_available_device skips devices marked do-not-use', () => {
   afterAll(() => { devicesFixture = []; });
 
   it('passes over a tagged device and a device whose name says so, and reports how many were skipped', async () => {
@@ -193,9 +197,9 @@ describe('release_orphaned_sessions — a device running a test is busy, not orp
     assert.doesNotMatch(r.text.split('Busy, NOT orphaned')[0], /Vivo CI/);
   });
 
-  it('matches by device ID: of two devices with the same name, only the one running a test is busy (review 2026-11-13)', async () => {
+  it('matches by device ID: of two devices with the same name, only the one running a test is busy', async () => {
     devicesFixture = [{ ...LONG('11', 'Galaxy S22'), udid: 'UDID-11' }, { ...LONG('12', 'Galaxy S22'), udid: 'UDID-12' }];
-    // Live record shape: deviceId is the device record's id, deviceUid its serial (verified 2026-11-13).
+    // Live record shape: deviceId is the device record's id, deviceUid its serial.
     runningFixture = [{ id: 8, name: 'ci', status: 'RUNNING', deviceName: 'Galaxy S22', deviceId: 11, deviceUid: 'UDID-11', startedAt: Date.now() - 60_000 }];
     const j = await tools.callJson('release_orphaned_sessions', { maxAgeHours: 4, confirmDeletion: true });
     assert.deepEqual((j.busy as Array<{ id: string }>).map((b) => b.id), ['11']);
@@ -208,6 +212,23 @@ describe('release_orphaned_sessions — a device running a test is busy, not orp
     const r = await tools.call('release_orphaned_sessions', { maxAgeHours: 4 });
     assert.match(r.text, /Devices that would be released:\n {2}• Pixel A/);
     assert.match(r.text, /Busy, NOT orphaned[\s\S]*Pixel B/);
+  });
+
+  it('a device reserved right now, or held by a user with a live manual session, is busy, not orphaned', async () => {
+    const now = Date.now();
+    devicesFixture = [{ ...LONG('31', 'Reserved Phone'), udid: 'R-31' }, { ...LONG('32', 'Manual Phone'), udid: 'R-32', currentUser: 'tester' }, LONG('33', 'Forgotten Phone')];
+    runningFixture = [];
+    reservationsFixture = [{ reservationId: 1, deviceID: 31, deviceUid: 'R-31', username: 'ana', project: 'Default', reservationStart: new Date(now - 3_600_000).toISOString(), reservationEnd: new Date(now + 3_600_000).toISOString() }];
+    sessionsFixture = [{ sessionID: '', id: 5, name: 'web', username: 'tester', productName: 'Manual For Web', lastAliveTime: now - 60_000 }];
+    try {
+      const r = await tools.call('release_orphaned_sessions', { maxAgeHours: 4, dryRun: true });
+      assert.match(r.text, /Devices that would be released:\n {2}• Forgotten Phone/);
+      const released = r.text.split('Busy, NOT orphaned')[0];
+      assert.doesNotMatch(released, /Reserved Phone|Manual Phone/);
+      assert.match(r.text, /Reserved Phone .* reserved by ana until/);
+      assert.match(r.text, /Manual Phone .* tester has a live Manual For Web session/);
+      assert.match(r.text, /dryRun is set: to release, call again WITHOUT dryRun and with confirmDeletion: true/);
+    } finally { reservationsFixture = []; sessionsFixture = []; }
   });
 
   it('warns when the running-test list cannot be read, and still previews', async () => {

@@ -2,8 +2,8 @@
 // filesystem. Whether that filesystem is the caller's own machine depends on
 // deployment: under Docker (or any remote/sandboxed host) it is NOT the
 // caller's, and NOT visible to the agent's bash or file tools — a path that
-// "succeeds" there may write to an inaccessible location (the v47
-// download_test_attachments failure). Under the npm package, running
+// "succeeds" there may write to an inaccessible location.
+// Under the npm package, running
 // directly on the user's own machine, it IS the caller's filesystem and none
 // of this applies. getDeploymentMode() resolves which is true for this
 // process (see deployment-mode.ts); these builders are called once, at tool
@@ -123,8 +123,8 @@ export function serverFsProjectDirParam(): string {
 /**
  * One-line remedy for "tools are missing / build looks stale" diagnostics.
  * How to get a current build, for THIS install: the same steps the update notice gives (updateSteps by installKind —
- * npx, npm, a source checkout, Docker). It used to say `npm install -g` for every local install, which is wrong for
- * npx (a restart is enough) and for a source checkout (git pull + build).
+ * npx, npm, a source checkout, Docker): not `npm install -g` for every local install, since npx needs only a restart
+ * and a source checkout needs git pull + build.
  */
 export function staleBuildRemedy(): string {
   return updateSteps(installKind());

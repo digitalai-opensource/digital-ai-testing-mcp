@@ -1,5 +1,5 @@
 /**
- * Report references: UUID-first lookup. Numeric test_ids collide across reporter scopes (the same test_id can be a
+ * Report references: UUID-first lookup. Numeric test_ids collide across reporter scopes (test_id 20 is a
  * different test for a Cloud Admin than for a project key), and sessions now print /reporter/video-report/<uuid> URLs —
  * which get_test_report used to reject with "UUID lookup is not supported".
  */

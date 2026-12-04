@@ -1,7 +1,8 @@
 import { describe, it, beforeAll } from 'vitest';
 import assert from 'node:assert/strict';
 import { resolveAgentSource, loadAgentBytes, sha256Hex } from '../../src/api/test-orchestrator.js';
-import { getGroupedTests, getTestByUuid, getRootCauseAnalysis, getScopedTest, listTests as listReporterTests } from '../../src/api/reporting.js';
+import { getGroupedTests, getTestByUuid, getRootCauseAnalysis, getScopedTest, listTests as listReporterTests, getReportSteps } from '../../src/api/reporting.js';
+import { summarizeSteps } from '../../src/utils/report-steps.js';
 import { firstTestIdSince, breakdownCounts } from '../../src/api/report-recipes.js';
 import { getReporterProjects, resolveReporterProjectName } from '../../src/api/reporter-projects.js';
 import { getTestRunStatus } from '../../src/api/test-runs.js';
@@ -75,9 +76,9 @@ describe.skipIf(!HAS_CREDS)('Live API behavior probes', () => {
     assert.ok('errorDetail' in report, 'detail record missing errorDetail field');
   });
 
-  // FINDING 6: server-side start_time sort is honored for EVERY role (validated 2026-10-08 for Cloud Admin,
+  // FINDING 6: server-side start_time sort is honored for EVERY role (validated for Cloud Admin,
   // ProjectAdmin and User keys — results identical to a full scan). Older notes said project roles were
-  // refused sort; listTests now attempts sort for all roles and only falls back if the platform refuses.
+  // refused for some keys; listTests now attempts sort for all roles and only falls back if the platform refuses.
   // sortApplied:false here means the platform started refusing sort for this credential — the fallback
   // still keeps results correct, but revisit the fast path.
   it('server-side start_time sort is applied and returns newest first', async () => {
@@ -87,7 +88,7 @@ describe.skipIf(!HAS_CREDS)('Live API behavior probes', () => {
     assert.ok(ts.every((t, i) => i === 0 || ts[i - 1] >= t), 'results are not newest-first');
   });
 
-  // FINDING 7 (2026-10-09): the reporter has SIX statuses. A grouped call with pivotBy ["status"] and NO groupBy
+  // FINDING 7: the reporter has SIX statuses. A grouped call with pivotBy ["status"] and NO groupBy
   // returns one aggregate row carrying all of them — get_project_test_summary relies on that. If a NEW column appears,
   // add it to src/utils/test-status.ts (countsFromPivotRow already keeps it in `total` via _count_).
   it('grouped pivotBy status returns one row with all six status columns', async () => {
@@ -102,11 +103,11 @@ describe.skipIf(!HAS_CREDS)('Live API behavior probes', () => {
     assert.equal(known, Number(row!['_count_']), 'a status column exists that test-status.ts does not know');
   });
 
-  // 2026-11-24: the reporter cannot filter on start_time, so the count recipes (test-trend, test-breakdown,
+  // the reporter cannot filter on start_time, so the count recipes (test-trend, test-breakdown,
   // test-reliability, release-readiness, device-coverage) and get_grouped_test_reports days / startDate / endDate bound a
   // time window by test id. They rely on three things: a list sorted by test_id ascending with a NUMERIC "test_id >="
   // filter (firstTestIdSince), grouped counts under that numeric bound, and the "date" group key (a UTC day,
-  // "2026-11-24"). If one stops holding, every report that says its counts are exact is wrong: revisit firstTestIdSince.
+  // ""). If one stops holding, every report that says its counts are exact is wrong: revisit firstTestIdSince.
   it('a time window is bounded by test id: its first id starts inside it, and counts by date and by platform agree', async (ctx) => {
     const since = Date.now() - 7 * 86_400_000;
     const firstId = await firstTestIdSince(since);
@@ -125,7 +126,7 @@ describe.skipIf(!HAS_CREDS)('Live API behavior probes', () => {
     assert.ok(Math.abs(total(byDate) - total(byOs)) <= Math.max(10, total(byDate) * 0.01), `counts by date (${total(byDate)}) and by platform (${total(byOs)}) differ`);
   }, 60_000);
 
-  // 2026-11-25: letter case. get_grouped_test_reports and the count reports (where) match an "=" filter whatever its
+  // letter case. get_grouped_test_reports and the count reports (where) match an "=" filter whatever its
   // case: the filter is sent as "contains" with the key grouped as well, and only the groups whose value equals the
   // wanted one are kept (src/utils/report-case.ts). That rests on the platform's "contains" ignoring case while its "="
   // matches one stored spelling. If "contains" stops ignoring case, a value written in another case counts nothing and
@@ -154,7 +155,7 @@ describe.skipIf(!HAS_CREDS)('Live API behavior probes', () => {
     if (!spellings.includes(written)) assert.equal(await exact(written), 0, `"=" matched "${written}", a spelling no run has: the platform's "=" now ignores case`);
   }, 60_000);
 
-  // FINDING 8 (2026-10-09): the test-view summary path is /{id}/summary. `{id}:summary` is parsed as the id → 400.
+  // FINDING 8: the test-view summary path is /{id}/summary. `{id}:summary` is parsed as the id → 400.
   it('test view summary is served at /testView/{id}/summary', async () => {
     const views = await getAllTestViews();
     if (views.length === 0) return; // nothing to probe on this tenant
@@ -163,7 +164,7 @@ describe.skipIf(!HAS_CREDS)('Live API behavior probes', () => {
     assert.equal(typeof s.errorCount, 'number', 'view summary stopped returning errorCount');
   });
 
-  // FINDING 9 (2026-10-09): reports resolve by UUID (global) at /reporter/api/reports/{uuid}; get_test_report and
+  // FINDING 9: reports resolve by UUID (global) at /reporter/api/reports/{uuid}; get_test_report and
   // list_test_attachments prefer it because numeric test_ids collide across reporter scopes.
   it('GET /reporter/api/reports/{uuid} returns the same report as the numeric id', async () => {
     const list = await listTests({ limit: 1, page: 1 });
@@ -190,7 +191,7 @@ describe.skipIf(!HAS_CREDS)('Live API behavior probes', () => {
     assert.equal(scoped.uuid, t.uuid, 'the project-scoped lookup returned a different record for the same test_id');
   });
 
-  // FINDING 10 (2026-10-09): v1 project setting GETTERS wrap the value in a one-key object of strings, and setters take
+  // FINDING 10: v1 project setting GETTERS wrap the value in a one-key object of strings, and setters take
   // QUERY params (a JSON body 400s — never probe writes here). If a getter starts returning a bare value, revisit
   // settingValue() in src/api/projects.ts.
   it('v1 project setting getters return typed values via the one-key string wrapper', async () => {
@@ -202,7 +203,7 @@ describe.skipIf(!HAS_CREDS)('Live API behavior probes', () => {
     assert.equal(typeof await getWebhookCleanup(id), 'boolean');
   });
 
-  // FINDING 11 (2026-10-09): the Test Run status endpoint exists and answers an unknown id with a 404 domain error;
+  // FINDING 11: the Test Run status endpoint exists and answers an unknown id with a 404 domain error;
   // RCA info is readable. Read-only — never submits or cancels a run here.
   it('test-run status endpoint answers an unknown id with a 404; rca/info is readable', async () => {
     await assert.rejects(() => getTestRunStatus('1'), /404|does not exist/);
@@ -220,7 +221,7 @@ describe.skipIf(!HAS_CREDS)('Live API behavior probes', () => {
     assert.equal(filtered.length, 0, 'server ignored bundleIdentifier filter — it returned apps that do not match');
   });
 
-  // FINDING 12 (2026-10-16): searchValue + a non-text built-in column (start_time, duration, test_id…) in keys makes
+  // FINDING 12: searchValue + a non-text built-in column (start_time, duration, test_id…) in keys makes
   // the reporter answer 400 "Failed to retrieve data". Built-in columns are always returned, so listTests drops them
   // from keys. The raw request is sent here to see whether the platform still fails; the MCP call must succeed.
   it('reporter 400s on searchValue + keys:[start_time]; listTests strips built-in keys so the call works', async () => {
@@ -234,7 +235,7 @@ describe.skipIf(!HAS_CREDS)('Live API behavior probes', () => {
     assert.ok(Array.isArray(res.data));
   });
 
-  // FINDING 13 (2026-10-16): idle emulator/simulator templates are only listed by the portal's
+  // FINDING 13: idle emulator/simulator templates are only listed by the portal's
   // /api/v2/virtual-devices/load (Bearer; any role). list_virtual_device_templates depends on it and on the record
   // carrying os + deviceModel (the name field differs between platform versions).
   it('virtual-device templates are listable and carry os + deviceModel', async () => {
@@ -247,7 +248,7 @@ describe.skipIf(!HAS_CREDS)('Live API behavior probes', () => {
     }
   });
 
-  // FINDING 14 (26.10, 2026-11-12): foldables are their own category. find_available_device / get_test_boilerplate
+  // FINDING 14: foldables are their own category. find_available_device / get_test_boilerplate
   // offer FOLDABLE and the query help says @category='PHONE' never matches one. If a FOLDABLE record also comes back
   // for PHONE, that guidance is wrong. Passes vacuously on a tenant with no foldable.
   it('a FOLDABLE device reports deviceCategory FOLDABLE and is not matched by PHONE', async () => {
@@ -259,7 +260,7 @@ describe.skipIf(!HAS_CREDS)('Live API behavior probes', () => {
     assert.ok(!phones.some((p) => String(p.id) === String(foldables[0].id)), 'a foldable was returned for PHONE');
   });
 
-  // FINDING 15 (26.10, 2026-11-12): Device Reservations' per-reservation section carries User Tag, Device Tag and
+  // FINDING 15: Device Reservations' per-reservation section carries User Tag, Device Tag and
   // Device Group, and summarize_usage_report splits their comma lists. Cloud Admin only — skipped for project keys.
   it('Device Reservations has the User Tag / Device Tag / Device Group columns (Cloud Admin)', async (ctx) => {
     const { getAccessInfo } = await import('../../src/api/access-level.js');
@@ -271,9 +272,9 @@ describe.skipIf(!HAS_CREDS)('Live API behavior probes', () => {
     assert.equal(s.valuesSplit, true);
   }, 120_000);
 
-  // FINDING 16 (2026-11-12): an unknown digitalai:appiumVersion is refused at once with the configured list (no session,
+  // FINDING 16: an unknown digitalai:appiumVersion is refused at once with the configured list (no session,
   // no report). The default (3.5.2) and 3.8.1 must be in it. Logs a note when 3.9.0 (26.10 notes, not deployed on
-  // 2026-11-12) appears — then probe it on Android, iOS < 17 and iOS 17+ and add it to the appiumVersion docs (B11).
+  //) appears — then probe it on Android, iOS < 17 and iOS 17+ and add it to the appiumVersion docs (B11).
   it('the platform lists its Appium Server versions; default and 3.8.1 are present', async () => {
     const axios = (await import('axios')).default;
     const { getActiveUrl, getActiveAccessKey } = await import('../../src/api/client.js');
@@ -288,6 +289,25 @@ describe.skipIf(!HAS_CREDS)('Live API behavior probes', () => {
     for (const v of ['3.5.2', '3.8.1']) assert.ok(list.includes(v), `Appium ${v} is no longer offered`);
     const newer = list.filter((v) => /^3\.(9|\d{2,})\./.test(v) || /^[4-9]\./.test(v));
     if (newer.length) console.warn(`[B11] new Appium Server version(s) offered: ${newer.join(', ')} — probe and document them`);
+  }, 90_000);
+
+  // debug_test_failure reads the Reporter UI's own step-tree call.
+  // If this fails, the format changed: re-check src/utils/report-steps.ts (and its masking of typed values).
+  it('report step trees: /testdata/steps is an array of {data:{id,parentId,title,logLine,status,timestamp}}; unknown uuid → 404', async () => {
+    const r = await listReporterTests({ limit: 20, page: 1, filter: [{ property: 'test.framework', operator: '=', value: 'Appium Server' }], sort: [{ property: 'start_time', descending: true }] });
+    const withSteps: unknown[][] = [];
+    for (const t of (r.data ?? []).slice(0, 10)) {
+      const steps = await getReportSteps(t.uuid);
+      if (steps.length) withSteps.push(steps);
+      if (withSteps.length >= 2) break;
+    }
+    assert.ok(withSteps.length > 0, 'no recent Appium Server report has a step tree');
+    for (const steps of withSteps) {
+      const d = (steps[0] as { data?: Record<string, unknown> }).data ?? {};
+      for (const k of ['id', 'parentId', 'title', 'logLine', 'status', 'timestamp']) assert.ok(k in d, `step node has no ${k}`);
+      assert.ok(summarizeSteps(steps).steps > 0);
+    }
+    await assert.rejects(getReportSteps('00000000-0000-4000-8000-000000000000'), /\[404\]/);
   }, 90_000);
 });
 

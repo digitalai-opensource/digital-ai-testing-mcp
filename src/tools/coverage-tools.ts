@@ -65,6 +65,9 @@ export function registerCoverageTools(server: McpServer): void {
             .map(([region, count]) => ({ region, count })),
           untestedOsValues: untestedOs,
           untestedModelCount: untestedModels.length,
+          // byModel lists the 20 models with the most devices: say so, so "untested 0" is not read as every model listed.
+          modelsTotal: Object.keys(invByModel).length,
+          ...(Object.keys(invByModel).length > 20 ? { byModelTruncated: true } : {}),
           note: modelTestedRows.length === 0
             ? 'device.model groupBy may not be supported on this deployment — model coverage is approximate'
             : undefined,

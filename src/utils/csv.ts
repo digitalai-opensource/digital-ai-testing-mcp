@@ -130,8 +130,8 @@ export function splitCsvLine(line: string): string[] {
 /**
  * Walk a large CSV row by row without building it in memory: `onRow` gets one row's fields at a time and keeps what it
  * needs. A blank line arrives as `['']`. Quoted fields may hold commas, doubled quotes and line breaks.
- * For the session-by-session License Usage report: 30 days was 48 MB and 172,916 rows of 25 columns;
- * parseCsv would build over four million strings from it.
+ * For the session-by-session License Usage report, which can run to tens of MB and hundreds of thousands of rows,
+ * parseCsv would build millions of strings from it.
  */
 export function scanCsvRows(data: Buffer, onRow: (fields: string[]) => void): void {
   const quotes = (s: string) => { let n = 0; for (let i = s.indexOf('"'); i !== -1; i = s.indexOf('"', i + 1)) n++; return n; };

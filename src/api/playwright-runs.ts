@@ -2,7 +2,7 @@
  * Playwright runs through the Execution Service API — the platform runs the whole project in Microsoft's Playwright
  * container image and reports to the Reporter (test.run.id = the run's UUID). Needs a Cross Browser license; SaaS only.
  *
- * Behaviour of the API (Cloud Admin and Project Admin keys):
+ * API behaviour (Cloud Admin and Project Admin keys):
  *  - POST /api/v1/executions, multipart: type=Playwright, project=<zip>, conf=<JSON> → { data: { "Test Run Id": <UUID>,
  *    "Link to Reporter": … } }. The UUID is how a Playwright run is told apart from a Test Run API run (numeric id).
  *  - conf.browsers[].imageVersion is checked against mcr.microsoft.com/playwright:v<version> at submit time — an unknown
@@ -17,9 +17,8 @@
  *    body/digitalai.json or in playwright configuration file"; a zip with no Playwright files gets the same 400; a
  *    non-zip → 400 "Project folder is empty". With explicit conf.browsers the nested zip is ACCEPTED at submit — whether
  *    it would run is unknown, so loadPlaywrightProject reports `nestedRoot` and the tool refuses it.
- * A run stays QUEUED "Waiting for licenses" while the tenant's configuration holds it back. A run end to end (one
- * chromium test, @playwright/test 1.49.0): RUNNING within ~40 s, RUNNING
- * with an empty 22-byte log zip for several minutes (container start and an npm install), then FINISHED with
+ * A run goes from QUEUED to RUNNING and can stay RUNNING
+ * with an empty log zip for several minutes (container start and dependency install), then FINISHED with
  * "Number of browsers completed": 1. The status carries browser counts only; the test results are one Reporter record
  * per test (test.run.id = the run uuid, named <spec>-<title>-<project>), which playwrightRunResults reads. The log zip
  * then held one <browser>-<imageVersion>-<uuid>.log: the npm install, pw:api lines and a step tree.
@@ -193,7 +192,7 @@ export function normalizePlaywrightStatus(id: string, d: Record<string, unknown>
 
 /**
  * Pure: the test counts of a finished Playwright run from its Reporter records. The Execution Service status counts
- * browsers, not tests, so a finished run showed passed/failed as empty.
+ * browsers, not tests, so the status alone leaves passed/failed empty.
  */
 export function countsFromReports(records: Array<{ status?: string | null }>): { total: number; passed: number; failed: number; skipped: number; other: number } {
   const c = { total: records.length, passed: 0, failed: 0, skipped: 0, other: 0 };

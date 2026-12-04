@@ -3,7 +3,6 @@
  *  - a summary whose groupBy/sumColumn live in the first (per-project) section stops reading there — the ~12 MB of
  *    per-reservation rows that make an unfiltered month take minutes are never downloaded
  *  - a fetch that outlives USAGE_REPORT_TIMEOUT_MS is abandoned with an actionable error instead of blocking the agent
- *    (three unfiltered month-long fetches blew a 10-minute session budget)
  *  - a normal summary reports how long the fetch took and how big the CSV was
  */
 import { describe, it, beforeAll, afterAll, afterEach } from 'vitest';

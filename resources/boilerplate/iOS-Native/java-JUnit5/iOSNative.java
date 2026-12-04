@@ -25,9 +25,9 @@ public class LocaliOSTest {
         dc.setCapability("digitalai:testName", "[Enter Test Name here]");
         dc.setCapability("digitalai:accessKey", accessKey);
         dc.setCapability("digitalai:deviceQuery", "@os='ios' and @category='[Enter PHONE/TABLET here]'");
-        dc.setCapability(MobileCapabilityType.APP, "cloud:com.experitest.ExperiBank");
-        dc.setCapability(IOSMobileCapabilityType.BUNDLE_ID, "com.experitest.ExperiBank");
-        // "Detected dialect: OSS" at startup is expected — the platform uses the legacy JSON Wire Protocol.
+        dc.setCapability(MobileCapabilityType.APP, "[APP_CLOUD_REF]");
+        dc.setCapability(IOSMobileCapabilityType.BUNDLE_ID, "[BUNDLE_ID]");
+        // "Detected dialect: OSS" at startup is expected on Appium Grid (JSON Wire Protocol); an Appium Server project reports W3C.
         driver = new IOSDriver<>(new URL("[Enter Instance here]/wd/hub"), dc);
     }
 
@@ -38,20 +38,22 @@ public class LocaliOSTest {
     }
 
     @Test
-    public void quickStartiOSNativeDemo() {
+    public void [TEST_METHOD]() {
         // [BEGIN_DEMO_STEPS]
+        // Use case: log in to the ExperiBank sample app and send a payment to Switzerland.
+        // Expected outcome: the payment is confirmed and the app is back on its home screen.
         driver.rotate(ScreenOrientation.PORTRAIT);
-        find(MobileBy.AccessibilityId("usernameTextField")).sendKeys("company");
-        find(MobileBy.AccessibilityId("passwordTextField")).sendKeys("company");
-        find(MobileBy.AccessibilityId("loginButton")).click();
-        find(MobileBy.AccessibilityId("makePaymentButton")).click();
-        find(MobileBy.AccessibilityId("phoneTextField")).sendKeys("0501234567");
-        find(MobileBy.AccessibilityId("nameTextField")).sendKeys("John Snow");
-        find(MobileBy.AccessibilityId("amountTextField")).sendKeys("50");
-        find(MobileBy.AccessibilityId("countryButton")).click();
-        find(MobileBy.AccessibilityId("Switzerland")).click();
-        find(MobileBy.AccessibilityId("sendPaymentButton")).click();
-        find(MobileBy.AccessibilityId("Yes")).click();
+        find(MobileBy.AccessibilityId("usernameTextField")).sendKeys("company");  // Enter the user name -> expect: the field holds it
+        find(MobileBy.AccessibilityId("passwordTextField")).sendKeys("company");  // Enter the password (the report records typed text: use a test-only account) -> expect: the field holds it
+        find(MobileBy.AccessibilityId("loginButton")).click();  // Log in -> expect: the home screen with Make Payment
+        find(MobileBy.AccessibilityId("makePaymentButton")).click();  // Open Make Payment -> expect: the payment form
+        find(MobileBy.AccessibilityId("phoneTextField")).sendKeys("0501234567");  // Enter the phone number -> expect: the field holds it
+        find(MobileBy.AccessibilityId("nameTextField")).sendKeys("John Snow");  // Enter the payee name -> expect: the field holds it
+        find(MobileBy.AccessibilityId("amountTextField")).sendKeys("50");  // Enter the amount -> expect: the field holds it
+        find(MobileBy.AccessibilityId("countryButton")).click();  // Open the country list -> expect: the list of countries
+        find(MobileBy.AccessibilityId("Switzerland")).click();  // Pick Switzerland -> expect: the form shows Switzerland
+        find(MobileBy.AccessibilityId("sendPaymentButton")).click();  // Send the payment -> expect: a confirmation dialog
+        find(MobileBy.AccessibilityId("Yes")).click();  // Confirm the payment -> expect: back on the home screen
         // [END_DEMO_STEPS]
     }
 

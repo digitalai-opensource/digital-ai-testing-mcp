@@ -1,6 +1,6 @@
 /**
- * audio_control against a stub Grid + repository. Source: dai-continuous-testing/UseCase-SIM-Card-Tests.
- * On a Galaxy S24 with an audio line: record_start → play 5 s → record_stop
+ * audio_control against a stub Grid + repository. Source: dai-continuous-testing/UseCase-SIM-Card-Tests (repo scan
+ *). the same day on a Galaxy S24 with an audio line: record_start → play 5 s → record_stop
  * produced a 44-byte header-only WAV (the device played nothing), which the tool flags; a device without an audio line
  * fails with "Audio line is not configured"; the Grid is unverified for audio, so the tool refuses there.
  */
@@ -101,7 +101,7 @@ describe('audio_control', () => {
     const h = await session("@os='android' and @name='GRID'");
     const r = await tools.call('audio_control', { handle: h, action: 'record_start' });
     assert.equal(r.res.isError, true);
-    assert.match(r.text, /only been verified on Appium Server/);
+    assert.match(r.text, /runs on Appium Server sessions only/);
     await tools.call('stop_inspection_session', { handle: h });
   });
 });

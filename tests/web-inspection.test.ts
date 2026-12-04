@@ -102,7 +102,7 @@ describe('get_page_dom', () => {
     registerSession(webSession('WEB00001'));
     const human = await tools.call('get_page_dom', { handle: 'WEB00001' });
     assert.notEqual(human.res.isError, true, human.text);
-    assert.match(human.text, /Interactive elements \(1 found\)/);
+    assert.match(human.text, /Elements \(1 found; text and controls\)/);
     assert.match(human.text, /href="https:\/\/www\.iana\.org\/domains\/example"/);
     assert.doesNotMatch(human.text, /DOM extracted as raw HTML/, 'the old "length only, no content" output must not return');
     const j = await tools.callJson('get_page_dom', { handle: 'WEB00001' });
@@ -118,7 +118,7 @@ describe('get_page_dom', () => {
   });
 });
 
-describe('self-signed / untrusted certificates (as seen against self-signed.badssl.com)', () => {
+describe('self-signed / untrusted certificates', () => {
   it('certificateWarning recognises the Firefox error and the Chrome/Edge/Safari warning-page titles, nothing else', () => {
     assert.match(certificateWarning('HTTP 400: insecure certificate') ?? '', /acceptInsecureCerts: true/);
     assert.ok(certificateWarning('Privacy error'));
@@ -163,7 +163,7 @@ describe('self-signed / untrusted certificates (as seen against self-signed.bads
   });
 });
 
-describe('browser log capture over WebDriver BiDi (Chrome, Firefox, Edge, Opera)', () => {
+describe('browser log capture over WebDriver BiDi', () => {
   const msg = (method: string, params: Record<string, unknown>) => JSON.stringify({ type: 'event', method, params });
 
   it('normalizeBidiMessage maps console, uncaught JS errors and failed requests; counts successes; ignores the rest', () => {
@@ -235,7 +235,7 @@ describe('browser log capture over WebDriver BiDi (Chrome, Firefox, Edge, Opera)
 
 describe('desktop browser screenshots capture the session\'s own window', () => {
   // The platform's classic screenshot is an OS capture of the agent's FRONT window — a concurrent session's about:blank
-  // came back instead of the driven page (reproduced with two sessions).
+  // came back instead of the driven page.
   it('with a BiDi socket: browsingContext.captureScreenshot on the current window, no classic capture', async () => {
     shotCalls.length = 0;
     registerSession({ ...webSession('WEB00030'), gridSessionId: 'sid-shot-bidi' });
@@ -271,7 +271,7 @@ describe('desktop browser screenshots capture the session\'s own window', () => 
   });
 });
 
-describe('mobile browser sessions (Chrome on Android / Safari on iOS)', () => {
+describe('mobile browser sessions', () => {
   it('mobilePlatform android opens Chrome on a phone: device query, wait timeout, no BiDi; result carries the device and live view', async () => {
     setAccessLevelOverrideForTests('cloud-admin');
     try {
@@ -346,7 +346,7 @@ describe('mobile browser sessions (Chrome on Android / Safari on iOS)', () => {
   it('an expired session is recognised by both desktop answers and the advice names the right tools and limit', () => {
     const httpErr = (status: number, value: Record<string, string>) => ({ response: { status, data: { value } } });
     registerSession({ ...webSession('WEB00040'), idleTimeoutSeconds: 300, lastIdleMs: 320_000 });
-    // Live 2026-11-23: Chrome/Safari answered 400 "Could not find session information", others 404 "could not be found".
+    // Live Chrome/Safari answered 400 "Could not find session information", others 404 "could not be found".
     const desktop400 = deadSessionAdvice(httpErr(400, { error: 'invalid argument', message: 'Could not find session information for sessionId e475' }), 'WEB00040');
     assert.match(String(desktop400), /idle for 320 s .* ends a desktop browser session after 5 minutes without a command; it cannot be raised/);
     assert.match(String(desktop400), /call stop_browser_inspection_session to clean up, then start_browser_inspection_session/);

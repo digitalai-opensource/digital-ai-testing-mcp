@@ -224,7 +224,7 @@ export function registerTestViewTools(server: McpServer): void {
           ...(keys && { keys }),
           showInDashboard: showInDashboard ?? false,
         });
-        // Structured too — the id is what the next call needs (json mode used to return only text).
+        // Structured too: the id is what the next call needs.
         return respond(outputFormat, { created: true, ...view }, `✅ Test view "${view.name}" created successfully (ID: ${view.id}).`);
       } catch (e) {
         return { content: [{ type: 'text', text: `Error: ${(e as Error).message}` }], isError: true };

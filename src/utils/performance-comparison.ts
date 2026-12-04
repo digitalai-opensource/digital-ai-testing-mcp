@@ -62,8 +62,8 @@ export function resolveSide(allTxns: Transaction[], sel: SideSelector): Transact
     if (!sub(t.projectName, f.projectName)) return false;
     if (f.testId !== undefined && t.testId !== f.testId) return false;
     if (f.startDate && new Date(t.startTime).getTime() < new Date(f.startDate).getTime()) return false;
-    // A bare day ends at its last second; a full timestamp is taken as written (appending to it gave an invalid date,
-    // and every comparison with NaN is false, so the end date filtered nothing).
+    // A bare day ends at its last second; a full timestamp is taken as written (appending a time to it would give an
+    // invalid date, and every comparison with NaN is false).
     if (f.endDate && new Date(t.startTime).getTime() > new Date(/T/.test(f.endDate) ? f.endDate : f.endDate + 'T23:59:59Z').getTime()) return false;
     return true;
   });
@@ -115,7 +115,7 @@ export type PerfMetric = (typeof SUPPORTED_METRICS)[number];
 
 // Speed Index uses "SI" — NOT "ms". It is a composite visual-progress score
 // (area above the render curve, WebPageTest methodology), not elapsed time;
-// formatting it as "ms" invited reading a delta as "rendered N ms sooner" (v42).
+// formatting it as "ms" invites reading a delta as "rendered N ms sooner".
 const METRIC_UNITS: Record<PerfMetric, string> = {
   speedIndex: 'SI',
   cpuAvg: '%',
@@ -128,11 +128,13 @@ const METRIC_UNITS: Record<PerfMetric, string> = {
 
 export function metricValue(t: Transaction, metric: PerfMetric): number | null {
   const v = t[metric];
-  // A Speed Index of 0 or less was not captured (no video; the API maps the platform's -1 to null, 0 arrives as is).
-  // Counted as a value, one such run pulled a side's mean and median down; the overview report already left them out.
+  // A Speed Index of 0 or less means none was captured (no video); counted as a value, it would pull a side's mean
+  // and median down.
   if (metric === 'speedIndex') return typeof v === 'number' && v > 0 ? v : null;
   // CPU and memory both 0 = no telemetry from the device (the confound check says so); their zeros are not measurements.
   if ((metric === 'cpuAvg' || metric === 'memAvg') && !hasTelemetry(t)) return null;
+  // CPU alone not recorded: an average and a peak of 0 while memory was measured (a version reported 0 CPU on every run).
+  if (metric === 'cpuAvg' && (t.cpuAvg ?? 0) === 0 && (t.cpuMax ?? 0) === 0) return null;
   return typeof v === 'number' ? v : null;
 }
 
@@ -312,7 +314,7 @@ function distinct(values: string[]): string[] {
 }
 
 function hasTelemetry(t: Transaction): boolean {
-  // 1894-style records report cpuAvg/memAvg of 0 with empty sample arrays —
+  // Records without telemetry report cpuAvg/memAvg of 0 with empty sample arrays;
   // treat all-zero CPU+memory as "no telemetry captured".
   const cpu = t.cpuAvg ?? 0;
   const mem = t.memAvg ?? 0;

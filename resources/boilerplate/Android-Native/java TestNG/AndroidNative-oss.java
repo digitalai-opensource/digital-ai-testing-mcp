@@ -20,10 +20,11 @@ public class LocalAndroidTest {
         options.setCapability("digitalai:testName", "[Enter Test Name here]");
         options.setCapability("digitalai:accessKey", "[Enter Your Access key here]");
         options.setCapability("digitalai:deviceQuery", "@os='android' and @category='[Enter PHONE/TABLET here]'");
-        options.setApp("cloud:com.experitest.ExperiBank/.LoginActivity");
-        options.setAppPackage("com.experitest.ExperiBank");
-        options.setAppActivity(".LoginActivity");
+        options.setApp("[APP_CLOUD_REF]");
+        options.setAppPackage("[APP_PACKAGE]");
+        options.setAppActivity("[APP_ACTIVITY]");
         options.setCapability("autoDismissAlerts", true);
+        // Grants every permission the app declares at install; remove it to test the permission prompts themselves.
         options.setCapability("autoGrantPermissions", true);
         // System-level overlays (charging dialog, USB prompt) are NOT caught by autoDismissAlerts.
         // If they block tests, call after driver init:
@@ -38,19 +39,21 @@ public class LocalAndroidTest {
     }
 
     @Test
-    public void quickStartAndroidNativeDemo() {
+    public void [TEST_METHOD]() {
         // [BEGIN_DEMO_STEPS]
-        find(By.id("com.experitest.ExperiBank:id/usernameTextField")).sendKeys("company");
-        find(By.id("com.experitest.ExperiBank:id/passwordTextField")).sendKeys("company");
-        find(By.id("com.experitest.ExperiBank:id/loginButton")).click();
-        find(By.id("com.experitest.ExperiBank:id/makePaymentButton")).click();
-        find(By.id("com.experitest.ExperiBank:id/phoneTextField")).sendKeys("0501234567");
-        find(By.id("com.experitest.ExperiBank:id/nameTextField")).sendKeys("John Snow");
-        find(By.id("com.experitest.ExperiBank:id/amountTextField")).sendKeys("50");
-        find(By.id("com.experitest.ExperiBank:id/countryButton")).click();
-        find(By.xpath("//*[@text='Switzerland']")).click();
-        find(By.id("com.experitest.ExperiBank:id/sendPaymentButton")).click();
-        find(By.id("android:id/button1")).click();
+        // Use case: log in to the ExperiBank sample app and send a payment to Switzerland.
+        // Expected outcome: the payment is confirmed and the app is back on its home screen.
+        find(By.id("com.experitest.ExperiBank:id/usernameTextField")).sendKeys("company");  // Enter the user name -> expect: the field holds it
+        find(By.id("com.experitest.ExperiBank:id/passwordTextField")).sendKeys("company");  // Enter the password (the report records typed text: use a test-only account) -> expect: the field holds it
+        find(By.id("com.experitest.ExperiBank:id/loginButton")).click();  // Log in -> expect: the home screen with Make Payment
+        find(By.id("com.experitest.ExperiBank:id/makePaymentButton")).click();  // Open Make Payment -> expect: the payment form
+        find(By.id("com.experitest.ExperiBank:id/phoneTextField")).sendKeys("0501234567");  // Enter the phone number -> expect: the field holds it
+        find(By.id("com.experitest.ExperiBank:id/nameTextField")).sendKeys("John Snow");  // Enter the payee name -> expect: the field holds it
+        find(By.id("com.experitest.ExperiBank:id/amountTextField")).sendKeys("50");  // Enter the amount -> expect: the field holds it
+        find(By.id("com.experitest.ExperiBank:id/countryButton")).click();  // Open the country list -> expect: the list of countries
+        find(By.xpath("//*[@text='Switzerland']")).click();  // Pick Switzerland -> expect: the form shows Switzerland
+        find(By.id("com.experitest.ExperiBank:id/sendPaymentButton")).click();  // Send the payment -> expect: a confirmation dialog
+        find(By.id("android:id/button1")).click();  // Confirm the payment -> expect: back on the home screen
         // [END_DEMO_STEPS]
     }
 

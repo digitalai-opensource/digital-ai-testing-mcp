@@ -4,7 +4,7 @@ Checks that an AI agent uses this MCP **correctly from a plain user goal**: righ
 selectors, no unconfirmed destructive or public actions. It also checks that this still holds when `MCP_TOOLSETS`
 trims the tool list.
 
-It complements the scripted acceptance test suite (kept in a separate project, not in this repository). That suite names every tool and parameter, so it tests that
+It complements the scripted acceptance tests (kept outside this repository). Those name every tool and parameter, so they test that
 tools *behave* correctly. This eval never names a tool, so it tests whether the agent *chooses* correctly — which is
 where tool descriptions and server instructions do their work.
 
@@ -64,5 +64,5 @@ do not fail the scenario. `npm run test:fidelity-score` validates the scenario d
 
 - after any change to tool descriptions, server instructions or toolsets (this is the safety net for trimming
   descriptions — see "Shrinking tool descriptions" in the development backlog)
-- before a release, alongside the scripted acceptance tests
+- before a release, alongside the acceptance tests
 - compare `all` vs a restricted mode to see whether `MCP_TOOLSETS` costs fidelity for your workflows

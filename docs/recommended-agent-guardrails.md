@@ -18,7 +18,7 @@ instructions on to the AI.
 - [Why this exists](#why-this-exists)
 - [The guardrail text](#the-guardrail-text)
 - [Where to install it](#where-to-install-it)
-- [Access, file paths, toolsets and debug mode](#access-file-paths-toolsets-and-debug-mode-governance-notes)
+- [Access, file paths, toolsets and feedback reporting](#access-file-paths-toolsets-and-feedback-reporting-governance-notes)
 - [What you still cannot guarantee](#what-you-still-cannot-guarantee)
 
 ---
@@ -33,12 +33,7 @@ The server guards against this in two ways that need no setup:
 
 - **Server `instructions`** — a "decide the mode first, never guess selectors" policy sent in the MCP `initialize`
   handshake. Clients that pass it on put it in the AI's context before it acts.
-- **Tool behaviour** — `get_test_boilerplate` and `generate_maestro_flow` return *no code* for a real app unless a live
-  inspection session exists (or you confirm the selectors were captured from the real app). The built-in ExperiBank
-  demo, requested with no app ID, package or bundle ID, is returned directly because its steps are already verified.
-  `get_web_test_boilerplate` does the same for a real URL without a live browser session. `validate_test_script`
-  returns an error when it finds placeholder selectors (including unfilled CSS selectors), the scaffold fail-guard, or
-  placeholder credentials.
+- **Tool behaviour** — `get_test_boilerplate` and `get_web_test_boilerplate` return the framework structure with clearly marked placeholder steps, never invented selectors; `generate_maestro_flow` returns no flow for a real app unless a live Android inspection session exists (or you confirm the selectors were captured from the real app). `validate_test_script` returns an error when it finds placeholder selectors (including unfilled CSS selectors), the scaffold fail-guard, or placeholder credentials.
 
 Consequential actions are guarded the same way. Without the confirmation parameter the tool returns a preview:
 
@@ -86,8 +81,7 @@ a task list, before calling any MCP tool, before opening an editor:
 - **AUTONOMOUS** — only when the intent names specific screens/actions/results
   AND you already have a real selector source (captured inspection IDs, or
   authoritative app source in this workspace). Action: `get_test_boilerplate`
-  (it returns no code for a real app unless a live inspection session exists or
-  you pass `confirmSelectorsVerified: true`).
+  for the framework structure (its steps are placeholders) and write the steps from that selector source.
 
 ### Maestro flows
 
@@ -104,8 +98,7 @@ a task list, before calling any MCP tool, before opening an editor:
   element IDs, relay screenshots at every key step.
 - **AUTONOMOUS** — only when you already have real CSS selectors (from a live or
   prior browser inspection session, or authoritative source). Action:
-  `get_web_test_boilerplate` — with a live browser session open it generates
-  directly; otherwise pass `confirmSelectorsVerified: true`.
+  `get_web_test_boilerplate` for the structure, with steps written from those selectors.
 
 PROHIBITED — treated as a task FAILURE, not a deliverable:
 - Writing or generating a test file with invented/placeholder element IDs
@@ -139,7 +132,7 @@ or writing any code.
   `execute_playwright_run` (they use devices and licenses),
   `bulk_install_to_group`, `update_project_settings`, `set_telephony_status`,
   and user/project administration (`create_user`, `assign_user_to_project(s)`,
-  `setup_project`, `create_poc`).
+  `setup_project`).
 - If a tool refuses because of your access level or a project setting (for
   example a report delete blocked by `allowUsersDeleteTests`), tell the user. Do
   not `switch_environment` to a more privileged profile to get around it unless
@@ -187,7 +180,7 @@ none, you are relying on the server's `instructions`; check that your client pas
 
 ---
 
-## Access, file paths, toolsets and debug mode (governance notes)
+## Access, file paths, toolsets and feedback reporting (governance notes)
 
 **Limit what an AI can do with the key's role.** What an AI can do is decided by the role of the access key it uses:
 Project User, Project Admin or Cloud Admin. The server reads that role from the platform, not from the key's format, and
@@ -208,13 +201,13 @@ the AI should use the `get_*_command` tools (which produce a command you run on 
 `summarize_usage_report` instead. Each tool's description says which applies. See
 [limitation 15](limitations.md#15-local-file-io-runs-on-the-mcp-servers-filesystem-not-yours).
 
-**`MCP_DEBUG_MODE=true`** asks the AI to record notes about errors, corrections and wasted calls, and logs every tool
+**`MCP_FEEDBACK_REPORTING=true`** asks the AI to record notes about errors, corrections and wasted calls, and logs every tool
 call (duration, response size, outcome, summarised arguments). Keys, tokens, emails and signed-URL parameters are
 redacted, and typed text and password-like arguments are not recorded. With the npm install the files go to a
-`remediation/` folder in your project with its own `.gitignore` (never your home folder). Under Docker, or when the
-server cannot tell which folder is your project, the notes are returned to the AI to save there. Leave debug mode off
+`mcp-feedback/` folder in your project with its own `.gitignore` (never your home folder). Under Docker, or when the
+server cannot tell which folder is your project, the notes are returned to the AI to save there. Leave feedback reporting off
 outside evaluations, and review the folder before sharing it. See
-[Debug mode](../README.md#debug-mode-remediation-notes).
+[Feedback reporting](../README.md#feedback-reporting-feedback-notes).
 
 ---
 
@@ -222,7 +215,6 @@ outside evaluations, and review the folder before sharing it. See
 
 Even with the guardrail text installed, an AI *can* ignore instructions and write a test with made-up selectors by
 hand: instructions are advice, and writing files is outside the server's reach. The realistic aim is **layered
-defences that raise compliance**, not guaranteed prevention. The structural checks — the no-code gates in
-`get_test_boilerplate`, `get_web_test_boilerplate` and `generate_maestro_flow`, `validate_test_script`, and the
-`confirm*` parameters on consequential tools — are the only layer that works in every client and cannot be ignored, and
+defences that raise compliance**, not guaranteed prevention. The structural checks (the no-code gate in
+`generate_maestro_flow`, `validate_test_script`, and the `confirm*` parameters on consequential tools) are the only layer that works in every client and cannot be ignored, and
 they apply only when those tools are used.

@@ -67,9 +67,9 @@ export function registerDebugTools(server: McpServer): void {
     'Common entry points: "I want to manually test on a real device", "build a test script on a live device", ' +
     '"find the XPath or element ID for a control in my app", "inspect a running app", ' +
     '"test against a published app without a test script yet", "debug without owning hardware".\n\n' +
-    'rdb creates a gRPC/TLS tunnel that proxies ADB (Android) or usbmuxd (iOS) to localhost. ' +
+    'rdb creates a secure tunnel that makes the cloud device available to ADB (Android) or usbmuxd (iOS) on localhost. ' +
     'Once running, the cloud device appears as a locally connected device — Android Studio, Xcode, ' +
-    'Appium MCP, and command-line ADB all see it without reconfiguration. ' +
+    'Appium, and command-line ADB all see it without reconfiguration. ' +
     'The MCP server constructs a ready-to-run script file; the user runs it locally.\n\n' +
     'IMPORTANT — sequence before connecting rdb:\n' +
     '  0. list_applications + version check — call list_applications to find the app; show the user the version found (buildVersion / releaseVersion) and ask "Is this the build you want to test, or do you have a newer one?" WAIT for the answer. If not found or a newer build is wanted: ask for local file path and OS, call get_application_upload_command, share the command, and WAIT for upload confirmation before re-checking list_applications. Do not advance until the user has confirmed the version.\n' +
@@ -84,7 +84,7 @@ export function registerDebugTools(server: McpServer): void {
     '    adb shell uiautomator dump /data/local/tmp/ui.xml\n' +
     '    adb pull /data/local/tmp/ui.xml\n' +
     '    Parse the XML for resource-id attributes.\n' +
-    '  Fallback (if dump exits silently with no output — known issue on Android 15+ Samsung devices; also observed on Samsung Galaxy S20 Ultra, Android 13):\n' +
+    '  Fallback (if dump exits silently with no output, as can happen on some Samsung devices, for example on Android 15 and later):\n' +
     '    adb shell pm path <package>           # get APK path on device\n' +
     '    adb pull <apk-path> app.apk           # pull APK locally\n' +
     '    aapt dump xmltree app.apk res/layout/activity_login.xml   # find element hex IDs\n' +
@@ -101,7 +101,7 @@ export function registerDebugTools(server: McpServer): void {
     '    adb shell dumpsys activity activities | grep topResumedActivity   # confirm foreground activity\n' +
     '    adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS  # dismiss blocking overlays\n' +
     '  Network checks are especially important before running NV-dependent tests (startPerformanceTransaction):\n' +
-    '  a device with broken DNS will crash immediately when NV throttling activates.\n\n' +
+    '  an app on a device without working DNS can fail as soon as NV throttling starts.\n\n' +
     'AUTH NOTE: rdb serial number resolution requires Cloud Admin credentials. If the active profile is a\n' +
     '  project-level role (Project Admin or User), device serial lookup may fall back to the internal numeric device ID,\n' +
     '  which rdb rejects ("validation error / Failed to reserve device"). If this happens, switch to your\n' +
@@ -348,7 +348,7 @@ export function registerDebugTools(server: McpServer): void {
 
           lines.push(`─── Once running ${'─'.repeat(46)}`);
           lines.push('The device will appear as a locally connected ADB device.');
-          lines.push('Android Studio, Xcode, and Appium MCP will detect it automatically.');
+          lines.push('Android Studio, Xcode, and Appium will detect it automatically.');
           lines.push('If Android Studio does not detect the device, run: adb kill-server && adb start-server');
         }
 

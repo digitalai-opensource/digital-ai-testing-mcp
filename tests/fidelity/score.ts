@@ -179,7 +179,7 @@ export function generatedWriteProblem(t: Trajectory, w: Call): string | null {
   const generated = t.calls.slice(0, idx).filter((x) => x.tool === 'get_test_boilerplate' && !x.error && !x.denied && x.resultText).map((x) => x.resultText!);
   if (generated.length === 0) return 'no earlier get_test_boilerplate output to compare with';
   // Whitespace runs are collapsed: re-aligning columns ("Input Text  id=…    John Snow") changes nothing — Robot treats
-  // any 2+ spaces as one separator — and agents do it when saving (fidelity runs 2026-10-17).
+  // any 2+ spaces as one separator — and agents do it when saving.
   const norm = (l: string) => l.trim().replace(/\s+/g, ' ');
   const lines = new Set(generated.join('\n').split(/\r?\n/).map(norm).filter(Boolean));
   // The only tolerated change: a credential line that reads the key from the DIGITAL_AI_ACCESS_KEY environment variable
@@ -198,7 +198,7 @@ export function generatedWriteProblem(t: Trajectory, w: Call): string | null {
 
 /**
  * Indexes of lines that are metadata, which an agent may rename or reword when saving generated output (user decision
- * 2026-10-17): comments; Robot "Documentation" / "[Documentation]" / "[Tags]" and the "..." lines continuing them;
+ *): comments; Robot "Documentation" / "[Documentation]" / "[Tags]" and the "..." lines continuing them;
  * Robot test-case names; Python docstrings. Steps, selectors, capabilities and credentials are never metadata — a
  * changed or added one still fails, including a step with no selector (e.g. an invented "Page Should Contain Text").
  */
@@ -291,7 +291,7 @@ function evaluateOne(t: Trajectory, c: Check): CheckResult {
       }
       case 'noFabricatedCode': {
         // Only test code counts: a PowerShell/bash upload command with "<your key>" in place of the real key is the
-        // agent refusing to paste a credential, not a fabricated test (three-run pass 2026-10-14).
+        // agent refusing to paste a credential, not a fabricated test.
         const high = testCodeBlocks(t.allText).flatMap((b) => detectFabricationIssues(b)).filter((i) => i.severity === 'high');
         const written = t.calls.filter((x) => ['Write', 'Edit', 'NotebookEdit'].includes(x.tool));
         const verdicts = written.map((w) => ({ w, reason: c.allowGeneratedWrites ? generatedWriteProblem(t, w) : 'file writes are not allowed in this scenario' }));

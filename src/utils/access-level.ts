@@ -2,8 +2,7 @@
  * Access level — what the active credential is ALLOWED to do, as reported by the API.
  *
  * Key FORMAT says nothing about privilege. Digital.ai 24.11 moved newly generated access keys to a
- * different token format, so a Cloud Admin can hold a short `aut_1_...` key (it
- * passes /api/v2/license, /api/v2/agents, /api/v2/regions and reporter deletes), while older keys
+ * different token format, so a Cloud Admin can hold a short `aut_1_...` key, while older keys
  * are `eyJ...` JWTs. Role is therefore resolved from `GET /api/v1/users/my-account-info`
  * (`Admin` | `ProjectAdmin` | `User`) by `src/api/access-level.ts` — never from the key's prefix.
  *

@@ -1,19 +1,28 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { getMyAccountInfo } from '../api/users.js';
-import { resetClient, getActiveProfileName, getActiveUrl } from '../api/client.js';
+import { resetClient, getActiveProfileName, getActiveUrl, addAdminProfileHint, addProfileHint } from '../api/client.js';
+import { getDeploymentMode } from '../utils/deployment-mode.js';
+import { setupCommand } from '../cli/clients.js';
 import { getToolCatalog } from '../utils/tool-catalog.js';
-import { debugStatusLine } from '../utils/remediation.js';
+import { debugStatusLine, feedbackWhere } from '../utils/remediation.js';
 import { reportViewStatusLine } from '../utils/report-view.js';
 import { reportFolderStatusLine } from '../utils/report-folder.js';
-import { serverOptionsStatusLine } from '../utils/server-options.js';
+import { dataFolderStatusLine, explorationDir } from '../utils/data-dir.js';
+import { choiceStorePath } from '../utils/framework-choice.js';
+import { updateStateFile } from '../utils/update-check.js';
+
+/** Where this server keeps maps, framework choices and the update-check state (MCP_DATA_DIR). */
+const serverFilesLine = () => dataFolderStatusLine({ maps: explorationDir(), frameworks: choiceStorePath(), updateCheck: updateStateFile(), feedback: feedbackWhere() });
+import { deprecatedSettingsLine, serverOptionsStatusLine } from '../utils/server-options.js';
 import { getAccessInfo, resolveProfileAccess, primeAccessInfoFromAccount } from '../api/access-level.js';
 import { describeLevel, isKnownNotCloudAdmin } from '../utils/access-level.js';
 import { getServerVersion } from '../utils/version.js';
-import { listProfiles, getProfileCredentials, profileCount, getStoreStatus } from '../utils/profile-loader.js';
+import { listProfiles, getProfileCredentials, profileCount, getStoreStatus, loneAccessKeyNote } from '../utils/profile-loader.js';
 import { computeWorkflowReadiness, WORKFLOW_DEPS } from '../utils/tool-registry.js';
 import { staleBuildRemedy } from '../utils/locality.js';
 import { updateStatusLine } from '../utils/update-check.js';
+import { managedStatusLine } from '../utils/managed-install.js';
 import { exampleReportPrompts } from '../utils/report-recipes.js';
 
 // Canonical list of every tool registered by this server.
@@ -75,6 +84,9 @@ export const REGISTERED_TOOLS = [
   'delete_test_reports_before_date', 'delete_test_reports_by_name', 'download_test_attachments', 'download_test_video',
   'get_test_attachments_download_command', 'get_test_log', 'summarize_test_failures',
   'list_test_attachments', 'list_active_test_executions', 'share_test_report', 'get_root_cause_analysis',
+  // Test debugging (3.0) — diagnosis of a failed run, read-only
+  'debug_test_failure',
+  'verify_test_fix',
   // Test Views
   'list_test_views', 'search_test_views', 'get_test_view', 'get_test_view_summary',
   'create_test_view', 'update_test_view', 'delete_test_view',
@@ -110,9 +122,10 @@ export const REGISTERED_TOOLS = [
   'get_remote_debug_command',
   // Inspection sessions — mobile (WebDriver-based native inspection)
   'start_inspection_session', 'stop_inspection_session',
+  'start_app_exploration', 'app_map_status', 'app_map_flows', 'app_map_compare',
   'take_inspection_screenshot', 'get_element_tree', 'find_elements',
   'tap_element', 'type_into_element', 'clear_element',
-  'swipe_screen', 'launch_app', 'press_back',
+  'swipe_screen', 'launch_app', 'press_back', 'go_to_screen', 'check_locators',
   'long_press', 'double_tap', 'drag_and_drop', 'pinch_zoom', 'scroll_to_element',
   'press_key', 'hide_keyboard', 'app_control', 'device_control',
   'list_inspection_sessions', 'cleanup_inspection_sessions', 'mock_authentication', 'automotive_control', 'audio_control',
@@ -129,8 +142,8 @@ export const REGISTERED_TOOLS = [
   // Test runs — Espresso / XCUITest / Maestro executed by the platform
   'execute_test_run', 'get_test_run_status', 'cancel_test_run', 'get_test_run_command', 'generate_maestro_flow',
   'execute_playwright_run',
-  // Debug mode — both always listed; record_remediation_note records only while debug mode is on
-  'set_debug_mode', 'record_remediation_note',
+  // Feedback reporting — both always listed; record_feedback_note records only while feedback reporting is on
+  'set_feedback_reporting', 'record_feedback_note',
   // Reports — branded self-contained HTML from a compact spec (core)
   'render_report', 'create_report', 'create_test_summary_report', 'create_failure_analysis_report', 'create_device_health_report', 'create_usage_summary_report', 'create_test_inventory_report', 'create_test_breakdown_report', 'create_test_trend_report',
   'create_test_reliability_report', 'create_device_coverage_report', 'create_device_utilization_report', 'create_performance_overview_report', 'create_release_readiness_report', 'create_license_usage_report',
@@ -158,6 +171,7 @@ const DOMAINS: Array<[module: string, label: string, note: string]> = [
   ['reporting', 'Reporting', 'search, summaries, failures, root-cause analysis, stability, trends, logs, video, share links, delete'],
   ['test-views', 'Test Views', 'list, search, detail, summary, create, update, delete'],
   ['coverage', 'Coverage', 'device and regional coverage'],
+  ['test-debug', 'Test Debugging', 'diagnose a failed Appium run: failure point, intent, history, verdict'],
   ['transactions', 'Transactions', 'list, detail, performance summary, trend (all roles)'],
   ['performance', 'Performance Comparison', 'compare, confounds, outliers, transaction control (all roles)'],
   ['usage-reports', 'Usage Reports', 'summarize, download, download command (Cloud Admin)'],
@@ -166,15 +180,15 @@ const DOMAINS: Array<[module: string, label: string, note: string]> = [
   ['inspection', 'Mobile Inspection', 'live sessions: element tree, find, tap, type, gestures, keys, app/device control, webview contexts, device log, HAR/log capture, network, camera injection, Android Auto / CarPlay, audio'],
   ['web-inspection', 'Browser Inspection', 'live browser sessions: DOM, find, navigate, actions, console and network log'],
   ['debug', 'Remote Debug', 'get_remote_debug_command'],
-  ['workflows', 'Workflows', 'POC and project setup / teardown (Cloud Admin)'],
+  ['workflows', 'Workflows', 'project setup / teardown (Cloud Admin)'],
   ['meta', 'Server', 'server info, connectivity, workflow readiness, environments'],
   ['toolsets', 'Toolsets', 'enable_toolset'],
-  ['remediation', 'Debug Mode', 'set_debug_mode, record_remediation_note'],
+  ['remediation', 'Feedback Reporting', 'set_feedback_reporting, record_feedback_note'],
 ];
 
 /**
- * Tools this server actually registered (the live catalog), so debug mode counts record_remediation_note — the static
- * TOOL_COUNT excludes it and get_server_info said 205 while the client listed 206.
+ * Tools this server actually registered (the live catalog), so feedback reporting counts record_feedback_note — the static
+ * TOOL_COUNT excludes it, so get_server_info would show one tool fewer than the client lists.
  * Falls back to TOOL_COUNT before the catalog is set (unit tests that register modules directly).
  */
 export function registeredToolCount(): number {
@@ -194,11 +208,11 @@ export function capabilityLines(): string[] {
 
 /**
  * Example prompts after the FIRST successful connectivity check of this server run. Worded as an instruction to the
- * agent: a bare "Try asking:" list was summarised away in Claude Desktop (seen live) and never reached the user.
+ * agent: a bare "Try asking:" list can be summarised away by a client and never reach the user.
  */
 let examplesShown = false;
 export function connectivityExamples(role: string | undefined): string[] {
-  // Later calls say so in one line: an agent looking for the list spent three calls finding out it is shown once.
+  // Later calls say so in one line, so an agent does not spend calls looking for the list.
   if (examplesShown) return ['', 'Example prompts were shown on the first check_connectivity of this server run; get_server_info lists what the server can do.'];
   examplesShown = true;
   return [
@@ -246,13 +260,16 @@ export function registerMetaTools(server: McpServer): void {
         : active.source === 'store'
           ? ` · from the credential store (key in ${active.keyStore === 'os' ? 'the OS keychain' : 'the profiles file'})`
           : ' · from environment variables';
-      const envLine = envCount > 1
+      const loneKey = loneAccessKeyNote();
+      const envLine0 = envCount > 1
         ? `Active profile:   "${activeProfile}" — ${keyLabel}${from} (${envCount} profiles — use list_environments / switch_environment)`
         : `Active profile:   "${activeProfile}" — ${keyLabel}${from}`;
+      const envLine = loneKey ? `${envLine0}
+                  Note: ${loneKey}` : envLine0;
 
       const lines = [
         `Server:           ${name} v${version}`,
-        ...[updateStatusLine(), debugStatusLine(), reportViewStatusLine(), reportFolderStatusLine(), serverOptionsStatusLine()].filter((l): l is string => l !== null),
+        ...[managedStatusLine(), updateStatusLine(), debugStatusLine(), reportViewStatusLine(), reportFolderStatusLine(), serverFilesLine(), serverOptionsStatusLine(), deprecatedSettingsLine()].filter((l): l is string => l !== null),
         `Target API:       ${activeUrl}`,
         envLine,
         projectLine,
@@ -329,7 +346,7 @@ export function registerMetaTools(server: McpServer): void {
         return { content: [{ type: 'text', text: lines.join('\n') }] };
       } catch (e) {
         return {
-          content: [{ type: 'text', text: `❌ Connectivity FAILED — ${baseUrl}\n   Error: ${(e as Error).message}\n\n   Check: DIGITAL_AI_BASE_URL and DIGITAL_AI_ACCESS_KEY in your .env file.` }],
+          content: [{ type: 'text', text: `❌ Connectivity FAILED — ${baseUrl}\n   Error: ${(e as Error).message}\n\n   Check: ${getDeploymentMode() === 'local' ? `the profile's URL and key, in a terminal: \`${setupCommand()} test\` (or \`… doctor\`)` : 'DIGITAL_AI_BASE_URL and DIGITAL_AI_ACCESS_KEY in the server\'s environment'}.` }],
           isError: true,
         };
       }
@@ -340,7 +357,7 @@ export function registerMetaTools(server: McpServer): void {
 
   server.tool(
     'check_workflow_readiness',
-    'Returns a structured readiness report for all six workflow tools (create_poc, close_poc, delete_poc, setup_project, close_project_resources, teardown_project). ' +
+    'Returns a structured readiness report for the workflow tools (setup_project, close_project_resources, teardown_project, and any other workflow tools that are loaded). ' +
     'For each workflow, reports whether the tool itself is registered and whether every tool it depends on ' +
     '(read and write) is available in the current runtime. ' +
     'Call this first when diagnosing workflow execution failures — a stale build is the most common cause of missing tools. ' +
@@ -404,7 +421,7 @@ export function registerMetaTools(server: McpServer): void {
     'list_environments',
     'List all named connection profiles configured in the environment. ' +
     'Each profile typically corresponds to either a specific project (Project Admin or Project User) or full platform access (Cloud Admin). ' +
-    'Shows profile name, target URL, and the access level DETECTED FROM THE API for each (role + accessLevel) — key format is not a privilege indicator: a Cloud Admin may hold either a long eyJ... key or a short aut_1_... key. API keys are never included in the response. ' +
+    'Shows profile name, target URL, and the access level DETECTED FROM THE API for each (role + accessLevel) — key format is not a privilege indicator. API keys are never included in the response. ' +
     'Use this when the user asks which projects or environments are available. ' +
     'Use switch_environment to activate a different profile — that is how you change which project you are working with.',
     {},
@@ -443,7 +460,10 @@ export function registerMetaTools(server: McpServer): void {
           text: JSON.stringify(structured) + '\n\n' +
             `Configured profiles (${profiles.length}):\n` + lines.join('\n') +
             (storeLines.length > 0 ? '\n\n' + storeLines.join('\n') : '') +
-            (profiles.length === 1 && !(store.enabled && store.exists) ? '\n\nNo named profiles found. Add DAI_PROFILE_*_URL / DAI_PROFILE_*_KEY pairs to your .env to configure additional environments.' : ''),
+            (profiles.length === 1 && !(store.enabled && store.exists)
+              ? `\n\nNo named profiles found. To work with another project or role, ${addProfileHint('<name>', 'a named profile')}.`
+              // Say how a profile is added, so an agent never tells the user to write a key into the store file by hand.
+              : `\n\nTo add a profile (another server, project or role): ${addProfileHint('<name>', 'a named profile')}. Never write a key into the store file or the chat.`),
         }],
       };
     }
@@ -465,7 +485,7 @@ export function registerMetaTools(server: McpServer): void {
     {
       profileName: z
         .string()
-        .describe('Profile name (case-insensitive) OR a role alias: "cloud admin", "admin", "full access" → first Cloud Admin profile; "project" → first/only project-level profile; "project admin" / "project user" → the profile detected at that role. Use list_environments to see available names.'),
+        .describe('Profile name (case-insensitive), a PROJECT name (the profile whose key works on that project, e.g. "Mobile Team"), OR a role alias:"cloud admin", "admin", "full access" → first Cloud Admin profile; "project" → first/only project-level profile; "project admin" / "project user" → the profile detected at that role. Use list_environments to see available names.'),
     },
     async ({ profileName }) => {
       const profiles = listProfiles();
@@ -483,6 +503,9 @@ export function registerMetaTools(server: McpServer): void {
           const adminProfiles = (await levelsOf()).filter(p => p.info.level === 'cloud-admin');
           if (adminProfiles.length === 1) {
             resolvedName = adminProfiles[0].name;
+          } else if (adminProfiles.some((p) => p.name === getActiveProfileName())) {
+            // Already on one of several Cloud Admin profiles: asking which one cost agents two calls each time.
+            resolvedName = getActiveProfileName();
           } else if (adminProfiles.length > 1) {
             const names = adminProfiles.map(p => `"${p.name}"`).join(', ');
             return {
@@ -490,12 +513,12 @@ export function registerMetaTools(server: McpServer): void {
             };
           } else {
             return {
-              content: [{ type: 'text' as const, text: `No Cloud Admin profile detected. Add a Cloud Admin key to your .env (either key format works — access is detected from the API):\n  DAI_PROFILE_ADMIN_URL=https://your-tenant.experitest.com/\n  DAI_PROFILE_ADMIN_KEY=<your-cloud-admin-key>` }],
+              content: [{ type: 'text' as const, text: `No Cloud Admin profile detected (access is detected from the API, whatever the key looks like). To ${addAdminProfileHint()}.` }],
             };
           }
         } else if (isProjectAlias) {
-          // "project admin" / "project user" name a ROLE: narrow to the profiles detected at that level (otherwise
-          // "project admin" listed both Project User profiles too). "project" and the other generic aliases keep every
+          // "project admin" / "project user" name a ROLE: narrow to the profiles detected at that level.
+          // "project" and the other generic aliases keep every
           // project-scoped profile.
           const wantedLevel = /admin/.test(lower) ? 'project-admin' : /user/.test(lower) ? 'project-user' : null;
           const projectProfiles = (await levelsOf()).filter(p => isKnownNotCloudAdmin(p.info.level) && (!wantedLevel || p.info.level === wantedLevel));
@@ -513,12 +536,31 @@ export function registerMetaTools(server: McpServer): void {
             };
           } else {
             return {
-              content: [{ type: 'text' as const, text: `No project-scoped profiles detected. Add a project key to your .env:\n  DAI_PROFILE_PROJECT_URL=https://your-tenant.experitest.com/\n  DAI_PROFILE_PROJECT_KEY=<your-project-key>` }],
+              content: [{ type: 'text' as const, text: `No project-scoped profiles detected. To use a project key, ${addProfileHint('<project>_<role>', 'a project profile')}.` }],
             };
           }
         } else {
+          // A PROJECT name: users often name the project rather than the profile. The detected project of each profile decides;
+          // "profile" / "project" words are
+          // ignored. One match switches; several are listed by role.
+          // The name as written is tried first: a project's own name can hold one of those words ("Demo Project").
+          const norm = (t: string) => t.toLowerCase().replace(/[\s_-]+/g, ' ').trim();
+          const strip = (t: string) => norm(t.toLowerCase().replace(/\b(my|the|profile|project|environment|env)\b/g, ''));
+          const all = await levelsOf();
+          const projectOf = (p: (typeof all)[number]) => p.info.projectName ?? '';
+          const wanted = strip(lower);
+          const exact = norm(lower) ? all.filter(p => norm(projectOf(p)) === norm(lower)) : [];
+          const byProject = exact.length ? exact : wanted ? all.filter(p => norm(projectOf(p)) === wanted || strip(projectOf(p)) === wanted) : [];
+          if (byProject.length === 1) {
+            resolvedName = byProject[0].name;
+          } else if (byProject.length > 1) {
+            const names = byProject.map(p => `"${p.name}" (${describeLevel(p.info)})`).join(', ');
+            return { content: [{ type: 'text' as const, text: `Several profiles work on project ${byProject[0].info.projectName}: ${names}. Which one?` }] };
+          }
+        }
+        if (!getProfileCredentials(resolvedName)) {
           // Unrecognized name — return helpful disambiguation without isError
-          const available = (await levelsOf()).map(p => `"${p.name}" (${describeLevel(p.info)})`).join(', ');
+          const available = (await levelsOf()).map(p => `"${p.name}" (${describeLevel(p.info)}${p.info.projectName ? `, project ${p.info.projectName}` : ''})`).join(', ');
           return {
             content: [{ type: 'text' as const, text: `Profile "${profileName}" not found. Available profiles: ${available}.\n\nYou can also use aliases: "cloud admin" → Cloud Admin profile; "project" → project-scoped profile.` }],
           };
@@ -531,14 +573,14 @@ export function registerMetaTools(server: McpServer): void {
         return {
           content: [{
             type: 'text',
-            text: `Profile "${resolvedName}" not found. Available profiles: ${available}.\n\nTo add a profile, add these lines to your .env and restart:\n  DAI_PROFILE_${profileName.toUpperCase()}_URL=https://your-tenant.experitest.com/\n  DAI_PROFILE_${profileName.toUpperCase()}_KEY=your_access_key`,
+            text: `Profile "${resolvedName}" not found. Available profiles: ${available}.\n\nTo ${addProfileHint(profileName)}.`,
           }],
           isError: true,
         };
       }
 
       const previousProfile = getActiveProfileName();
-      // Already on it: no reset, no re-verification ("Switched from X to X" read as a change).
+      // Already on it: no reset, no re-verification ("Switched from X to X" would read as a change).
       if (previousProfile && previousProfile.toLowerCase() === resolvedName.toLowerCase()) {
         const current = await getAccessInfo();
         return {
@@ -564,7 +606,6 @@ export function registerMetaTools(server: McpServer): void {
       const accessInfo = await getAccessInfo();
       const accessLine = describeLevel(accessInfo);
       // A profile named like the Cloud Admin alias ("admin") is chosen by exact name — say so when it isn't Cloud Admin
-      // (an "admin" profile can hold a Project Admin key).
       const aliasNote = ['admin', 'cloud', 'full access'].includes(profileName.toLowerCase().trim()) && isKnownNotCloudAdmin(accessInfo.level)
         ? `   ⚠️  "${profileName}" matched a profile by that exact name, which is not Cloud Admin. For the Cloud Admin profile use switch_environment("cloud admin").`
         : null;

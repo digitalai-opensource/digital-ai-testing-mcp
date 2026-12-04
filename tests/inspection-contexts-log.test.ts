@@ -1,5 +1,5 @@
 /**
- * Release 2, as seen on Appium Server (Galaxy Note 20 / iPhone 13 Pro Max) and reproduced here
+ * Release 2, 
  * against a stub Grid:
  *  - Appium Settings API: one POST /appium/settings per W3C session makes POST /elements carry attributes inline;
  *    UiAutomator2 honours text/rect/enabled/displayed (not class/resource-id), XCUITest type/label/rect/enabled/displayed

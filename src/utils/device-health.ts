@@ -1,7 +1,7 @@
 /**
  * Per-device failure analysis over reporter runs (find_unhealthy_devices). Pure — fixture-tested.
  *
- * Idea from the dai-continuous-testing ddm_concept repo: a device that is "Available" can still be the reason tests fail
+ * A device that is "Available" can still be the reason tests fail
  * (wrong screen left over, stuck dialog, broken network). Status-based health checks cannot see that; the reporter can.
  * The platform classifies every failure (errorCategory):
  * device / environment / network / framework_error point at infrastructure; assertion / script / application at the

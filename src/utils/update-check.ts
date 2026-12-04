@@ -23,9 +23,11 @@
 import { readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { dataPath } from './data-dir.js';
 import { fileURLToPath } from 'url';
 import { getDeploymentMode } from './deployment-mode.js';
 import { withNudge } from './remediation.js';
+import { getServerVersion, setupSpec } from './version.js';
 
 export const RELEASES_REPO = 'digitalai-opensource/digital-ai-testing-mcp';
 export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -70,8 +72,12 @@ export interface UpdateState {
   notifiedVersion?: string;
 }
 
-export function updateStateFile(): string {
-  return join(tmpdir(), 'digital-ai-testing-mcp-update-check.json');
+/**
+ * In MCP_DATA_DIR when it is set (under Docker a mounted folder keeps the once-a-day limits across container starts),
+ * else the temp folder.
+ */
+export function updateStateFile(env: NodeJS.ProcessEnv = process.env): string {
+  return dataPath('update-check.json', env) ?? join(tmpdir(), 'digital-ai-testing-mcp-update-check.json');
 }
 
 const time = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : undefined);
@@ -111,16 +117,19 @@ export function isWithinInterval(at: number | undefined, now: number): boolean {
 
 // ── How this process was installed → how to update it ────────────────────────
 
-export type InstallKind = 'npm' | 'npx' | 'source' | 'docker';
+export type InstallKind = 'npm' | 'npx' | 'source' | 'docker' | 'managed';
 
 /**
  * docker — any deployment mode but local (an unset mode is local outside a container). Under local, the path of the running code tells the rest:
  * npx runs from <npm cache>/_npx/…, an npm install from …/node_modules/digital-ai-testing-mcp/…, and anything else is a
  * source checkout (git clone + npm run build).
  */
-export function installKind(modulePath: string = fileURLToPath(import.meta.url)): InstallKind {
+export function installKind(modulePath: string = fileURLToPath(import.meta.url), env: NodeJS.ProcessEnv = process.env): InstallKind {
   if (getDeploymentMode() !== 'local') return 'docker';
   const p = modulePath.replace(/\\/g, '/');
+  // Started by the managed launcher (start.mjs → versions/<version>/…): see src/utils/managed-install.ts.
+  const root = env.MCP_INSTALL_ROOT?.trim().replace(/\\/g, '/');
+  if (root && p.toLowerCase().startsWith(`${root.toLowerCase()}/versions/`)) return 'managed';
   if (p.includes('/_npx/')) return 'npx';
   if (p.includes('/node_modules/digital-ai-testing-mcp/')) return 'npm';
   return 'source';
@@ -128,7 +137,7 @@ export function installKind(modulePath: string = fileURLToPath(import.meta.url))
 
 const RESTART = 'restart your AI client or reconnect this MCP server';
 
-export function updateSteps(kind: InstallKind = installKind(), platform: NodeJS.Platform = process.platform): string {
+export function updateSteps(kind: InstallKind = installKind(), platform: NodeJS.Platform = process.platform, version: string = getServerVersion()): string {
   switch (kind) {
     case 'npm':
       // npm.cmd on Windows: Windows PowerShell's default execution policy refuses npm.ps1 (see npxCommand in version.ts).
@@ -141,6 +150,15 @@ export function updateSteps(kind: InstallKind = installKind(), platform: NodeJS.
         `${RESTART[0].toUpperCase()}${RESTART.slice(1)} — npx fetches the newest release when the server starts. ` +
         'If it still reports the old version, name the package `digital-ai-testing-mcp@latest` in the client configuration.'
       );
+    case 'managed': {
+      // A pinned managed install: the user moves it on with setup (an install that follows a channel updates itself).
+      // A beta follows betas: `latest` is older than a beta, so it would never move, and the @latest setup may predate
+      // update-policy.
+      const beta = version.includes('-');
+      const npx = platform === 'win32' ? 'npx.cmd' : 'npx';
+      return `Run \`${npx} -y ${setupSpec(version)} setup update-policy ${beta ? 'next' : 'latest'}\` to follow ${beta ? 'betas' : 'releases'} from now on ` +
+        `(or \`… setup clients add\` with the exact version to stay pinned to that one), then ${RESTART}.`;
+    }
     case 'source':
       return `In the server's folder run \`git pull\`, \`npm ci\` and \`npm run build\`, then ${RESTART}.`;
     case 'docker':
@@ -167,12 +185,26 @@ export function updateNotice(latest: string, current: string, kind: InstallKind 
 
 // ── What the check found (per process) ───────────────────────────────────────
 
-let available: { latest: string; current: string } | null = null;
+let available: { latest: string; current: string; installed?: boolean } | null = null;
 let noticeSettled = false;
 
 /** Called by runUpdateCheck: the newer release, or null when the server is up to date. */
 export function setAvailableUpdate(latest: string | null, current: string): void {
   available = latest ? { latest, current } : null;
+}
+
+/** Called by the managed updater: a newer version is INSTALLED and starts with the next start of the server. */
+export function setInstalledUpdate(version: string, current: string): void {
+  available = { latest: version, current, installed: true };
+}
+
+/** The notice for an update the managed copy already installed: only a restart is needed. */
+export function installedNotice(version: string, current: string): string {
+  return (
+    `UPDATE INSTALLED: digital-ai-testing-mcp v${version} is installed and starts the next time this MCP server starts ` +
+    `(this one is v${current}). Tell the user once, after finishing their current request: restart the AI client or ` +
+    `reconnect this MCP server to use it. Nothing else to do. Release notes: ${releaseUrl(version)}`
+  );
 }
 
 export function getAvailableUpdate(): { latest: string; current: string } | null {
@@ -187,6 +219,7 @@ export function resetUpdateCheckForTests(): void {
 /** Status line for get_server_info / check_connectivity while an update is pending; null otherwise. */
 export function updateStatusLine(): string | null {
   if (!available || !isUpdateCheckEnabled()) return null;
+  if (available.installed) return `Update installed: v${available.latest} starts with the next start of this server (running v${available.current}) — restart the AI client or reconnect the server`;
   return `Update available: v${available.latest} (running v${available.current}) — ${updateSteps()}`;
 }
 
@@ -202,7 +235,7 @@ export function takeUpdateNotice(opts: { now?: number; stateFile?: string } = {}
   const state = readUpdateState(opts.stateFile);
   if (state.notifiedVersion === available.latest && isWithinInterval(state.notifiedAt, now)) return null;
   writeUpdateState({ ...state, notifiedAt: now, notifiedVersion: available.latest }, opts.stateFile);
-  return updateNotice(available.latest, available.current);
+  return available.installed ? installedNotice(available.latest, available.current) : updateNotice(available.latest, available.current);
 }
 
 type Handler = (...a: unknown[]) => unknown;

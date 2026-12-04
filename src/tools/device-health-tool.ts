@@ -53,13 +53,13 @@ async function collectRuns(cutoff: number, maxRecords: number, projectName?: str
   }
 }
 
-// Reporter-based device health (idea: dai-continuous-testing/ddm_concept). get_device_health_summary sees status only;
+// Reporter-based device health. get_device_health_summary sees status only;
 // this sees devices that are "Available" but fail tests that pass elsewhere. Tagging changes shared device state, so it
 // is opt-in: tag alone previews, tag + confirmTagging applies.
 export function registerUnhealthyDevicesTool(server: McpServer): void {
   server.tool(
     'find_unhealthy_devices',
-    'Find devices that are making tests fail — "Available" devices whose recent runs fail far more than they should. ' +
+    'Find devices that are making tests fail — devices that look healthy to the lab (often "Available") but whose recent runs fail far more than they should. Every device with recent runs is checked, whatever its status now. ' +
     'Reads reporter runs from the last lookbackHours and, per device: fail ratio, how much of it the platform classified as ' +
     'device/environment/network/framework failures (infraShare), top causes, and tests that FAIL on this device but PASS on ' +
     'another one (the strongest sign the device, not the test, is at fault). Flags devices over failRatioThreshold (with at ' +
@@ -72,7 +72,7 @@ export function registerUnhealthyDevicesTool(server: McpServer): void {
       failRatioThreshold: z.number().min(0.05).max(1).optional().default(0.5).describe('Flag devices whose fail ratio is at least this (default 0.5).'),
       projectName: z.string().optional().describe("Scope to one project's reports."),
       maxRecords: z.number().int().min(100).max(10000).optional().default(5000).describe('Most reporter runs to scan (default 5000).'),
-      // The platform's own rule: "only digits, letters and underscores", at most 64.
+      // The platform's rule for device tags: only digits, letters and underscores, at most 64.
       tag: z.string().regex(/^\w{1,64}$/, 'Device tags may contain only letters, digits and underscores (max 64).').optional()
         .describe('Tag to put on the flagged devices, e.g. "dirty". Previews unless confirmTagging is true.'),
       confirmTagging: z.boolean().optional().describe('Must be true, together with tag, to actually tag the flagged devices.'),

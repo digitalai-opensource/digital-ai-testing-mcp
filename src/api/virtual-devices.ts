@@ -3,12 +3,12 @@ import { escapeDeviceQueryValue } from '../utils/device-query.js';
 
 // Emulator/simulator TEMPLATES (the portal's Virtual Devices page). Idle templates are not devices — list_devices,
 // list_agents and get_agent_devices never show them; they become a device only while a session runs.
-// GET /api/v2/virtual-devices/load is the portal's DevExtreme data source: 200 for Cloud Admin,
-// Project Admin and Project User alike (all saw the same catalog); Bearer auth required (X-API-KEY alone → 401).
+// GET /api/v2/virtual-devices/load lists the templates for Cloud Admin,
+// Project Admin and Project User alike (the same catalog); it needs Bearer authentication.
 // The record schema differs between platform versions: one tenant returns `imageName` (the exact template name),
-// another only `name`, a debug string like "ModelKey[osVersion=15, model=Samsung S25]", and refuses a sort on
-// `imageName` (500). So no server-side sort or field selector is sent, and both shapes are normalised here.
-// No region or agent fields exist on either; /api/v2/virtual-devices/{id} is 404.
+// another only `name`, a string like "ModelKey[osVersion=15, model=Samsung S25]", and does not support a sort on
+// `imageName`. So no server-side sort or field selector is sent, and both shapes are normalised here.
+// No region or agent fields exist on either; there is no single-template endpoint.
 
 const PAGE_SIZE = 500;
 const MAX_PAGES = 20;
@@ -49,8 +49,8 @@ const MODEL_KEY_RE = /^ModelKey\[/;
 
 /**
  * contains(@name, …) when the exact template name is known (the form a client used successfully on a tenant that
- * returns imageName; name matching is case-sensitive); otherwise @model —
- * "@os='ios' and @emulator='true' and @model='iPhone 17e'" allocated that simulator.
+ * returns imageName; name matching is case-sensitive); otherwise @model, for example
+ * "@os='ios' and @emulator='true' and @model='iPhone 17e'".
  */
 export function suggestedDeviceQuery(t: Pick<VirtualDeviceTemplate, 'templateName' | 'os' | 'model'>): string {
   const os = t.os === 'iOS' ? 'ios' : 'android';
@@ -80,8 +80,8 @@ export function normalizeVirtualDevice(raw: RawVirtualDevice): VirtualDeviceTemp
 
 /**
  * Templates that share a deviceQuery (same model, no templateName — e.g. pixel_4 on Android 13, 12 and 9) get
- * `and @version='<osVersion>'`: "… @model='pixel_4' and @version='13'" allocates
- * pixel_4_api_33 and "@version='99'" answers "No available device matching". Unique queries are left unchanged.
+ * `and @version='<osVersion>'`. For example "… @model='pixel_4' and @version='13'" selects
+ * the Android 13 template, and a version no template has matches no device. Unique queries are left unchanged.
  * A query that still cannot single out its template — the shared group's member without an osVersion (its query also
  * matches the versioned ones), or two templates with the same model AND version — is flagged ambiguousQuery: no device
  * query attribute separates them, so the agent is told rather than handed a query that may allocate the other one.
@@ -114,7 +114,7 @@ export function disambiguateByVersion(templates: VirtualDeviceTemplate[]): Virtu
   });
 }
 
-/** Every template in the catalog, paged (the catalog is small — ~150 on a busy tenant). */
+/** Every template in the catalog, paged (the catalog is small). */
 export async function listVirtualDeviceTemplates(): Promise<VirtualDeviceTemplate[]> {
   try {
     // Deduped by id: a platform version that ignores `skip` would otherwise return the same page MAX_PAGES times.

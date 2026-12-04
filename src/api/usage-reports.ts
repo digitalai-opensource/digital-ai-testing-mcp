@@ -5,7 +5,7 @@ import { USAGE_REPORT_TYPES, usageReportUtcMs, type UsageReportType } from '../u
 import { parseCsv, parseCsvSections } from '../utils/csv.js';
 import { pickSection, sectionHasColumns, summarizeRows, type SummarizeOptions, type SummaryResult } from '../utils/usage-report-summary.js';
 
-// v2 API — Cloud Admin only. A project-level key (Project Admin
+// v2 API — Cloud Admin only. a project-level key (Project Admin
 // or Project User) gets a 403 "This endpoint requires Cloud Admin access", same
 // as list_agents/list_regions/etc.
 
@@ -27,9 +27,9 @@ export function buildUsageReportPath(reportType: UsageReportType, params: UsageR
 }
 
 /**
- * Wall-clock cap on one usage-report fetch (USAGE_REPORT_TIMEOUT_MS overrides). One
- * unfiltered month of Device Reservations was ~12 MB / ~40k rows; the platform had it ready in ~4 s and the remaining
- * 1–4 minutes was transfer (three of them in one agent session blew a 10-minute budget). axios's idle timeout never fires on a streaming
+ * Wall-clock cap on one usage-report fetch (USAGE_REPORT_TIMEOUT_MS overrides). A large report can take
+ * minutes to transfer; building it is quick, the transfer is the slow part.
+ * axios's idle timeout never fires on a streaming
  * response, so without this cap a tool call can block for as long as the platform keeps sending.
  */
 export const DEFAULT_USAGE_REPORT_TIMEOUT_MS = 240_000;
@@ -48,8 +48,8 @@ export interface UsageReportCsv {
 export interface FetchUsageReportOptions {
   /**
    * Called once with the FIRST section's header row as soon as the blank line that ends it arrives. Return true to
-   * stop reading there. The platform generates the whole CSV in ~4 s and the rest of the
-   * 1–4 minutes is transferring ~12 MB of per-reservation rows — rows a per-project summary never looks at.
+   * stop reading there. The rest of a large CSV is
+   * per-reservation rows, which a per-project summary never looks at.
    */
   stopAfterFirstSection?: (headers: string[]) => boolean;
   /** Cancels the download (a background report job being cancelled). */
@@ -97,7 +97,7 @@ export async function fetchUsageReportCsv(
     const stream = await apiDownloadStream(path, {
       signal: deadline.signal,
       // The cap also governs the wait for the first byte: the platform builds the whole CSV before it sends one, and the
-      // client's default 30 s cut a 35 s build off, three times over (the retry) — for download_usage_report and
+      // client's default 30 s would cut a long build off (and retry it), for download_usage_report and
       // summarize_usage_report too, long before USAGE_REPORT_TIMEOUT_MS. With an explicit cap (report recipes) a
       // timed-out build is not retried either.
       timeoutMs,
@@ -110,7 +110,7 @@ export async function fetchUsageReportCsv(
     const chunks: Buffer[] = [];
     let probe = '';
     // A StringDecoder carries a multi-byte character split across chunks over to the next write; decoding each chunk
-    // on its own would put U+FFFD into the first section's bytes (a project called "Zürich QA" became two groups).
+    // on its own would put U+FFFD into the first section's bytes (a project name with an accented letter would split into two groups).
     const decoder = new StringDecoder('utf8');
     let decided = !opts.stopAfterFirstSection;
     let firstSection: Buffer | null = null;
@@ -163,7 +163,7 @@ export async function fetchUsageReportCsv(
       const scope = params.projectId || params.userId ? 'this filter' : 'no project/user filter';
       throw new Error(
         `"${reportType}" for ${params.startDate}..${params.endDate} with ${scope} was still being generated after ${Math.round(timeoutMs / 1000)} s and was abandoned. ` +
-        'The platform builds the CSV on request and an unfiltered month of Device Reservations / Users Usage is ~12 MB. ' +
+        'The platform builds the CSV on request, and an unfiltered month of Device Reservations / Users Usage can be many megabytes. ' +
         'Narrow it with projectId or userId, use a shorter date range, or hand the user get_usage_report_download_command so the ' +
         'download runs outside this tool. One report at a time: parallel requests slow each other down. ' +
         // A caller's own cap (create_report's sync limit, an estimate sample) is not the environment variable's.

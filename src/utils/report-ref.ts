@@ -1,12 +1,12 @@
 /**
  * Resolve a report reference — a UUID, a numeric test_id, or any reporter URL — to the identifier the API needs.
  *
- * Behaviour:
+ * How report references behave:
  *  - GET /reporter/api/reports/{uuid} returns the full report for every role. UUIDs are global: a project key asking
  *    for another project's report gets a clean 403 "no permission", never a different test.
- *  - Numeric test_ids are only unique per reporter scope. The same test_id can name one test
- *    for a project key and a different one for a Cloud Admin (no projectName). A numeric lookup
- *    can therefore silently return the WRONG test — prefer the UUID whenever one is available.
+ *  - Numeric test_ids are only unique per reporter scope: the same test_id can name one test for a project key
+ *    and another for a Cloud Admin (no projectName). A numeric lookup
+ *    can therefore return a different test than intended — prefer the UUID whenever one is available.
  *  - Sessions now print `/reporter/video-report/<uuid>`; 26.8 deprecated `html-report/index.html?test_id=N` in favour
  *    of `/reporter/html-report/<uuid>`. Older `/reporter/reporter/tests/<id>` links still exist in the wild.
  */

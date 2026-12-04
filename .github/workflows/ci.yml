@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'dev/**']
   pull_request:
     branches: [main]
 
@@ -24,6 +24,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # The packages that ship (npm package and Docker image) must carry no high or critical advisory. Development-only
+      # packages are left out: they never reach a user.
+      - name: Audit runtime dependencies
+        run: npm audit --omit=dev --audit-level=high
+
       - name: Lint
         run: npm run lint
 
@@ -36,3 +41,6 @@ jobs:
       # Unit + handler suites only (stub servers, no credentials). tests/api needs a live tenant and stays local.
       - name: Test (offline)
         run: npm run test:offline
+        env:
+          # Private name list for tests/public-content.test.ts (customers, partners, employees, internal projects).
+          PUBLIC_CONTENT_NAMES: ${{ secrets.PUBLIC_CONTENT_NAMES }}

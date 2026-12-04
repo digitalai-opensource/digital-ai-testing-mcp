@@ -1,4 +1,4 @@
-# Setup — do NOT run 'npm init wdio' (installs v9, incompatible with Digital.ai Appium Grid)
+# Setup: do NOT run 'npm init wdio' (it installs v9; Appium Grid projects use the wdio v7 pinned in package.json)
 
 # 1. Create the project folder
 mkdir my-appium-tests

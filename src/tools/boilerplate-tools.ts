@@ -1,18 +1,30 @@
 import { canonicalBrowserName } from '../utils/browser-name.js';
 import { z } from 'zod';
 import { caseInsensitiveEnum } from '../utils/schema.js';
-import { readFileSync } from 'fs';
-import { join, dirname } from 'path';
+import { readFileSync, existsSync, mkdirSync, writeFileSync } from 'fs';
+import { join, dirname, isAbsolute } from 'path';
 import { fileURLToPath } from 'url';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { getMyAccountInfo } from '../api/users.js';
-import { getApplicationInfo } from '../api/applications.js';
+import { getApplicationInfo, getApplications } from '../api/applications.js';
+import { getAccessInfo } from '../api/access-level.js';
+import type { Application } from '../types/digital-ai.js';
 import { getActiveUrl } from '../api/client.js';
 import { listActiveSessions, AUTOMOTIVE_RESOLUTIONS, type AutomotiveResolution } from '../api/webdriver.js';
 import { outputFormatParam, respond } from '../utils/output-format.js';
 import { staleBuildRemedy, serverFsInstallNotice, serverFsProjectDirParam } from '../utils/locality.js';
-import { isLocalFilesystem } from '../utils/deployment-mode.js';
-import { validateOutputPath } from '../utils/path-guard.js';
+import { isLocalFilesystem, getDeploymentMode } from '../utils/deployment-mode.js';
+import { validateOutputPath, validateInputPath } from '../utils/path-guard.js';
+import { resolveManifest, absoluteExplorationPath } from './exploration-tools.js';
+import { exportManifest } from '../utils/exploration-files.js';
+import { explorationDir } from '../utils/data-dir.js';
+import { repairGuardIssues } from '../utils/repair-guard.js';
+import type { Manifest } from '../api/app-crawl.js';
+import { codegenInput } from '../utils/exploration-flows.js';
+import { renderFlowTests, envVarsFor, optionalEnvVarsFor, expectEnvVarsFor, LOGIN_PASSWORD_ENV, type CodegenFlow, type CodegenLogin, type CodegenLanguage } from '../utils/flow-codegen.js';
+import { decideFramework, existingFrameworkFits, MOBILE_LANGUAGES, WEB_LANGUAGES } from '../utils/framework-choice.js';
+import { isLocalClient } from './report-tools.js';
+import { projectNoteFor } from './application-tools.js';
 import {
   ACCESS_KEY_ENV,
   JAVA_KEY_EXPR,
@@ -23,6 +35,7 @@ import {
   ensurePythonImportOs,
   addJsKeyGuard,
   ENV_EXAMPLE_FILE,
+  envExampleFor,
   CREDENTIAL_SETUP,
   CREDENTIAL_SETUP_TEXT,
 } from '../utils/credential-env.js';
@@ -183,8 +196,8 @@ export function adaptGradleForProjectType(content: string, projectType?: Project
   );
 }
 
-// ── v43 Fix D — fabricated-test detector ──────────────────────────────────────
-// A backstop for the failure the boilerplate gate cannot catch: an agent that
+// ── Fabricated-test detector ──────────────────────────────────────
+// A backstop for an agent that
 // hand-writes (or fills) a test with invented selectors and ships it. Pure string
 // scan, no network — unit-testable. High-severity hits mean the script is NOT
 // runnable as-is and must not be delivered as finished.
@@ -206,6 +219,7 @@ const SCRIPT_STEP_RE = new RegExp([
   String.raw`\$\$?\(\s*["'\x60]`,                                               // WebdriverIO $('…')
   String.raw`\bpage\.(?:locator|getBy\w+|click|fill|type|press|check)\(`,       // Playwright
   String.raw`\bnew\s+\w+(?:Screen|Page)\(`,                                     // page objects
+  String.raw`\bplatform\(\s*["'\x60]`,                                          // Node page-object screens: this.platform('id=…', '~…')
   String.raw`\s{2,}(?:id|xpath|css|accessibility_id|identifier|link|android|chain|predicate)[=:]\S`, // Robot locators
 ].join('|'));
 
@@ -221,7 +235,7 @@ export function detectFabricationIssues(content: string): ScriptIssue[] {
   const PLACEHOLDER_KEYWORDS = /\b(resource-id|selector|element|value|visible text|udid|enter|your)\b/i;
   const BARE_PLACEHOLDER_WORDS = new Set(['resource-id', 'selector', 'element', 'value', 'udid']);
   // Comment lines are skipped: the scaffold's commented examples ("// await page.fill('<selector>', '<value>')") are not
-  // steps, and flagging them kept a filled-in test failing (the Playwright scaffold).
+  // steps, and flagging them would keep a filled-in test failing.
   const isComment = (l: string) => /^\s*(\/\/|#|\*|\/\*)/.test(l);
   const lines = content.split('\n');
   const code = lines.filter((l) => !isComment(l)).join('\n');
@@ -229,6 +243,8 @@ export function detectFabricationIssues(content: string): ScriptIssue[] {
   const placeholderTokens = (text: string) => (text.match(/<[^>\n]+>/g) || []).filter((m) => {
     const inner = m.slice(1, -1).trim();
     if (!PLACEHOLDER_KEYWORDS.test(inner)) return false;
+    // Markup in a string (an HTML snippet in a web test: <input value='x'>, <option value=1>) is not a placeholder.
+    if (/[="']/.test(inner)) return false;
     // A single token with no whitespace is only a placeholder if it's an exact, lowercase, known
     // placeholder word — otherwise it's a bare identifier (a generic type parameter, a class name, etc.).
     if (!/\s/.test(inner)) return BARE_PLACEHOLDER_WORDS.has(inner);
@@ -238,7 +254,8 @@ export function detectFabricationIssues(content: string): ScriptIssue[] {
   if (angle.length) add('high', 'placeholder selectors', `Unreplaced placeholder token(s): ${[...new Set(angle)].slice(0, 4).join(', ')}`);
 
   // 2. The deliberate scaffold fail-guard / "not a real test" markers left in place.
-  const guardPresent = /raise NotImplementedError|PLACEHOLDER TEST BODY|NOT A RUNNABLE TEST|NOT A FINISHED TEST|Replace this placeholder/i.test(content);
+  // The scaffold's own texts only: a bare "raise NotImplementedError" is ordinary in customer base classes and page objects.
+  const guardPresent = /PLACEHOLDER TEST BODY|NOT A RUNNABLE TEST|NOT A FINISHED TEST|Replace this placeholder/i.test(content);
   if (guardPresent) {
     add('high', 'scaffold guard present', 'The deliberate placeholder fail-guard is still in the body — the test was never filled in with real steps.');
   }
@@ -266,16 +283,27 @@ export function detectFabricationIssues(content: string): ScriptIssue[] {
   ];
   if (cred.length) add('high', 'placeholder credentials', `Credential placeholder(s): ${[...new Set(cred)].slice(0, 4).join(', ')}`);
 
-  // 4. Known fabricated example IDs from the v43 post-mortem — illustrative, not exhaustive.
+  // 4. Commonly invented example IDs (illustrative, not exhaustive).
   const knownFab = content.match(/\b(nav_catalog|home_container)\b/g);
-  if (knownFab) add('high', 'known fabricated IDs', `Resource IDs from a prior fabrication incident: ${[...new Set(knownFab)].join(', ')}. Confirm these came from a live inspection, not a guess.`);
+  // A warning, not a failure: home_container is also an ordinary id in real apps.
+  if (knownFab) add('warn', 'known fabricated IDs', `Resource IDs often invented in place of inspected ones: ${[...new Set(knownFab)].join(', ')}. Confirm these came from a live inspection, not a guess.`);
+
+  // 4b. ExperiBank (the sample app) leftovers. Its code belongs only in a test the user asked to build against ExperiBank;
+  //     in a test of another app it means the demo was edited instead of the app being inspected.
+  const demoMarks = content.match(/com\.experitest\.ExperiBank|\b(?:usernameTextField|passwordTextField|makePaymentButton|sendPaymentButton|countryButton)\b|quickStart(?:Android|iOS|Ios)NativeDemo/g);
+  if (demoMarks) {
+    const otherApp = (content.match(/(?:appPackage|bundleId|setAppPackage|setBundleId|APP_PACKAGE|BUNDLE_ID)\W{1,6}["']?[A-Za-z][\w]*\.[\w.]+/g) ?? [])
+      .some((m) => !/experibank/i.test(m));
+    if (otherApp) add('high', 'ExperiBank leftovers', `This test targets another app but still holds ExperiBank sample-app code (${[...new Set(demoMarks)].slice(0, 3).join(', ')}). Build its steps from an inspection of the app under test; never adapt the ExperiBank demo.`);
+    else add('info', 'ExperiBank sample app', 'This is an ExperiBank (sample app) test: right for training or trying the platform, not as a test of the user’s own app.');
+  }
 
   // 5. Web-specific: placeholder CSS selectors that were never filled in.
   const webPlaceholder = content.match(/#YOUR_SELECTOR|\.your-class|\[data-testid="placeholder"\]|\[data-testid='placeholder'\]|YOUR_ELEMENT_ID|YOUR_CSS_SELECTOR/gi);
   if (webPlaceholder) add('high', 'placeholder CSS selectors', `Unreplaced placeholder CSS selector(s): ${[...new Set(webPlaceholder)].slice(0, 4).join(', ')}`);
 
   // 6. Practices that make a runnable test flaky — warn (never block). Each one was confirmed against the Appium driver
-  //    and client documentation and in live runs on the farm.
+  //    and client documentation.
   const sleeps = content.match(/\bThread\.sleep\s*\(|\btime\.sleep\s*\(|\b(?:browser|driver)\.pause\s*\(|^\s*Sleep\s{2,}\d/gim);
   if (sleeps) add('warn', 'fixed sleeps', `${sleeps.length} fixed sleep(s) (${[...new Set(sleeps.map((x) => x.trim()))].slice(0, 3).join(', ')}). Replace with an explicit wait on the element the next step needs (WebDriverWait / waitForDisplayed / Wait Until Element Is Visible).`);
 
@@ -303,15 +331,225 @@ export function detectFabricationIssues(content: string): ScriptIssue[] {
     add('warn', 'XPath for iOS names', `${nameXpath.length} locator(s) use //*[@name=...] XPath. On iOS "accessibility id" IS the name attribute (identifier, else label) — same match, no tree walk (the driver docs measure XPath as up to 10x slower). Use AppiumBy.accessibilityId / AppiumBy.ACCESSIBILITY_ID / $('~name') / accessibility_id=.`);
   }
 
+  const bareIds = bareAndroidIdIssue(content, iosScript);
+  if (bareIds) issues.push(bareIds);
+
+  // 6b. Intent: a test states what it is for and each step says what it does and what should
+  //     happen, so a test broken by an app change is repaired from its intent, not step by step from an old locator.
+  //     A warning, never a failure; only for a file that holds tests (a screen class's method name is its intent).
+  issues.push(...intentIssues(lines));
+  issues.push(...typedSecretIssues(lines));
+
   // 7. Soft signal: no inspection session ran in this process — can't be a hard fail
   // (selectors may be source-derived or captured in a since-closed session), but worth surfacing.
   // Only for a file that locates elements: a config file or a base class has no selector to doubt, and the item came
   // back for every file of a generated page-objects project.
   // Code lines only: a scaffold whose example locators sit in comments locates nothing.
-  if (listActiveSessions().length === 0 && SCRIPT_STEP_RE.test(code)) {
+  // Tests written from an exploration carry its report key: their locators were verified on a device by the crawl, so
+  // "no live inspection session" would only cast doubt on them.
+  if (listActiveSessions().length === 0 && SCRIPT_STEP_RE.test(code) && !/digitalai:explorationRun/.test(code)) {
     add('info', 'no live inspection session', 'No inspection session is active in this MCP process (this item depends on that, so the same file can come back without it while a session is open). If the selectors here were not captured from an inspection or taken from authoritative app source, they are guesses — re-verify before delivering.');
   }
 
+  return issues;
+}
+
+/** Where a test's login comes from: never the chat. */
+export const CREDENTIALS_RULE =
+  'Credentials: the test reads them from environment variables the user sets in their own terminal; in a live session type a ' +
+  'saved test login (setup app-login <name>, then type_into_element with testLogin and part). Never ask for a password in the chat and never invent one.';
+
+/** Signs that a script drives an app on a phone (capabilities naming the app, the Appium app libraries). */
+const APP_SCRIPT_RE = /appPackage|appActivity|bundleId|setApp\(|['"](?:appium:)?app['"]\s*[:,]|appium:app=|AppiumLibrary|UiAutomator2Options|XCUITestOptions|AndroidDriver|IOSDriver|\bOpen Application\b|platformName['"]?\s*[:=,]\s*['"]?(?:android|ios)\b(?![\s\S]{0,400}browserName)/i;
+/** Signs of a browser test: Playwright, Selenium web drivers, WebdriverIO's browser.url, Robot SeleniumLibrary. */
+const WEB_SCRIPT_RE = /@playwright\/test|from playwright|playwright\.(?:sync|async)_api|\bpage\.goto\(|SeleniumLibrary|^\s*Open Browser\b|\bbrowser\.url\(|\bdriver\.get\(|\bwebdriver\.(?:Chrome|Firefox|Edge|Safari)\b|\b(?:Chrome|Firefox|Edge|Safari)Options\b|browserName/m;
+
+/** A browser test (Selenium web, Playwright, WebdriverIO in a browser, Robot SeleniumLibrary), not a test of an app. */
+export function isWebScript(content: string): boolean {
+  return WEB_SCRIPT_RE.test(content) && !APP_SCRIPT_RE.test(content);
+}
+
+/** What to do about a failed script: the inspection tools for its kind (browser or app), and where credentials come from. */
+export function fixGuidance(web: boolean): string {
+  return web
+    ? `Replace every flagged placeholder with selectors captured from a live browser inspection (start_browser_inspection_session -> get_page_dom / find_web_elements). ${CREDENTIALS_RULE}`
+    : `Replace every flagged placeholder with element IDs captured from a live inspection (start_inspection_session -> get_element_tree, or open_mobile_studio). ${CREDENTIALS_RULE}`;
+}
+
+/** The Grid's JWP-era clients: a script in this form runs on the Appium Grid, which accepts an id the app sets itself. */
+const GRID_SCRIPT_RE = /\bDesiredCapabilities\b|\bdesired_capabilities\b|\bMobileBy\b|\bAndroidElement\b/;
+
+/**
+ * Android locators by the id strategy whose value is an id the app sets itself (a Compose testTag, React Native testID):
+ * no "<package>:id/" and a character an Android resource name cannot hold (a dot, a hyphen). On Appium Server the id
+ * strategy looks the value up as "<app package>:id/<value>", so such an id finds nothing; an attribute XPath or a
+ * UiSelector finds it. A plain name (login_button) is left alone: it is a classic resource id the prefix completes.
+ * The Appium Grid accepts the bare id, so a script in the Grid's client form is not flagged; iOS has no such prefix.
+ */
+export function bareAndroidIdIssue(content: string, iosScript: boolean): ScriptIssue | undefined {
+  if (iosScript || isWebScript(content) || GRID_SCRIPT_RE.test(content)) return undefined;
+  const values: string[] = [];
+  const patterns = [
+    /\b(?:Appium|Mobile)?By\.(?:id|ID)\s*\(\s*["']([^"'\n]+)["']/g,          // Java By.id("x"), AppiumBy.id("x")
+    /\b(?:Appium)?By\.ID\s*,\s*["']([^"'\n]+)["']/g,                          // Python (By.ID, "x"), (AppiumBy.ID, "x")
+    /\bfind_element(?:s)?_by_id\(\s*["']([^"'\n]+)["']/g,                     // old Python clients
+    /["'`]id=([^"'`\s]+)["'`]/g,                                             // WebdriverIO $('id=x')
+    /(?:^|\s{2,}|\t)id[=:]([^\s"'`]+)/gm,                                    // Robot id=x / id:x
+  ];
+  for (const re of patterns) for (const m of content.matchAll(re)) values.push(m[1]);
+  const appSet = [...new Set(values)].filter((v) => !v.includes(':id/') && !/[<>${}]/.test(v) && /[^A-Za-z0-9_]/.test(v));
+  if (!appSet.length) return undefined;
+  const v = appSet[0];
+  return {
+    severity: 'warn',
+    label: 'id the app sets itself',
+    detail: `${appSet.length} Android locator(s) use the id strategy with an id that has no ":id/" (${appSet.slice(0, 3).join(', ')}): an id the app sets itself, such as a Compose testTag. ` +
+      `On Appium Server the id strategy does not match ids an app sets itself (it looks for "<app package>:id/${v}"), so the step finds nothing. ` +
+      `Use //*[@resource-id='${v}'] (XPath) or the UiSelector new UiSelector().resourceId("${v}") (-android uiautomator) instead. The Appium Grid accepts the bare id.`,
+  };
+}
+
+/** A line that types text into the app (every client's typing calls and the Robot keywords). */
+const TYPING_RE = /(?:\.|\b)(?:sendKeys|send_keys|setValue|addValue|replaceValue|replace_value|fill|type)\s*\(|^\s*(?:Wait And Input|Input Text|Input Password|Input Value|Type Text)\b/i;
+/** A password, PIN, token or similar secret: in the locator of the field or in the name of the value typed. */
+// Short words between non-letters (APP_PIN, user_pwd); "\b" would miss them, since "_" is a word character.
+const SECRET_RE = /pass(?:word|wd|code|phrase)|(?<![a-z])(?:pwd|pin(?:code)?|otp|cvv)(?![a-z])|secret|token|one[\s_-]?time|api[\s_-]?key|card[\s_-]?number/i;
+/** The platform's own access key is a capability, never typed: a line that only names it is not a typed secret. */
+const ACCESS_KEY_RE = /DIGITAL_AI_ACCESS_KEY|accessKey|access_key/g;
+/** A note at the step saying the reviewer knows the report keeps typed text. */
+const TYPED_NOTE_RE = /report/i;
+const TYPED_NOTE_RE2 = /record|plain[\s-]?text|readable/i;
+
+/**
+ * A test that types a password or another secret. A test report's step list records the text a test types, so the value
+ * can be read by anyone who opens the report. Never a failure (a login
+ * has to type its password); the warning goes away once the step carries a note saying so, on it or up to 3 lines above,
+ * which is what generated tests do.
+ */
+export function typedSecretIssues(lines: string[]): ScriptIssue[] {
+  const hits: string[] = [];
+  lines.forEach((l, i) => {
+    if (COMMENT_ONLY_RE.test(l) || !TYPING_RE.test(l)) return;
+    const bare = l.replace(ACCESS_KEY_RE, '');
+    // Robot: the locator or the value may sit on the keyword's own line only.
+    if (!SECRET_RE.test(bare)) return;
+    const near = lines.slice(Math.max(0, i - 3), i + 1).join('\n');
+    if (TYPED_NOTE_RE.test(near) && TYPED_NOTE_RE2.test(near)) return;
+    hits.push(`line ${i + 1}`);
+  });
+  if (!hits.length) return [];
+  return [{
+    severity: 'warn',
+    label: 'typed secret in the report',
+    detail: `${hits.length} step(s) type a password or another secret (${hits.slice(0, 4).join(', ')}${hits.length > 4 ? ', ...' : ''}). ` +
+      'The test report\'s step list records the text a test types, so treat this value as visible to anyone who can open the report. ' +
+      'Use a test-only account that reaches no real data, limit who can open the project\'s reports, and change the credential if a report was shared. ' +
+      'Have the user\'s own testing or security reviewer confirm this, then add a comment at the step saying the report records it.',
+  }];
+}
+
+/** A line that acts on the app: a tap, typed text, a swipe. Waits, finds without an action and asserts are not counted. */
+const ACTION_RE = /\.(?:click|tap|sendKeys|send_keys|setValue|addValue|clear|doubleClick|longPress)\s*\(|^\s*(?:Wait And (?:Click|Input)|Click (?:Element|Button|Text)|Input (?:Text|Password)|Tap|Swipe|Long Press)\b/;
+const COMMENT_ONLY_RE = /^\s*(?:\/\/|#|\*|\/\*)/;
+/**
+ * A comment after code. String literals are removed first (an XPath holds "//"), so a quote INSIDE the comment ("the
+ * app's start screen") does not hide it.
+ */
+const hasTrailingComment = (l: string) => {
+  const code = l.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g, '""').replace(/\bxpath[=:]\S+/gi, '');
+  return /\/\/\s*\S|(?:^|\s)#\s*\S/.test(code);
+};
+const TRAILING_COMMENT_RE = { test: hasTrailingComment };
+
+/**
+ * Tests without a stated purpose, and action steps without a comment. Each test needs a documentation block (Javadoc /
+ * JSDoc / docstring / Robot [Documentation], or a comment right above or at the top of the test) and each action line a
+ * comment on it or on the line above.
+ */
+export function intentIssues(lines: string[]): ScriptIssue[] {
+  const text = lines.join('\n');
+  const robot = /^\*{3}\s*Test Cases\s*\*{3}/im.test(text);
+  const hasTests = robot || /@Test\b|^\s*def test_\w*\s*\(|^\s*(?:it|test)\s*\(\s*['"`]/m.test(text);
+  if (!hasTests) return [];
+  const isComment = (l: string | undefined) => !!l && (COMMENT_ONLY_RE.test(l) || /^\s*("""|''')/.test(l) || /^\s*\[Documentation\]/.test(l) || /^\s*\.\.\.\s/.test(l));
+  // A statement of intent, wherever the language keeps it: a doc block or comment just above the test, a docstring /
+  // [Documentation], or a comment in the test that names its use case or expected outcome. The reporting wrapper's own
+  // comment ("Report the test's own outcome …") is not one.
+  const INTENT = /\b(use case|intent|purpose|expected (?:outcome|result)|scenario|goal|verif(?:y|ies) that|checks? that|tests? that)\b/i;
+  const docAbove = (i: number) => {
+    let j = i - 1;
+    while (j >= 0 && (!lines[j].trim() || /^\s*@\w+/.test(lines[j]))) j--;
+    if (j < 0) return false;
+    if (/^\s*\*\/\s*$/.test(lines[j])) return true;
+    // A run of line comments right above the test: one of them states the intent.
+    for (let k = j; k >= 0 && COMMENT_ONLY_RE.test(lines[k]); k--) if (INTENT.test(lines[k])) return true;
+    return false;
+  };
+  const intentWithin = (from: number, to: number) => lines.slice(from, to).some((x) => (isComment(x) || TRAILING_COMMENT_RE.test(x)) && INTENT.test(x));
+  const missing: string[] = [];
+  if (robot) {
+    let inCases = false;
+    lines.forEach((l, i) => {
+      if (/^\*{3}/.test(l)) { inCases = /Test Cases/i.test(l); return; }
+      if (!inCases || !l.trim() || /^\s/.test(l) || /^#/.test(l)) return;
+      let j = i + 1; let documented = false;
+      for (; j < lines.length && (/^\s/.test(lines[j]) || !lines[j].trim()); j++) if (/^\s+\[Documentation\]/.test(lines[j]) || (/^\s+#/.test(lines[j]) && INTENT.test(lines[j]))) documented = true;
+      if (!documented) missing.push(l.trim());
+    });
+  } else {
+    const starts = lines.map((l, i) => (/^\s*@Test\b|^\s*def test_\w*\s*\(|^\s*(?:it|test)\s*\(\s*['"`]/.test(l) ? i : -1)).filter((i) => i >= 0);
+    starts.forEach((i, n) => {
+      const l = lines[i];
+      const end = Math.min(starts[n + 1] ?? lines.length, i + 80);
+      let name: string;
+      if (/^\s*@Test\b/.test(l)) name = lines.slice(i + 1, i + 4).map((x) => x.match(/void\s+(\w+)/)?.[1]).find(Boolean) ?? 'test';
+      else if (/def test_/.test(l)) name = l.match(/def (test_\w*)/)![1];
+      else name = l.match(/\(\s*['"`]([^'"`]*)/)![1];
+      if (docAbove(i) || intentWithin(i, end)) return;
+      if (/def test_/.test(l) && /^\s*("""|''')/.test(lines[i + 1] ?? '')) return;
+      // it('name', flowN): the documentation sits with the named function.
+      const fn = l.match(/,\s*([A-Za-z_$][\w$]*)\s*\)/)?.[1];
+      const def = fn ? lines.findIndex((x) => new RegExp(`function\\s+${fn}\\s*\\(`).test(x)) : -1;
+      if (def >= 0 && (docAbove(def) || intentWithin(def, Math.min(def + 80, lines.length)))) return;
+      missing.push(name);
+    });
+  }
+  const issues: ScriptIssue[] = [];
+  const unfilled = lines.filter((l) => /(?:Use case|Expected outcome):\s*<[^>]+>/.test(l));
+  if (unfilled.length) {
+    issues.push({ severity: 'warn', label: 'intent not filled in', detail: `The scaffold's intent line(s) are still placeholders (${unfilled[0].trim().slice(0, 80)}). Fill them in with what the USER said the test is for and what the app shows when it passes.` });
+  }
+  if (missing.length) {
+    issues.push({ severity: 'warn', label: 'test intent missing', detail: `${missing.length} test(s) do not say what they are for (${missing.slice(0, 4).join(', ')}${missing.length > 4 ? ', ...' : ''}). Open each test with its use case and expected outcome (Javadoc / JSDoc / docstring / Robot [Documentation]): when an app change breaks a step, it is repaired from that intent, not guessed from the old locator.` });
+  }
+  // Steps inside tests only: a helper (Wait And Click's own Click Element, a find() wrapper) is not a step of a test.
+  const inTest = new Array<boolean>(lines.length).fill(false);
+  if (robot) {
+    let inCases = false;
+    lines.forEach((l, i) => { if (/^\*{3}/.test(l)) inCases = /Test Cases/i.test(l); else inTest[i] = inCases; });
+  } else {
+    const starts = lines.map((l, i) => (/^\s*@Test\b|^\s*def test_\w*\s*\(|^\s*(?:it|test)\s*\(\s*['"`]/.test(l) ? i : -1)).filter((i) => i >= 0);
+    for (const s of starts) {
+      const fn = lines[s].match(/,\s*([A-Za-z_$][\w$]*)\s*\)/)?.[1];
+      const def = fn ? lines.findIndex((x) => new RegExp(`function\\s+${fn}\\s*\\(`).test(x)) : -1;
+      for (const from of def >= 0 ? [s, def] : [s]) {
+        // The body: until the indentation returns to (or above) the test's own line.
+        const base = (lines[from].match(/^\s*/)?.[0].length ?? 0);
+        for (let k = from + 1; k < lines.length; k++) {
+          const t = lines[k];
+          if (t.trim() && (t.match(/^\s*/)?.[0].length ?? 0) <= base && !/^\s*[)}\]]/.test(t) && !/^\s*@/.test(t) && !(k === from + 1 && /^\s*(public|private|protected|void)\b/.test(t))) break;
+          if (t.trim() && (t.match(/^\s*/)?.[0].length ?? 0) <= base && /^\s*[}\]]\)?;?\s*$/.test(t)) break;
+          inTest[k] = true;
+        }
+      }
+    }
+  }
+  const actions = lines.map((l, i) => ({ l, i })).filter(({ l, i }) => inTest[i] && !isComment(l) && ACTION_RE.test(l));
+  // A comment on the step or on its own line just above it (a docstring or [Documentation] above is the test's, not the step's).
+  const bare = actions.filter(({ l, i }) => !TRAILING_COMMENT_RE.test(l) && !COMMENT_ONLY_RE.test(lines[i - 1] ?? ''));
+  if (bare.length) {
+    issues.push({ severity: 'warn', label: 'steps without intent', detail: `${bare.length} of ${actions.length} action step(s) carry no comment (first at line ${bare[0].i + 1}: ${bare[0].l.trim().slice(0, 80)}). Give each step a comment saying what it does and what should happen next ("Tap Pay -> expect: the confirmation screen").` });
+  }
   return issues;
 }
 
@@ -384,8 +622,8 @@ function appendAxeScan(language: Language, indent: string, apiKey: string): stri
 }
 
 // Android Auto / CarPlay head-unit check, appended after the test steps when automotiveProjection is set. The capability
-// (injected separately) keeps projection on for the whole session — the reliable route (an Android phone
-// rejects mid-session digitalai:automotive.start but projects fine with the capability). No selectors are involved:
+// (injected separately) keeps projection on for the whole session , the supported route (rather than starting
+// projection mid-session with digitalai:automotive.start). No selectors are involved:
 // it captures the head unit and leaves the tap as a commented template, so nothing fabricated is presented as a step.
 function appendAutomotiveCheck(language: Language, indent: string): string {
   if (language === 'java-junit5' || language === 'java-testng') {
@@ -416,45 +654,45 @@ function appendAutomotiveCheck(language: Language, indent: string): string {
 }
 
 /**
- * Wrap the test steps so the platform report carries the real outcome:
- *  - a session with no WebDriver errors is reported Passed even when the test failed on its own assertion — so the
+ * Wrap the test steps so the platform report carries the test's own outcome:
+ *  - the platform sets the report status from WebDriver errors, not from the test's own assertions, so the
  *    catch block sets Failed with the error message (seetest:client.setReportStatus works on Grid and Appium Server);
  *  - the steps sit in a named steps group on both modes. The Grid parses arguments out of the script string, so its
  *    0-argument stop is written inline — "seetest:client.stopStepsGroup()"; Appium Server
  *    takes the bare command name. Commands WITH arguments pass them separately on both modes.
  */
-function wrapWithReporting(language: Language, indent: string, core: string, isAppiumOss: boolean): string {
+function wrapWithReporting(language: Language, indent: string, core: string, isAppiumOss: boolean, stepsGroup = true): string {
   // Robot templates report through their own Test Teardown (Report Test Outcome) and steps-group keywords.
   if (language === 'robot') return core;
   const inner = core.split('\n').map((l) => (l.trim() ? `    ${l}` : l)).join('\n');
   const group = 'Test steps';
   if (language === 'java-junit5' || language === 'java-testng') {
     return [
-      `${indent}// Report the real outcome: without this a failed assertion still shows as Passed in the platform report.`,
+      `${indent}// Report the test's own outcome (including assertion failures) as the platform report status.`,
       `${indent}try {`,
-      `${indent}    driver.executeScript("seetest:client.startStepsGroup", "${group}");`,
+      stepsGroup ? `${indent}    driver.executeScript("seetest:client.startStepsGroup", "${group}");` : null,
       inner,
       // The Grid parses arguments out of the script string, so a 0-arg command is written inline there.
-      isAppiumOss ? `${indent}    driver.executeScript("seetest:client.stopStepsGroup");` : `${indent}    driver.executeScript("seetest:client.stopStepsGroup()");`,
+      !stepsGroup ? null : isAppiumOss ? `${indent}    driver.executeScript("seetest:client.stopStepsGroup");` : `${indent}    driver.executeScript("seetest:client.stopStepsGroup()");`,
       `${indent}    driver.executeScript("seetest:client.setReportStatus", "Passed", "All steps completed");`,
       // A skipped test (JUnit 5 Assumptions / TestNG SkipException) is a RuntimeException — report Skipped, not Failed
       // (the platform accepts "Skipped").
       `${indent}} catch (${language === 'java-testng' ? 'org.testng.SkipException' : 'org.opentest4j.TestAbortedException'} e) {`,
-      `${indent}    try { driver.executeScript("seetest:client.setReportStatus", "Skipped", String.valueOf(e.getMessage())); } catch (RuntimeException ignored) {}`,
+      `${indent}    try { driver.executeScript("seetest:client.setReportStatus", "Skipped", String.valueOf(e)); } catch (RuntimeException ignored) {}`,
       `${indent}    throw e;`,
       `${indent}} catch (RuntimeException | AssertionError e) {`,
       `${indent}    try { driver.executeScript("seetest:client.setReportStatus", "Failed", String.valueOf(e.getMessage())); } catch (RuntimeException ignored) {}`,
       `${indent}    throw e;`,
       `${indent}}`,
-    ].join('\n');
+    ].filter((l) => l !== null).join('\n');
   }
   if (language === 'python') {
     return [
-      `${indent}# Report the real outcome: without this a failed assertion still shows as Passed in the platform report.`,
+      `${indent}# Report the test's own outcome (including assertion failures) as the platform report status.`,
       `${indent}try:`,
-      `${indent}    self.driver.execute_script("seetest:client.startStepsGroup", "${group}")`,
+      stepsGroup ? `${indent}    self.driver.execute_script("seetest:client.startStepsGroup", "${group}")` : null,
       inner,
-      isAppiumOss ? `${indent}    self.driver.execute_script("seetest:client.stopStepsGroup")` : `${indent}    self.driver.execute_script("seetest:client.stopStepsGroup()")`,
+      !stepsGroup ? null : isAppiumOss ? `${indent}    self.driver.execute_script("seetest:client.stopStepsGroup")` : `${indent}    self.driver.execute_script("seetest:client.stopStepsGroup()")`,
       `${indent}    self.driver.execute_script("seetest:client.setReportStatus", "Passed", "All steps completed")`,
       `${indent}except unittest.SkipTest as e:`,
       `${indent}    try:`,
@@ -464,26 +702,26 @@ function wrapWithReporting(language: Language, indent: string, core: string, isA
       `${indent}    raise`,
       `${indent}except Exception as e:`,
       `${indent}    try:`,
-      `${indent}        self.driver.execute_script("seetest:client.setReportStatus", "Failed", str(e)[:500])`,
+      `${indent}        self.driver.execute_script("seetest:client.setReportStatus", "Failed", f"{type(e).__name__}: {e}"[:500])`,
       `${indent}    except Exception:`,
       `${indent}        pass`,
       `${indent}    raise`,
-    ].join('\n');
+    ].filter((l) => l !== null).join('\n');
   }
   return [
     `${indent}// Report the real outcome: without this a failed assertion still shows as Passed in the platform report.`,
     `${indent}try {`,
-    `${indent}    await browser.execute('seetest:client.startStepsGroup', '${group}');`,
+    stepsGroup ? `${indent}    await browser.execute('seetest:client.startStepsGroup', '${group}');` : null,
     inner,
-    isAppiumOss ? `${indent}    await browser.execute('seetest:client.stopStepsGroup');` : `${indent}    await browser.execute('seetest:client.stopStepsGroup()');`,
+    !stepsGroup ? null : isAppiumOss ? `${indent}    await browser.execute('seetest:client.stopStepsGroup');` : `${indent}    await browser.execute('seetest:client.stopStepsGroup()');`,
     `${indent}    await browser.execute('seetest:client.setReportStatus', 'Passed', 'All steps completed');`,
     `${indent}} catch (e) {`,
     `${indent}    // this.skip() throws mocha's Pending — report Skipped, not Failed.`,
     `${indent}    const skipped = !!(e && e.constructor && e.constructor.name === 'Pending');`,
-    `${indent}    await browser.execute('seetest:client.setReportStatus', skipped ? 'Skipped' : 'Failed', String(e && e.message).slice(0, 500)).catch(() => {});`,
+    `${indent}    await browser.execute('seetest:client.setReportStatus', skipped ? 'Skipped' : 'Failed', String(e && e.name ? e.name + ': ' + e.message : e).slice(0, 500)).catch(() => {});`,
     `${indent}    throw e;`,
     `${indent}}`,
-  ].join('\n');
+  ].filter((l) => l !== null).join('\n');
 }
 
 /** Report-key names and values end up inside generated source — keep them to a safe character set. */
@@ -504,12 +742,28 @@ type CapValue = string | number | boolean;
 
 /**
  * Remove the `app` capability line (`options.setApp("cloud:…")`, `'appium:app': 'cloud:…'`, `appium:app=cloud:…`, …).
- * With it the platform uninstalls and reinstalls the app at EVERY session start — firstInstallTime equalled the session
- * start on two phones, with and without noReset — so keeping app data means launching the
+ * With it the platform uninstalls and reinstalls the app at EVERY session start (with or without noReset)
+ * so keeping app data means launching the
  * already-installed app by package / bundle id instead.
  */
 export function removeAppCapability(content: string): string {
   return content.replace(/\n[^\n]*(?:setApp\(|MobileCapabilityType\.APP,|['"](?:appium:)?app['"]\s*[:,\]]|appium:app=)[^\n]*cloud:[^\n]*/, '');
+}
+
+/** Remove the appActivity capability line (every client's form); used when the activity is unknown and need not be named. */
+export function removeActivityCapability(content: string): string {
+  return content.replace(/\n[^\n]*(?:setAppActivity\(|APP_ACTIVITY,|['"](?:appium:)?appActivity['"]\s*[:,\]]|appium:appActivity=)[^\n]*/, '');
+}
+
+/**
+ * The deviceQuery clause for an OS version the user named: its major version as a range ("15" or "15.0.1" ->
+ * @version>='15.0' and @version<'16.0'), the decimal form the platform's device queries need, so a phone on 15.0.1 or
+ * an iPhone on 17.3.1 still matches.
+ */
+export function osVersionQuery(osVersion: string): string | undefined {
+  const major = Number(/^\s*(\d+)/.exec(osVersion)?.[1]);
+  if (!Number.isFinite(major)) return undefined;
+  return `@version>='${major}.0' and @version<'${major + 1}.0'`;
 }
 
 /** "en_US" / "en-US" → Android (language en + locale US) and iOS (language en + locale en_US) capabilities. */
@@ -565,14 +819,14 @@ function injectCapabilities(content: string, language: Language, isAppiumOss: bo
     m + entries.map(([k, v]) => `\n        '${k}': ${lit(v, "'")},`).join(''));
 }
 
-// The cleared-body placeholder is a deliberate ANTI-fabrication guard (v38).
+// The cleared-body placeholder is a deliberate ANTI-fabrication guard.
 // Three properties matter: (1) a loud banner so the scaffold is never mistaken
 // for a finished test; (2) an EXECUTABLE fail/raise as the first statement so a
 // scaffold delivered unmodified fails immediately with an explanatory message
 // instead of silently running fabricated selectors; (3) example selectors use
 // <…> tokens — NOT the real package name — so they cannot be copy-pasted and
-// passed off as verified locators (the prior version interpolated the real
-// package into fake IDs, which is exactly how fabricated selectors looked real).
+// passed off as verified locators (a real package name inside fake IDs makes
+// fabricated selectors look real).
 function failGuard(language: Language, indent: string): string {
   const msg = 'Replace this placeholder body with real element selectors captured from a live inspection (start_inspection_session -> get_element_tree, or open_mobile_studio) before running. Do not run the scaffold as-is.';
   switch (language) {
@@ -597,6 +851,9 @@ function buildPlaceholder(language: Language, platform: Platform, indent: string
       `${indent}${c} ⛔ PLACEHOLDER TEST BODY — NOT A RUNNABLE TEST. ${screen} holds <…> locators that are NOT real.`,
       `${indent}${c} Replace them with values discovered LIVE (start_inspection_session -> get_element_tree / find_elements),`,
       `${indent}${c} one screen class per screen, then write the flow here. NEVER guess a locator; NEVER invent credentials.`,
+      // The same intent lines as the flat scaffold: a page-object test is repaired from its intent too.
+      `${indent}${c} Use case: <what the user said this test is for>`,
+      `${indent}${c} Expected outcome: <what the app shows when the test passes>`,
       failGuard(language, indent),
       `${indent}${c} Example shape only — every <…> inside ${screen} must be replaced first:`,
       language === 'nodejs'
@@ -617,8 +874,11 @@ function buildPlaceholder(language: Language, platform: Platform, indent: string
       ? [`${indent}${c} Locator ladder (iOS): accessibility id (= the name attribute: identifier, else label) -> `,
          `${indent}${c}   -ios predicate string on type/label (Appium Server only) -> attribute XPath last. Never index XPath.`]
       : [`${indent}${c} Locator ladder (Android): resource-id -> accessibility id (content-desc) -> @text XPath last. Never index XPath.`]),
-    `${indent}${c} Every step goes through the find() helper above: it waits explicitly for the element — never add sleeps.`,
-    `${indent}${c} NEVER invent credentials — ask the user for login details.`,
+    `${indent}${c} Every step goes through ${language === 'robot' ? 'the Wait And Click / Wait And Input keywords' : 'the find() helper above'}: it waits explicitly for the element — never add sleeps.`,
+    `${indent}${c} NEVER invent credentials: the test reads them from environment variables the user sets (never ask for a password in the chat).`,
+    `${indent}${c} State the intent: keep the two lines below, filled in with what the USER said the test is for, and`,
+    `${indent}${c} comment every step with what it does and what should happen ("Tap Pay -> expect: the receipt").`,
+    `${indent}${c} A test broken by an app change is then repaired from its intent, not guessed from an old locator.`,
     `${indent}${c} The fail()/raise below is intentional: it stops this scaffold from being mistaken`,
     `${indent}${c} for a passing test until you replace it with verified steps.`,
     `${indent}${c} ============================================================================`,
@@ -652,13 +912,13 @@ function buildPlaceholder(language: Language, platform: Platform, indent: string
         // wdio 9 native gesture on Appium Server: without scrollableElement it looks for an
         // android.widget.ScrollView and fails on a ListView/RecyclerView ("Default scrollable element ... was not found").
         ...(isAppiumOss ? [`${indent}${c}   await driver.swipe({ direction: 'up', scrollableElement: await $('<scrollable list from get_element_tree>') });`] : []),
-        // element.scrollIntoView (a Pixel phone, Android Settings): reached an off-screen item in 8.9 s.
+        // element.scrollIntoView with an explicit scrollable list (Appium Server).
         ...(isAppiumOss ? [`${indent}${c}   await $('<off-screen item>').scrollIntoView({ direction: 'up', maxScrolls: 15, scrollableElement: $('<scrollable list>') });`] : []),
       ];
     } else {
       examples = [
         `${indent}${c} Example shape only — every <…> must be replaced with a value from inspection:`,
-        `${indent}${c}   self.${isAppiumOss ? 'find(By.ID, ' : '_find("'}<resource-id from get_element_tree>${isAppiumOss ? '")' : '")'}.click()`,
+        `${indent}${c}   self.${isAppiumOss ? 'find(By.ID, "' : '_find("'}<resource-id from get_element_tree>").click()`,
         `${indent}${c}   self.${isAppiumOss ? 'find(By.ID, "' : '_find("'}<resource-id>").send_keys('<value>')`,
         `${indent}${c}   self.${isAppiumOss ? 'find(By.XPATH, ' : '_find_xpath('}"//*[@text='<visible text>']")  # waits until visible = the assertion`,
       ];
@@ -688,7 +948,11 @@ function buildPlaceholder(language: Language, platform: Platform, indent: string
     }
   }
 
-  return [...banner, failGuard(language, indent), ...examples].join('\n');
+  const intent = [
+    `${indent}${c} Use case: <what the user said this test is for>`,
+    `${indent}${c} Expected outcome: <what the app shows when the test passes>`,
+  ];
+  return [...banner, ...intent, failGuard(language, indent), ...examples].join('\n');
 }
 
 function readBoilerplateFile(platform: Platform, language: Language, diskName: string, sharedDir?: string): string {
@@ -699,6 +963,43 @@ function readBoilerplateFile(platform: Platform, language: Language, diskName: s
   // and includeAxeScan / includePerformanceTransactions / automotiveProjection were no-ops. Affects local runs and any
   // Docker image built from a Windows working tree.
   return readFileSync(join(dir, diskName), 'utf-8').replace(/\r\n/g, '\n');
+}
+
+/** The demo's identity: used only when the user asked for the ExperiBank demo. */
+export const DEMO_APP = { packageName: 'com.experitest.ExperiBank', activity: '.LoginActivity', bundleId: 'com.experitest.ExperiBank' };
+
+/** A test method name in the language's own style, from the test name (camelCase, test_snake_case, or as written). */
+export function testMethodName(language: Language, testName: string): string {
+  const words = testName.replace(/\[[^\]]*\]/g, ' ').split(/[^A-Za-z0-9]+/).filter(Boolean);
+  const base = words.length ? words : ['app', 'test'];
+  if (language === 'robot' || language === 'nodejs') return words.length ? testName.replace(/'/g, '') : 'App test';
+  if (language === 'python') return 'test_' + base.map((w) => w.toLowerCase()).join('_');
+  const camel = base.map((w, i) => (i === 0 ? w.charAt(0).toLowerCase() + w.slice(1) : w.charAt(0).toUpperCase() + w.slice(1))).join('');
+  return /^[0-9]/.test(camel) ? `test${camel}` : camel;
+}
+
+/**
+ * What fills the identity tokens. Demo → ExperiBank. Otherwise the customer's package / activity / bundle id, and a
+ * <…> placeholder for anything unknown (never the demo's ".LoginActivity", which would stop the
+ * session from starting).
+ */
+export function appIdentity(platform: Platform, language: Language, vars: { demo?: boolean; packageName?: string; mainActivity?: string; bundleIdentifier?: string; testName: string }) {
+  if (vars.demo) {
+    const testMethod = platform === 'android'
+      ? ({ python: 'testQuickStartAndroidNativeDemo', robot: 'Quick Start Android Native Demo', nodejs: 'quickStartAndroidNativeDemo' } as Record<string, string>)[language] ?? 'quickStartAndroidNativeDemo'
+      : ({ python: 'testQuickStartIosNativeDemo', robot: 'Quick Start iOS Native Demo', nodejs: 'quickStartiOSNativeDemo' } as Record<string, string>)[language] ?? 'quickStartiOSNativeDemo';
+    return {
+      packageName: DEMO_APP.packageName, activity: DEMO_APP.activity, bundleId: DEMO_APP.bundleId, testMethod,
+      cloudRef: platform === 'android' ? `cloud:${DEMO_APP.packageName}/${DEMO_APP.activity}` : `cloud:${DEMO_APP.bundleId}`,
+    };
+  }
+  const packageName = vars.packageName ?? '<your app package from get_application_info>';
+  const activity = vars.mainActivity ?? '<your main activity from get_application_info>';
+  const bundleId = vars.bundleIdentifier ?? '<your bundle id from get_application_info>';
+  return {
+    packageName, activity, bundleId, testMethod: testMethodName(language, vars.testName),
+    cloudRef: platform === 'android' ? `cloud:${packageName}/${activity}` : `cloud:${bundleId}`,
+  };
 }
 
 function substitute(
@@ -714,6 +1015,8 @@ function substitute(
     mainActivity?: string;
     bundleIdentifier?: string;
     clearTestBody?: boolean;
+    /** The user asked for the ExperiBank demo: the template's demo identity, name and steps are kept. */
+    demo?: boolean;
     region?: string;
     performanceTransactions?: boolean;
     axeScan?: boolean;
@@ -727,8 +1030,14 @@ function substitute(
     extraCaps?: Record<string, CapValue>;
     /** appReset "keep-data": drop the app capability and launch the installed app instead of reinstalling it. */
     keepAppData?: boolean;
+    /** Android, installed app, activity unknown: leave out the appActivity capability (Appium Server launches the default one). */
+    omitAppActivity?: boolean;
+    /** The OS version the user named: the deviceQuery is pinned to its major version. */
+    osVersion?: string;
     /** The test is the page-object variant (placeholder refers to the screen class). */
     pageObjects?: boolean;
+    /** Tests from an app exploration: one test per accepted flow, from verified locators (replaces the placeholder). */
+    flowTests?: { flows: CodegenFlow[]; login?: CodegenLogin };
   }
 ): string {
   let result = content;
@@ -745,10 +1054,15 @@ function substitute(
       if (vars.axeScan) content += '\n' + appendAxeScan(language, indent, vars.axeApiKey ?? '');
       if (vars.automotiveProjection) content += '\n' + appendAutomotiveCheck(language, indent);
       if (vars.performanceTransactions) content = wrapWithPerformanceTransaction(language, indent, content);
-      if (vars.reportStatus) content = wrapWithReporting(language, indent, content, !!vars.isAppiumOss);
+      // Tests from exploration flows open one steps group per phase of the flow (log in, go to, fill in, check).
+      if (vars.reportStatus) content = wrapWithReporting(language, indent, content, !!vars.isAppiumOss, !vars.flowTests);
       return content;
     };
-    if (vars.clearTestBody) {
+    if (vars.flowTests) {
+      const rendered = renderFlowTests(result, { language: language as CodegenLanguage, flows: vars.flowTests.flows, login: vars.flowTests.login, decorate: (b) => decorate(b), grid: vars.isAppiumOss === false, phaseGroups: !!vars.reportStatus, platform });
+      if (!rendered) throw new Error(`this ${language} template has no test method the exploration flows can replace`);
+      result = rendered;
+    } else if (vars.clearTestBody) {
       result = result.replace(DEMO_STEP_PATTERN, () => decorate(buildPlaceholder(language, platform, indent, vars.isAppiumOss !== false, vars.pageObjects === true)));
       // Node page objects: the placeholder variant ships PlaceholderScreen instead of LoginScreen, so the spec must
       // require the file that is actually generated (a missing module fails at load, before the fail-guard runs).
@@ -778,15 +1092,16 @@ function substitute(
     .replaceAll('[testNameHere]', vars.testName)          // iOS NodeJS variant
     .replaceAll('[Enter PHONE/TABLET here]', vars.deviceCategory);
 
-  if (vars.packageName) {
-    result = result.replaceAll('com.experitest.ExperiBank', vars.packageName);
-  }
-  if (vars.mainActivity) {
-    result = result.replaceAll('.LoginActivity', vars.mainActivity);
-  }
-  if (vars.bundleIdentifier) {
-    result = result.replaceAll('com.experitest.ExperiBank', vars.bundleIdentifier);
-  }
+  // The templates carry neutral tokens for the app's identity and the test method: ExperiBank values are
+  // filled in ONLY for the demo the user asked for. A customer app gets its own values, or a <…> placeholder that
+  // validate_test_script reports, never the demo's.
+  const ident = appIdentity(platform, language, vars);
+  result = result
+    .replaceAll('[APP_CLOUD_REF]', ident.cloudRef)
+    .replaceAll('[APP_PACKAGE]', ident.packageName)
+    .replaceAll('[APP_ACTIVITY]', ident.activity)
+    .replaceAll('[BUNDLE_ID]', ident.bundleId)
+    .replaceAll('[TEST_METHOD]', ident.testMethod);
 
   if (vars.region) {
     // Append region to the deviceQuery — fires after the PHONE/TABLET substitution has already run.
@@ -794,6 +1109,11 @@ function substitute(
       /@category='(PHONE|TABLET|FOLDABLE)'/g,
       `@category='$1' and @region='${vars.region}'`
     );
+  }
+
+  if (vars.osVersion) {
+    const range = osVersionQuery(vars.osVersion);
+    if (range) result = result.replace(/@category='(PHONE|TABLET|FOLDABLE)'/g, (m) => `${m} and ${range}`);
   }
 
   if (vars.axeScan) {
@@ -859,9 +1179,10 @@ function substitute(
   let extraCaps = vars.extraCaps;
   if (vars.keepAppData) {
     result = removeAppCapability(result);
+    if (vars.omitAppActivity) result = removeActivityCapability(result);
     // The Java Appium Server iOS templates name the app only through setApp — keep-data needs the bundle id instead.
     if (platform === 'ios' && !/bundleId|BundleId/.test(result)) {
-      extraCaps = { 'appium:bundleId': vars.bundleIdentifier ?? 'com.experitest.ExperiBank', ...(extraCaps ?? {}) };
+      extraCaps = { 'appium:bundleId': appIdentity(platform, language, vars).bundleId, ...(extraCaps ?? {}) };
     }
   }
   if (extraCaps) result = injectCapabilities(result, language, !!vars.isAppiumOss, extraCaps);
@@ -959,12 +1280,12 @@ function setupNote(language: Language, isAppiumOss: boolean, projectType?: Proje
         'IMPORTANT: Do NOT run npm init wdio — it installs wdio v9, which this project\'s Appium Grid rejects\n' +
         '  ("Cant run Appium Grid with Appium client 8+"). The Grid requires the legacy desiredCapabilities in the\n' +
         '  session request; wdio v8+ sends W3C capabilities only. The package.json above pins wdio v7.40.0, the last\n' +
-        '  release that still sends them (v9 is refused, v7.40 runs). Appium Server projects use wdio v9.'
+        '  release that still sends them. Appium Server projects use wdio v9.'
       );
     }
     case 'python': {
       // pytest collects only test_*.py / *_test.py on its own; the generated module is AndroidNative.py / iOSNative.py,
-      // so a bare "python -m pytest" ran nothing ("no tests ran"). Name the file.
+      // so a bare "python -m pytest" runs nothing ("no tests ran"). Name the file.
       const py = emitted.find((e) => e.endsWith('.py')) ?? '<test file>.py';
       return isAppiumOss
         ? `Install the dependency with: pip install -r requirements.txt  (Appium-Python-Client ~=6.0), then run: python -m pytest ${py}\n\n` +
@@ -972,9 +1293,9 @@ function setupNote(language: Language, isAppiumOss: boolean, projectType?: Proje
           'Parallel execution (recommended on device farms — each test gets its own device):\n' +
           '  pip install pytest-xdist\n' +
           `  pytest -n auto -v ${py}   # spawns one worker per test method; each creates its own Appium session`
-        : '⚠️  APPIUM GRID (LEGACY): This project uses Appium Grid — a legacy Digital.ai framework\n' +
-          'that predates the W3C WebDriver standard. It is NOT the same as standard Appium Server.\n' +
-          'All workarounds below exist because of this protocol difference, not Python version conflicts.\n\n' +
+        : '⚠️  APPIUM GRID: This project uses Digital.ai Appium Grid, which uses the JSON Wire Protocol\n' +
+          '(JWP) session format. It is NOT the same as standard Appium Server.\n' +
+          'The settings below are required by that protocol, not by Python version conflicts.\n\n' +
           'Install: pip install -r requirements.txt  (appium-python-client==2.2.0 + selenium==4.9.0)\n' +
           `Run:     python -m pytest ${py}\n\n` +
           'Parallel execution (recommended — each test method gets its own device from the farm pool):\n' +
@@ -986,7 +1307,7 @@ function setupNote(language: Language, isAppiumOss: boolean, projectType?: Proje
           '  • Both packages must be pinned — Selenium 4.10+ removed desired_capabilities entirely\n' +
           '  • _elem() wrapper required — JWP sessions return raw dicts from find_element()\n' +
           '  • Use appium.webdriver.webelement.WebElement (not selenium\'s) for is_displayed()\n\n' +
-          'If you can migrate this project to Appium Server, all of these workarounds go away.\n' +
+          
           'Error "Cant run Appium Grid with Appium client 8+" = W3C format rejected by grid (not a version issue).';
     }
     case 'robot':
@@ -1004,34 +1325,98 @@ function setupNote(language: Language, isAppiumOss: boolean, projectType?: Proje
   }
 }
 
+/** The platform's answer for a repository id the key cannot read: a deleted build and another project's build look alike. */
+const BUILD_NOT_FOUND_RE = /does not exist|not found|\b40[34]\b/i;
+
+/**
+ * Why a repository build cannot be read. For a project-level key the platform answers the same "does not exist" (403) for
+ * a deleted build and for one assigned to another project, so the two are told apart only for a Cloud Admin key, which
+ * sees every project's builds.
+ */
+export async function missingBuildText(repoId: number, message: string, subject: 'application' | 'explored build'): Promise<string> {
+  const what = subject === 'application' ? `Application ${repoId}` : `The explored build (repository id ${repoId})`;
+  if (!BUILD_NOT_FOUND_RE.test(message)) return `${what} could not be read: ${message}. Check the connection, then verify the app with list_applications.`;
+  const level = await getAccessInfo().then((a) => a.level).catch(() => 'unknown' as const);
+  if (level === 'cloud-admin') {
+    return `${what} is not in the repository (deleted, or the id is wrong): a Cloud Admin key sees every project's builds. list_applications shows the builds there; upload the build again if it is needed.`;
+  }
+  return `${what} was not found in this project (it may be deleted or assigned to another project): list_applications shows this project's builds. ` +
+    'If it is in another project, ASK THE USER whether to assign it to this one (assign_app_to_project) or upload it here. Never switch_environment on your own.';
+}
+
+/**
+ * The builds of an app (by package / bundle id) in the active project, and the names of other projects that hold one.
+ * Undefined when the repository cannot be read: the caller then changes nothing.
+ */
+export async function repositoryBuildsOf(platform: Platform, id: string, activeProjectId: number | undefined): Promise<{ mine: Application[]; elsewhere: string[] } | undefined> {
+  try {
+    const all = await getApplications(platform === 'android' ? { packageName: id } : { bundleIdentifier: id });
+    if (!Array.isArray(all)) return undefined;
+    const same = all
+      .filter((a) => (platform === 'android' ? a.packageName === id : a.bundleIdentifier === id) && a.osType === (platform === 'android' ? 'ANDROID' : 'IOS'))
+      .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+    // A record without project assignments (or an unknown project) cannot be scoped: every build counts as this project's.
+    // Project-role keys get every record with an empty project list although the list is scoped to their project, so
+    // a list where no record names a project is read as "all this project's".
+    if (activeProjectId === undefined || !same.some((a) => (a.projectsInfo ?? []).length > 0)) return { mine: same, elsewhere: [] };
+    const mine = same.filter((a) => a.projectsInfo?.some((p) => p.id === activeProjectId));
+    const elsewhere = [...new Set(same.filter((a) => !mine.includes(a)).flatMap((a) => (a.projectsInfo ?? []).map((p) => p.name)))];
+    return { mine, elsewhere };
+  } catch {
+    return undefined;
+  }
+}
+
+/** The capability note for an app the project's repository does not hold: the test launches the copy on the phone. */
+function installedAppNote(platform: Platform, id: string, project: string | undefined, elsewhere: string[], isAppiumOss: boolean, activityKnown: boolean): string {
+  const where = project ? `project "${project}"` : 'this project';
+  const launch = platform === 'android'
+    ? activityKnown
+      ? 'appPackage and appActivity'
+      : isAppiumOss
+        ? 'appPackage alone (no appActivity: Appium starts the app\'s default launcher activity)'
+        : 'appPackage and appActivity (the Appium Grid needs the activity: replace <your main activity …> with it)'
+    : 'bundleId';
+  return `${id} is not in the repository of ${where}, so the test cannot have the cloud install it: it launches the copy ALREADY ON THE PHONE ` +
+    `(no app capability, ${launch}, noReset). A phone without the app fails at launch: pin a phone that has it (@serialnumber), or ` +
+    `upload the build to ${where}'s repository (get_application_upload_command) and call again with its appId to get the form that installs it.` +
+    (elsewhere.length ? ` A build of it is in ${elsewhere.slice(0, 3).map((n) => `"${n}"`).join(', ')}: ASK THE USER whether to assign it to ${where} (assign_app_to_project).` : '');
+}
+
 function appNote(
   platform: Platform,
   packageName?: string,
   bundleIdentifier?: string,
   mainActivity?: string,
-  resolvedFromAppId?: boolean
+  resolvedFromAppId?: boolean,
+  demo?: boolean,
+  mapId?: string,
+  launch?: 'installed' | 'installed-no-activity'
 ): string {
-  const source = resolvedFromAppId ? ' (resolved from app record)' : '';
-  // NOTE: with a custom app the test body is the v38 placeholder (fails by design until
-  // replaced) — phrase these to reinforce that, never as a casual "TODO".
+  if (demo) {
+    return 'DEMO — the ExperiBank sample app that every environment starts with, with verified steps, for learning and trying ' +
+      'the platform. It is not the user’s app: for their app call again with appId / packageName / bundleIdentifier (and no demo) ' +
+      'to get the framework structure with placeholder steps. Never edit this demo into a test of another app.';
+  }
+  const source = resolvedFromAppId ? ' (from the app record)' : '';
+  // Tests from an exploration have real steps: the placeholder sentence told the agent the opposite of `runnable: true`
+  const steps = mapId
+    ? `The steps are the flows the user accepted in exploration ${mapId}, with locators the crawl verified on a device.`
+    : 'The steps are a PLACEHOLDER that fails by design: replace it with steps built from selectors captured in a live inspection of this app, then run validate_test_script.';
+  const installed = launch ? ' The app is not in the project repository: the test launches the copy already on the phone (see capabilityNotes).' : '';
+  if (launch === 'installed-no-activity' && packageName) return `App package filled: ${packageName}; no appActivity, so Appium starts the app's default launcher activity.${installed} ${steps}`;
   if (platform === 'android') {
-    if (packageName && mainActivity) {
-      return `App capabilities pre-filled${source}: package=${packageName}, activity=${mainActivity}. The test body is a PLACEHOLDER that fails by design — replace it with verified selectors from a live inspection before running.`;
-    }
-    if (packageName) {
-      return `App package pre-filled${source}: ${packageName}. Replace .LoginActivity with your main activity. The test body is a PLACEHOLDER that fails by design — replace it with verified selectors from a live inspection.`;
-    }
-    return 'Replace com.experitest.ExperiBank with your app\'s package name and .LoginActivity with your main activity. Replace the test steps with interactions specific to your app.';
+    if (packageName && mainActivity) return `App capabilities filled${source}: package=${packageName}, activity=${mainActivity}.${installed} ${steps}`;
+    if (packageName) return `App package filled${source}: ${packageName}. The main activity is unknown: replace <your main activity …> with it (get_application_info shows it).${installed} ${steps}`;
+    return `No app was given: replace <your app package …> and <your main activity …> with the user’s app (ask them which one; list_applications / get_application_info). ${steps}`;
   }
-  if (bundleIdentifier) {
-    return `Bundle ID pre-filled${source}: ${bundleIdentifier}. The test body is a PLACEHOLDER that fails by design — replace it with verified selectors from a live inspection before running.`;
-  }
-  return 'Replace com.experitest.ExperiBank with your app\'s bundle ID. Replace the test steps with interactions specific to your app.';
+  if (bundleIdentifier) return `Bundle id filled${source}: ${bundleIdentifier}.${installed} ${steps}`;
+  return `No app was given: replace <your bundle id …> with the user’s app (ask them which one; list_applications / get_application_info). ${steps}`;
 }
 
 /**
  * get_web_test_boilerplate guidance on choosing the browser. With targetBrowser the generated code names the browser and
- * never reads BROWSER — the guidance used to say "Set BROWSER=…" for every variant anyway.
+ * never reads BROWSER.
  */
 export function webBrowserGuidance(targetBrowser: string | undefined, language: 'java' | 'python' | 'nodejs' | 'robot'): string {
   if (language === 'robot') {
@@ -1044,53 +1429,46 @@ export function webBrowserGuidance(targetBrowser: string | undefined, language: 
     : 'Choose the browser at run time with the BROWSER environment variable: chrome | firefox | MicrosoftEdge | safari | opera (default chrome). The same script runs on each.';
 }
 
+/** For a client that cannot run code on the user's machine (a chat client in a cloud sandbox, e.g. Claude Desktop). */
+const RUN_NOTE = 'This client cannot run the test on the user’s machine. Tell the user so, and that running and validating it is seamless ' +
+  'from a coding agent in an IDE opened on the test project; give them the run command meanwhile. Never repeat a ' +
+  'credential the user typed (a password, a PIN) in your answers or files: the test reads it from environment variables.';
+
 export function registerBoilerplateTools(server: McpServer): void {
   server.tool(
     'get_test_boilerplate',
-    'DEMO: called WITHOUT appId / packageName / bundleIdentifier it returns a runnable test for the ExperiBank demo app ' +
-    '(com.experitest.ExperiBank — "SeeTestDemoApp" in the repository) with verified steps — no inspection needed for it. ' +
-    'STOP — when you target a real app (appId, packageName, or bundleIdentifier) this tool returns NO code unless ' +
-    'a live inspection session exists OR you set confirmSelectorsVerified:true. Without a selector source it blocks ' +
-    'with a redirect to start_inspection_session — there is nothing to "fill in later". Do not attempt to work around ' +
-    'the block by writing the test from scratch; capture real selectors first.\n\n' +
-    'AUTONOMOUS TEST CREATION — this tool is the scaffold for writing a complete automated test yourself, ' +
-    'without user collaboration. Use it when BOTH hold: ' +
-    '(a) the intent is SPECIFIC — a standardized flow ("create a login test") or step-level detail ' +
-    '("login, tap Transfer, select account 43x, set $50.00, tap Transfer Now"); ' +
-    '(b) you have a SELECTOR SOURCE — the app source code in the workspace, or element IDs captured from an inspection session. ' +
-    'If the intent is vague ("I want a test for app X") or there is no selector source, prefer the interactive path: ' +
-    'start_inspection_session (or the collaborative_test_creation prompt). ' +
-    'VAGUE-INTENT SIGNALS — treat answers like "let\'s decide as we go", "let\'s see what\'s there", or "not sure yet" ' +
-    '(at ANY point, including replies to your scoping questions) as a redirect to interactive mode: do NOT generate a script from them. ' +
-    'A test-TYPE label alone — "end-to-end", "smoke test", "regression", "login test" picked from a menu — is a CATEGORY, ' +
-    'NOT a specification: it does not name screens, actions, or expected results, so it does NOT meet the specific-intent bar. ' +
-    'Never treat a menu selection as a flow definition. ' +
-    'IF UNSURE WHICH MODE THE USER WANTS, ASK: "Want me to create this test for you based on best practices, ' +
-    'or start an interactive session where we build it together?"\n\n' +
-    'NEVER call this tool as a discovery/inspection step, and NEVER deliver its output as a finished test when the body is a ' +
-    'placeholder — the cleared body ships with a deliberate fail-guard and non-real <…> selectors precisely so a scaffold ' +
-    'cannot masquerade as a runnable test. Replace it with verified selectors first.\n\n' +
-    'SELECTOR POLICY — NEVER fabricate element selectors OR credentials. Ask the user for login details; do not invent ' +
-    'values like "company"/"company" or any default. Source code is authoritative only for classic static IDs ' +
-    '(Android View XML android:id; iOS explicit accessibilityIdentifier). Jetpack Compose, SwiftUI, Flutter, and ' +
-    'React Native apps often expose NO source-derivable IDs — and the build on the farm may be older than the workspace ' +
-    'source (version skew). When source yields clear static IDs, a short inspection-session spot-check of the critical ' +
-    'selectors is recommended; when it does not, a no-user-interaction inspection session IS the selector source — ' +
-    'capture real IDs there, never guess from naming conventions.\n\n' +
+    'Generates the FRAMEWORK STRUCTURE of a mobile test project for the user\'s app: build/dependency files, capabilities and ' +
+    'session setup (Appium Server or Appium Grid, read from the project), explicit-wait helpers, status reporting, credentials ' +
+    'from the environment, parallel notes, page-object scaffolding. The app\'s FLOW is placeholders: a marked step block with a ' +
+    'fail guard and <…> examples, because steps must come from the user\'s real app. Fill it from a live inspection ' +
+    '(start_inspection_session → get_element_tree, or the collaborative_test_creation prompt), then run validate_test_script, ' +
+    'which fails until every placeholder is replaced. Never deliver the structure as a finished test.\n\n' +
+    'FRAMEWORK CHOICE — the USER decides the language/framework, once per project. Do not pick one yourself. The first call ' +
+    'for a project analyses it (build files and test frameworks already in the workspace) and returns a recommendation with ' +
+    'no code, or asks the user directly where the client supports it. Ask the user, then call again with language and ' +
+    'confirmedByUser: true; later calls in that project reuse the choice. A second framework next to an existing one needs ' +
+    'newFramework: true. When the project already has the chosen framework, only test and screen files are returned ' +
+    '(build files come back under referenceFiles, to compare dependencies, not to overwrite).\n\n' +
+    'THE APP: pass appId (from list_applications), or packageName (+ mainActivity) for Android, or bundleIdentifier for ' +
+    'iOS. If the app cannot be found the call fails: it never falls back to another app. With no app the structure comes ' +
+    'with <your app …> placeholders: ask the user which app.\n\n' +
+    'DEMO / TRAINING: demo: true (or naming the ExperiBank sample app) returns a runnable test for ExperiBank, the sample app ' +
+    'every environment starts with, with verified steps. ONLY when the user asks to build against ExperiBank (to learn or try ' +
+    'the platform). Never as a stand-in, example or starting point for the user\'s own app.\n\n' +
+    'SELECTOR POLICY — NEVER fabricate element selectors OR credentials. Tests read logins from environment variables the user sets; a live session types a saved test login (setup app-login, type_into_element testLogin); never ask for a password in the chat. Source code is ' +
+    'authoritative only for classic static IDs (Android View XML android:id; iOS explicit accessibilityIdentifier); ' +
+    'Jetpack Compose, SwiftUI, Flutter and React Native apps often expose none, and the build on the devices may be older than ' +
+    'the workspace source. A live inspection is the selector source when in doubt.\n\n' +
     'OUTPUT LOCATION — in an IDE/workspace context, write the result as a local test automation project ' +
     '(this tool returns all project files). In a chat-only context (no file tools), present the files inline ' +
     'so the user can port them to an IDE or CI system.\n\n' +
-    'Use this when you already have the app identifiers (packageName/bundleIdentifier, mainActivity) and want a ' +
-    'complete, non-interactive test script ready to trigger against the cloud farm via RemoteWebDriver — ' +
-    'no local debug session required. Typical entry points: "generate a test script I can run later", ' +
-    '"create a reusable automated test", "set up a CI test for this app".\n\n' +
     'RECOMMENDED WORKFLOW — build a new test for an app:\n' +
     '  1. get_application_info — confirm package name, launch activity, and app ID\n' +
     '  2. find_available_device — select a healthy device; note the region from the response\n' +
     '  3. install_application — install the app on the selected device BEFORE starting a session\n' +
     '  4. start_inspection_session(region) — capture REAL element IDs via get_element_tree / find_elements; share the viewUrl with the user\n' +
-    '  5. get_test_boilerplate(region) — generate starter test with capabilities pre-filled (this tool)\n' +
-    '  6. [write / run test]\n' +
+    '  5. get_test_boilerplate(region) — the framework structure with the app\'s capabilities (this tool)\n' +
+    '  6. replace the placeholder step block with steps built from the selectors captured in step 4; validate_test_script; run\n' +
     '  7. stop_inspection_session + release_device — explicit cleanup on completion\n\n' +
     'ELEMENT INSPECTION — preferred path: start_inspection_session → get_element_tree / find_elements. ' +
     'This provides programmatic element-tree access, screenshot relay, and gesture control — the only way to capture verified selectors inside MCP. ' +
@@ -1098,19 +1476,17 @@ export function registerBoilerplateTools(server: McpServer): void {
     'get_automation_properties retrieves Appium endpoint details, not element selectors. ' +
     'rdb / adb is a fallback for scenarios that need direct shell access (file push, side-loaded installs). ' +
     'Do NOT use adb shell uiautomator dump on Android 15+ Samsung devices — it exits silently without output on those devices.\n\n' +
-    'IMPORTANT: The generated script is an end-product artifact — do NOT execute it as a discovery or inspection step. ' +
+    'IMPORTANT: do NOT execute the generated project as a discovery or inspection step. ' +
     'Running it without known element selectors creates Incomplete sessions in the reporter (visible to the whole team) ' +
-    'that cannot be retroactively closed. Use start_inspection_session → get_element_tree for any live inspection before this tool.\n\n' +
-    'The Digital.ai access key and server URL are pre-filled from the MCP environment. ' +
+    'that stay in the reports. Use start_inspection_session → get_element_tree for any live inspection before this tool.\n\n' +
+    'The server URL is filled in; the access key is read from DIGITAL_AI_ACCESS_KEY at run time (never written into a file). ' +
     'BEFORE calling this tool: (1) call get_application_info or list_applications to find the appId and confirm package/activity; ' +
     '(2) run release_orphaned_sessions(maxAgeHours=4, dryRun=true) to surface device contention before reserving; ' +
     '(3) call find_available_device for each OS tier you plan to test — read the region from the RESPONSE and pass it ' +
     'as the region parameter so the generated deviceQuery routes only to healthy devices in that region. ' +
     'Also read osVersion from the find_available_device response and use that exact value (e.g. "14.0") in any @version ' +
     'query strings. Do not guess OS versions or use @osVersion/@deviceName (unsupported fields). ' +
-    'Provide appId (from list_applications) to auto-resolve app capabilities from the platform record and generate a ' +
-    'guided test body placeholder — this is the recommended path for real apps. ' +
-    'Alternatively, provide packageName (Android) or bundleIdentifier (iOS) directly. ' +
+    'Provide appId (from list_applications) to fill the app capabilities from the platform record, or packageName (Android) / bundleIdentifier (iOS). ' +
     'Use projectType to control the output structure: standalone-gradle (default), standalone-maven, or android-gradle-submodule. ' +
     'Returns all files needed to run the test (source file + build/dependency file) with dependency management options where applicable. ' +
     'Pass includePerformanceTransactions: true to bracket the test body with startPerformanceTransaction / endPerformanceTransaction calls — ' +
@@ -1132,15 +1508,36 @@ export function registerBoilerplateTools(server: McpServer): void {
         .describe("Target mobile platform: 'android' or 'ios'."),
       language: z
         .enum(['java-junit5', 'java-testng', 'nodejs', 'python', 'robot'])
-        .describe("Test framework and language: 'java-junit5', 'java-testng', 'nodejs' (WebDriverIO), 'python' (Appium), or 'robot' (Robot Framework + AppiumLibrary — Appium Server projects only; not combinable with includePerformanceTransactions, includeAxeScan or automotiveProjection)."),
+        .optional()
+        .describe("The framework THE USER chose: 'java-junit5', 'java-testng', 'nodejs' (WebdriverIO), 'python' (Appium), or 'robot' (Robot Framework + AppiumLibrary — Appium Server projects only; not combinable with includePerformanceTransactions, includeAxeScan or automotiveProjection). Omit on the first call for a project to get the analysis and recommendation; never choose it yourself."),
+      confirmedByUser: z
+        .boolean()
+        .optional()
+        .describe('true only when the USER chose this language (you asked them). Saves it as the project\'s framework; later calls reuse it.'),
+      newFramework: z
+        .boolean()
+        .optional()
+        .describe('true only when the user wants a SECOND test framework in a project that already has one.'),
+      demo: z
+        .boolean()
+        .optional()
+        .describe('true only when the user asks to build against the ExperiBank sample app (training, trying the platform): returns its runnable test with verified steps. Never for the user\'s own app.'),
+      mapId: z.string().regex(/^(?:explore|map)-[a-z0-9]+$/).optional()
+        .describe('An exploration whose flows THE USER accepted (app_map_flows). Returns one test per accepted flow, with steps from the locators the exploration verified (no placeholder), the app taken from the exploration, and the report key digitalai:explorationRun so the run can be found afterwards. Appium Server and Appium Grid projects.'),
+      explorationFile: z.string().optional()
+        .describe('Instead of mapId: the map saved with earlier tests (exploration/<jobId>.json in the project), to add or regenerate tests without a new exploration.'),
+      mapContent: z.string().optional()
+        .describe('Instead of mapId / explorationFile: the CONTENT of a map file, for a server in a Docker container (it cannot read files in the project).'),
+      includeMap: z.boolean().optional()
+        .describe('Only when the USER asks for the exploration map file (exploration/<jobId>.json, to regenerate or compare on another machine). It adds about 25 KB and can make the answer too large for the client; the answer says how to ask for it later.'),
+      flows: z.array(z.string()).optional()
+        .describe('With mapId: only these accepted flow ids (default: every accepted flow).'),
       appId: z
         .number()
         .optional()
         .describe(
-          'Numeric application ID from list_applications. When provided, the MCP looks up the app record and ' +
-          'auto-fills packageName/mainActivity (Android) or bundleIdentifier (iOS), and replaces the demo test ' +
-          'steps with guided placeholder comments — because element IDs are app-specific and cannot be pre-filled. ' +
-          'Recommended for any real app.'
+          'Numeric application ID from list_applications: fills the app capabilities (package and main activity, or ' +
+          'bundle id) from the app record. The steps stay placeholders. An unknown id is an error.'
         ),
       deviceCategory: z
         .enum(['PHONE', 'TABLET', 'FOLDABLE'])
@@ -1155,7 +1552,7 @@ export function registerBoilerplateTools(server: McpServer): void {
       packageName: z
         .string()
         .optional()
-        .describe('(Android only) App package name, e.g. com.mycompany.app. Pre-fills the appPackage capability. Prefer appId — providing packageName also clears the demo test body and inserts guided placeholders.'),
+        .describe('(Android only) App package name, e.g. com.mycompany.app. Fills the appPackage capability. Prefer appId.'),
       mainActivity: z
         .string()
         .optional()
@@ -1163,12 +1560,12 @@ export function registerBoilerplateTools(server: McpServer): void {
           '(Android only) Main activity, e.g. .MainActivity or com.mycompany.app.MainActivity. Pre-fills the appActivity capability. Requires packageName. ' +
           'If the app shows a splash or login activity before the one Appium waits for, add appWaitActivity to the generated ' +
           'capabilities (the real activity, a comma list, or "*"). A WRONG appWaitActivity fails the session start with an ' +
-          'opaque "The Appium server failed to respond" / "Could not forward request" (seen live) — check it first when that appears.'
+          'error such as "The Appium server failed to respond" / "Could not forward request"; check it first when that appears.'
         ),
       bundleIdentifier: z
         .string()
         .optional()
-        .describe('(iOS only) App bundle identifier, e.g. com.mycompany.app. Pre-fills the bundleId capability. Prefer appId — providing bundleIdentifier also clears the demo test body and inserts guided placeholders.'),
+        .describe('(iOS only) App bundle identifier, e.g. com.mycompany.app. Fills the bundleId capability. Prefer appId.'),
       structure: z
         .enum(['flat', 'page-objects'])
         .optional()
@@ -1196,8 +1593,17 @@ export function registerBoilerplateTools(server: McpServer): void {
           'Region code to scope the generated deviceQuery (e.g. "US2", "SG1"). ' +
           'When provided, appends `and @region=\'<value>\'` to the digitalai:deviceQuery capability in the output. ' +
           'STRONGLY RECOMMENDED: pass the region returned by find_available_device. Without this, the deviceQuery ' +
-          'is evaluated against all devices in all regions — including devices that have been offline for days or weeks — ' +
-          'producing silent routing failures that look like test logic errors at the Python/Java level.'
+          'is evaluated against all devices in all regions, ' +
+          'so a session can land on a device you did not intend, and the failure can look like a test logic error.'
+        ),
+      osVersion: z
+        .string()
+        .regex(/^\d+(\.\d+){0,2}$/, 'Use a version number such as "15" or "17.3".')
+        .optional()
+        .describe(
+          'The OS version the user named, or the osVersion of the device find_available_device returned (e.g. "15", "17.3"). ' +
+          'The deviceQuery is pinned to that MAJOR version (@version>=\'15.0\' and @version<\'16.0\'), so the test does not land on ' +
+          'a phone whose system screens differ. Omit to run on any version.'
         ),
       includePerformanceTransactions: z
         .boolean()
@@ -1215,8 +1621,8 @@ export function registerBoilerplateTools(server: McpServer): void {
           'HARDWARE models, which confounds the result; pin hardware by adding an exact @model constraint (e.g. ' +
           'and @model=\'SM-G991U\'), or pin a single physical device with @serialNumber=\'<udid>\', so every sample ' +
           'runs on the same hardware. ' +
-          'NOTE: startTransaction/endTransaction exist but silently produce no reporter data — they are not the performance transaction API. ' +
-          'stopTransaction does not exist and fails with a Java reflection error at every parameter count.'
+          'NOTE: use startPerformanceTransaction / endPerformanceTransaction only; startTransaction / endTransaction are not the performance transaction API and record no transaction data. ' +
+          'There is no stopTransaction command.'
         ),
       includeAxeScan: z
         .boolean()
@@ -1225,7 +1631,7 @@ export function registerBoilerplateTools(server: McpServer): void {
           'Add a Deque Axe DevTools accessibility scan to the generated test. ' +
           'When enabled: (1) sets appium:automationName to AxeUiAutomator2 (Android) or AxeXCUITest (iOS) ' +
           'and appiumVersion to "2.16.2" in setUp — required for the Axe integration to function; ' +
-          'do NOT raise appiumVersion to 3.3.0 or later — the Axe driver is unavailable on Appium Server >=3.3.0 (platform known issue, 26.6/26.7); ' +
+          'do NOT raise appiumVersion to 3.3.0 or later — the Axe driver is unavailable on Appium Server >=3.3.0; ' +
           '(2) injects driver.executeScript("mobile: axeScan", settings) into the test body after the test steps. ' +
           'The Axe API key is read from AXE_DEVTOOLS_API_KEY in the MCP environment; if not set, a placeholder is used. ' +
           'Scan results appear in the Axe DevTools Mobile dashboard. ' +
@@ -1237,8 +1643,8 @@ export function registerBoilerplateTools(server: McpServer): void {
         .default(true)
         .describe(
           'Default true. Wraps the test steps so the platform report shows the REAL outcome: a failure sets the report to ' +
-          'Failed with the error message (without this, a session with no WebDriver errors is reported Passed even when ' +
-          'an assertion failed), and the steps are grouped in a named steps group (on the Grid the 0-argument group stop is written inline, "seetest:client.stopStepsGroup()"). ' +
+          'Failed with the error message (without this, the report status reflects WebDriver errors only, not ' +
+          'the assertions of the test), and the steps are grouped in a named steps group (on the Grid the 0-argument group stop is written inline, "seetest:client.stopStepsGroup()"). ' +
           'Set false only when the user wants the bare steps.'
         ),
       appiumVersion: z
@@ -1328,13 +1734,8 @@ export function registerBoilerplateTools(server: McpServer): void {
         .boolean()
         .optional()
         .describe(
-          'Escape hatch for the inspection gate. When you target a real app, this tool refuses to emit code unless a ' +
-          'live inspection session exists — UNLESS you set this to true. Set it ONLY if you have ALREADY captured REAL ' +
-          'element IDs for this app from a source other than a still-open session: an rdb/UIAutomator dump, ' +
-          'open_mobile_studio (including selectors recorded with its iOS Test Recorder), get_automation_properties, ' +
-          'or authoritative app source in the workspace. ' +
-          'Setting this WITHOUT real captured selectors produces a placeholder scaffold with invalid <…> selectors that ' +
-          'fails at runtime, and violates the tool contract. When in doubt, do NOT set it — start_inspection_session instead.'
+          'No longer needed: the structure is always returned and the steps are always placeholders until you fill them ' +
+          'from real selectors. Accepted for older callers; it changes nothing.'
         ),
       orchestration: z
         .enum(['auto', 'on', 'off'])
@@ -1360,50 +1761,82 @@ export function registerBoilerplateTools(server: McpServer): void {
         ),
       outputFormat: outputFormatParam,
     },
-    async ({ platform, language, appId, deviceCategory, testName, packageName, mainActivity, bundleIdentifier, structure, projectType, region, includePerformanceTransactions, includeAxeScan, reportStatus, appiumVersion, newSessionWaitTimeout, reportKeys, appReset, deviceLanguage, autoAcceptAlerts, platformOptions, automotiveProjection, confirmSelectorsVerified, orchestration, orchestrationMaxRetries, outputFormat }) => {
-      // ── Inspection gate (v42) ────────────────────────────────────────────────
-      // Advisory guards (warning text, a requiresVerifiedSelectors flag, an in-code
-      // fail() guard) all lost to task-completion momentum: the agent stripped the
-      // fail() and shipped the placeholder as a finished test. The structural fix is
-      // to return NO code at all when a real app is targeted and there is no selector
-      // source — there is then no scaffold to dress up. A live inspection session in
-      // this process counts as a source; so does an explicit confirmSelectorsVerified
-      // (rdb/Mobile Studio/source). The built-in ExperiBank demo (no app identifiers)
-      // ships real working steps, so it is never gated.
-      const targetsCustomApp = appId !== undefined || Boolean(packageName) || Boolean(bundleIdentifier);
-      if (targetsCustomApp && confirmSelectorsVerified !== true && listActiveSessions().length === 0) {
-        const blocked = {
-          status: 'blocked',
-          reason: 'no_verified_selectors',
-          requiredAction: 'start_inspection_session',
-          message:
-            'Boilerplate generation is blocked: a real app is targeted but there is no selector source. ' +
-            'Element IDs are app-specific and cannot be pre-filled — a scaffold generated now would be a placeholder ' +
-            'with invalid selectors, which must NOT be presented as a finished test.',
-          howToProceed: [
-            'PREFERRED: call start_inspection_session, capture real element IDs (get_element_tree / open_mobile_studio), ' +
-              'then re-call this tool while that session is still open.',
-            'ALTERNATIVE: if you ALREADY captured real selectors elsewhere (rdb/UIAutomator dump, open_mobile_studio, ' +
-              'get_automation_properties, or authoritative workspace source), re-call with confirmSelectorsVerified:true.',
-          ],
-        };
-        const human = [
-          '⛔ BLOCKED — no verified selectors for the targeted app.',
-          '',
-          'A real app is targeted (appId/packageName/bundleIdentifier) but no live inspection session exists, so this',
-          'tool will NOT emit a placeholder scaffold — there would be nothing runnable to deliver, only invalid <…>',
-          'selectors to fill in later.',
-          '',
-          'To proceed:',
-          '  • PREFERRED — start_inspection_session, capture real element IDs (get_element_tree / open_mobile_studio),',
-          '    then re-call get_test_boilerplate while that session is still open.',
-          '  • ALTERNATIVE — if you already captured real selectors another way (rdb/UIAutomator dump, open_mobile_studio,',
-          '    get_automation_properties, or authoritative workspace source), re-call with confirmSelectorsVerified:true.',
-          '',
-          'Do NOT work around this by writing the test from scratch — the selectors still have to be real.',
-        ].join('\n');
-        return { ...respond(outputFormat, blocked, human), isError: true };
+    async ({ platform, language: requestedLanguage, confirmedByUser, newFramework, demo: demoRequested, mapId: givenJobId, explorationFile, mapContent, includeMap, flows: flowIds, appId, deviceCategory, testName, packageName, mainActivity, bundleIdentifier, structure, projectType, region, osVersion, includePerformanceTransactions, includeAxeScan, reportStatus, appiumVersion, newSessionWaitTimeout, reportKeys, appReset, deviceLanguage, autoAcceptAlerts, platformOptions, automotiveProjection, orchestration, orchestrationMaxRetries, outputFormat }) => {
+      // ── The framework is the USER's choice, once per project ──
+      const choice = await decideFramework({ kind: 'mobile', options: MOBILE_LANGUAGES, requested: requestedLanguage, confirmedByUser, newFramework, tool: 'get_test_boilerplate' });
+      if (!choice.ok) return respond(outputFormat, choice.answer, choice.text);
+      const language = choice.language as Language;
+
+      // ── Tests from an exploration's accepted flows ─────────────────────
+      let flowTests: { flows: CodegenFlow[]; login?: CodegenLogin } | undefined;
+      let flowSkipped: string[] = [];
+      let explorationApp: string | undefined;
+      let explorationBuild: { release?: string; build?: string } | undefined;
+      let mapId = givenJobId;
+      let explorationMap: { filename: string; content: string } | undefined;
+      let mapExportPath: string | undefined;
+      let buildNote: string | undefined;
+      let installedFromExploration = false;
+      if (mapId || explorationFile || mapContent) {
+        const fail = (t: string) => ({ content: [{ type: 'text' as const, text: `Error: ${t} Nothing was generated.` }], isError: true });
+        let m: Manifest;
+        try { const r = resolveManifest({ jobId: mapId, explorationFile: await absoluteExplorationPath(explorationFile), mapContent }); m = r.manifest; mapId = r.id; } catch (e) { return fail((e as Error).message); }
+        // The map goes with the tests (no secrets; e-mail addresses masked): another machine can extend or regenerate them
+        // from it, and app_map_compare can compare it with a later exploration.
+        // Only on request, never when it was read from the project's own file (a large map can make the answer
+        // too large for a client's limit on one tool result, and the project already holds it).
+        if (includeMap && !explorationFile) {
+          const content = JSON.stringify(exportManifest(m, mapId!), null, 2);
+          // Local: the server writes the map file and names it (a 72 KB map inside the answer overflowed a client's limit
+          // and cost five calls); the agent copies it into the project. Docker: the file system is not the user's, so sent.
+          const saved = getDeploymentMode() === 'local' ? writeMapExport(mapId!, content) : undefined;
+          if (saved) mapExportPath = saved;
+          else explorationMap = { filename: `exploration/${mapId}.json`, content };
+        }
+        if (m.app.platform !== platform) return fail(`exploration ${mapId} is of a ${m.app.platform} app, not ${platform}.`);
+        if (demoRequested) return fail('demo cannot be combined with an exploration of the user\'s app.');
+        const accepted = (m.acceptedFlows ?? []).map((a) => a.id);
+        if (!accepted.length) return fail(`no flow of ${mapId} has been accepted yet: list them with app_map_flows, let the USER choose, and record the choice with accept.`);
+        const notAccepted = (flowIds ?? []).filter((f) => !accepted.includes(f));
+        if (notAccepted.length) return fail(`only flows the user accepted can be generated; not accepted: ${notAccepted.join(', ')}.`);
+        const given = platform === 'android' ? packageName : bundleIdentifier;
+        if (given && given !== m.app.appId) return fail(`the exploration is of ${m.app.appId}, not ${given}.`);
+        const ci = codegenInput(m, flowIds ?? accepted);
+        if (!ci.flows.length) return fail(`none of the chosen flows has verified locators for every step: ${ci.skipped.join('; ')}.`);
+        flowTests = { flows: ci.flows, ...(ci.login ? { login: ci.login } : {}) };
+        // The tests install the explored build by its versions from the ACTIVE project: a build of another project (or one
+        // deleted since) makes every test fail at session start, so say it now (Grid tests pinned a build the Grid
+        // project did not hold). Best effort, at most 8 s.
+        if (m.app.repositoryId) {
+          const repoId = m.app.repositoryId;
+          buildNote = await Promise.race([
+            getApplicationInfo(repoId).then((a) => projectNoteFor(a)).catch(async (e: Error) => (BUILD_NOT_FOUND_RE.test(e.message) ? `${await missingBuildText(repoId, e.message, 'explored build')} Until then the tests cannot install it.` : undefined)),
+            new Promise<undefined>((r) => setTimeout(() => r(undefined), 8_000).unref?.()),
+          ]);
+        }
+        flowSkipped = ci.skipped;
+        explorationApp = m.app.appId;
+        explorationBuild = m.app.source === 'installed' ? undefined : { release: m.app.appReleaseVersion ?? m.app.version, build: m.app.appBuildVersion };
+        // An app the exploration found already on the phone is not in the repository: its tests launch the installed app
+        // (no app capability, noReset) instead of asking the cloud to install it, which fails the session (the app is not in the repository).
+        // The start
+        // activity is the one the exploration saw in front on its start screen.
+        if (m.app.source === 'installed') {
+          appReset = 'keep-data';
+          installedFromExploration = true;
+          if (platform === 'android') mainActivity = mainActivity ?? m.app.activity ?? m.screens.find((x) => !x.login && x.path.length === 0)?.foreground ?? undefined;
+        }
+        if (appId === undefined && !given) {
+          if (platform === 'android') { packageName = m.app.appId; mainActivity = mainActivity ?? m.app.activity; } else bundleIdentifier = m.app.appId;
+        }
       }
+
+      // ── Which app ─────────────────────────────────────────────────────────────
+      // The ExperiBank demo ONLY when the user asked for it (demo: true, or they named ExperiBank). A customer app gets
+      // the framework structure with placeholder steps; no app at all gets <your app …> placeholders.
+      const isDemoId = (v?: string) => !!v && /^com\.experitest\.experibank/i.test(v);
+      const namesDemo = isDemoId(packageName) || isDemoId(bundleIdentifier);
+      const targetsCustomApp = !namesDemo && (appId !== undefined || Boolean(packageName) || Boolean(bundleIdentifier));
 
       // Active-profile accessor (not process.env) — the generated files point at the active profile's cloud. No access
       // key is read here: generated files never carry one (src/utils/credential-env.ts).
@@ -1420,13 +1853,27 @@ export function registerBoilerplateTools(server: McpServer): void {
       // undefined = lookup failed. Templates fall back to Grid (the conservative choice), but the orchestration
       // decision must not then claim the project IS Grid — it reports that the mode could not be determined.
       let detectedAppiumOss: boolean | undefined;
+      let activeProject: { id: number; name: string } | undefined;
       try {
         const me = await getMyAccountInfo();
         detectedAppiumOss = me.project.isAppiumOss ?? false;
+        if (me.project?.id != null) activeProject = { id: me.project.id, name: me.project.name };
       } catch {
         // don't fail boilerplate generation on lookup error
       }
       const isAppiumOss = detectedAppiumOss ?? false;
+      // The workspace's framework of this language counts as "existing" only when it is built for this project's Appium
+      // mode: a Grid test (java-client 7.x) cannot join an Appium Server build (java-client 11), or the reverse.
+      const modeFit = choice.addToExisting && detectedAppiumOss !== undefined
+        ? existingFrameworkFits(choice.analysis, language, isAppiumOss ? 'oss' : 'grid')
+        : { fits: true as const, note: undefined };
+      const addToExisting = choice.addToExisting && modeFit.fits;
+      // Appium Grid projects get the same tests from the Grid templates (so that an agent never hand-writes
+      // Grid tests from a map). An undetermined mode is still refused: the two template sets
+      // differ in client versions, and guessing would hand over tests that cannot start.
+      if (flowTests && detectedAppiumOss === undefined) {
+        return { content: [{ type: 'text', text: 'Error: this project\'s mode (Appium Server or Appium Grid) could not be determined, and the tests differ between the two. Nothing was generated: check the connection (check_connectivity) and try again. Do not write the tests by hand from the exploration map.' }], isError: true };
+      }
 
       // Automotive projection is verified on Appium Server only; Grid sessions run a different execute layer.
       let automotive: { resolution: AutomotiveResolution; applied: boolean; note: string } | undefined;
@@ -1436,7 +1883,7 @@ export function registerBoilerplateTools(server: McpServer): void {
         }
         automotive = isAppiumOss
           ? { resolution: automotiveProjection, applied: true, note: `digitalai:automotiveProjection=${automotiveProjection} set; the test captures the ${platform === 'ios' ? 'CarPlay' : 'Android Auto'} head unit after its steps. Use automotive_control in an inspection session to explore the head unit and pick tap coordinates.` }
-          : { resolution: automotiveProjection, applied: false, note: detectedAppiumOss === undefined ? 'the project mode could not be determined, and projection is only supported here for Appium Server projects.' : 'this project runs on Appium Grid, which does not support projection commands (verified: the Grid execute layer runs digitalai:automotive.* as JavaScript and every command fails).' };
+          : { resolution: automotiveProjection, applied: false, note: detectedAppiumOss === undefined ? 'the project mode could not be determined, and projection is only supported here for Appium Server projects.' : 'this project runs on Appium Grid; automotive projection is supported for Appium Server projects only.' };
       }
 
       // Extra capabilities. appiumVersion is honoured by Appium Server only (an unavailable version fails
@@ -1467,21 +1914,53 @@ export function registerBoilerplateTools(server: McpServer): void {
       }
       if (newSessionWaitTimeout !== undefined) extraCaps['digitalai:newSessionWaitTimeout'] = newSessionWaitTimeout;
       for (const [k, v] of Object.entries(reportKeys ?? {})) extraCaps[`digitalai:${k}`] = v;
-      // Session options are for Appium Server only — a Grid project gets the classic output with a note.
+      // Ties every run of a generated test back to its exploration (a report column the MCP can filter on).
+      if (mapId && flowTests) {
+        extraCaps['digitalai:explorationRun'] = mapId;
+        // The build the exploration mapped: the platform picks a build by package + these (never by repository id), and
+        // without them a test can run on a newer or older build than the one its locators were verified on.
+        if (explorationBuild?.release) extraCaps['digitalai:appReleaseVersion'] = explorationBuild.release;
+        if (explorationBuild?.build) extraCaps['digitalai:appBuildVersion'] = explorationBuild.build;
+      }
+      // Session options are supported on Appium Server only — a Grid project gets the classic output with a note.
+      // A map of an app that was already on the phone is the exception: its tests launch the installed app on either
+      // server mode. A Grid session starts with the package and activity (Android) or the bundle id (iOS) alone and
+      // brings the installed app to the front; with the app capability it would ask for a build the repository lacks.
+      // A package / bundle id given without appId: the test can have the cloud install the app only when this project's
+      // repository holds a build of it. Otherwise the app must already be on the phone and the test launches it there
+      // (no app capability, noReset: the keep-data route); naming an app the repository lacks fails every session start.
+      // A lookup that fails changes nothing.
+      let installedNotInRepo: { elsewhere: string[] } | undefined;
+      const givenAppId = platform === 'android' ? packageName : bundleIdentifier;
+      if (appId === undefined && givenAppId && !flowTests && !isDemoId(givenAppId)) {
+        const repo = await repositoryBuildsOf(platform, givenAppId, activeProject?.id);
+        if (repo && !repo.mine.length) {
+          installedNotInRepo = { elsewhere: repo.elsewhere };
+          appReset = 'keep-data';
+        } else if (repo && platform === 'android' && !mainActivity) {
+          mainActivity = repo.mine.find((a) => a.mainActivity)?.mainActivity ?? undefined;
+        }
+      }
+      const launchesInstalled = installedFromExploration || !!installedNotInRepo;
       const serverOnly = [
-        appReset === 'keep-data' && 'appReset',
+        appReset === 'keep-data' && !launchesInstalled && 'appReset',
         deviceLanguage && 'deviceLanguage',
         autoAcceptAlerts && 'autoAcceptAlerts',
         platformOptions && Object.keys(platformOptions).length > 0 && 'platformOptions',
       ].filter(Boolean) as string[];
-      const keepAppData = isAppiumOss && appReset === 'keep-data';
+      const keepAppData = appReset === 'keep-data' && (isAppiumOss || launchesInstalled);
+      if (keepAppData) {
+        // The Grid's clients send the capability under its plain name.
+        extraCaps[isAppiumOss ? 'appium:noReset' : 'noReset'] = true;
+        capNotes.push(installedFromExploration
+          ? 'The app was explored as it is installed on the phones (not from the repository): the tests launch the installed app with noReset; a phone without it fails at launch.'
+          : installedNotInRepo
+            ? installedAppNote(platform, givenAppId!, activeProject?.name, installedNotInRepo.elsewhere, isAppiumOss, !!mainActivity)
+            : 'appReset keep-data: the app capability is removed and the INSTALLED app is launched with noReset: install it on the devices first (install_application), or the launch fails.');
+      }
       if (!isAppiumOss && serverOnly.length) {
-        capNotes.push(`${serverOnly.join(', ')} ignored: verified on Appium Server projects only, and this project runs on Appium Grid.`);
+        capNotes.push(`${serverOnly.join(', ')} ignored: supported on Appium Server projects only, and this project runs on Appium Grid.`);
       } else {
-        if (keepAppData) {
-          extraCaps['appium:noReset'] = true;
-          capNotes.push('appReset keep-data: the app capability is removed and the INSTALLED app is launched with noReset — install it on the devices first (install_application), or the launch fails.');
-        }
         if (deviceLanguage) {
           Object.assign(extraCaps, languageCaps(platform, deviceLanguage));
           if (platform === 'android') capNotes.push(`deviceLanguage ${deviceLanguage}: on Android this changes the whole device and stays after the test — on shared devices pin back to the usual language afterwards.`);
@@ -1504,32 +1983,63 @@ export function registerBoilerplateTools(server: McpServer): void {
       let resolvedBundleIdentifier = bundleIdentifier;
       let resolvedFromAppId = false;
 
+      let appIsDemo = false;
+      let pinnedBuild: { releaseVersion?: string; buildVersion?: string } | undefined;
       if (appId !== undefined) {
+        let app: Awaited<ReturnType<typeof getApplicationInfo>>;
         try {
-          const app = await getApplicationInfo(appId);
-          if (platform === 'android') {
-            if (app.packageName) resolvedPackageName = app.packageName;
-            if (app.mainActivity) resolvedMainActivity = app.mainActivity;
-          } else {
-            if (app.bundleIdentifier) resolvedBundleIdentifier = app.bundleIdentifier;
-          }
-          resolvedFromAppId = true;
+          app = await getApplicationInfo(appId);
         } catch (e) {
           return {
             content: [{
               type: 'text',
-              text: `Failed to look up application ID ${appId}: ${(e as Error).message}\n\nVerify the app ID with list_applications, or provide packageName/bundleIdentifier directly.`,
+              text: `Error: ${await missingBuildText(appId, (e as Error).message, 'application')}
+
+Nothing was generated; no other app is used in its place.`,
             }],
             isError: true,
           };
         }
+        // The app record must carry the identifier this platform launches by. A missing one (an iOS build
+        // asked for as android, an incomplete record) is an error, never a fallback to another app.
+        const id = platform === 'android' ? app.packageName : app.bundleIdentifier;
+        if (!id) {
+          const has = app.packageName ? `Android package ${app.packageName}` : app.bundleIdentifier ? `iOS bundle id ${app.bundleIdentifier}` : 'no package or bundle id';
+          return { content: [{ type: 'text', text: `Error: application ${appId} has no ${platform === 'android' ? 'Android package name' : 'iOS bundle id'} (its record has ${has}). Check that platform "${platform}" is right for this app, or pass ${platform === 'android' ? 'packageName' : 'bundleIdentifier'} yourself. Nothing was generated.` }], isError: true };
+        }
+        if (platform === 'android') {
+          resolvedPackageName = app.packageName ?? undefined;
+          if (app.mainActivity) resolvedMainActivity = app.mainActivity;
+        } else {
+          resolvedBundleIdentifier = app.bundleIdentifier ?? undefined;
+        }
+        appIsDemo = isDemoId(id);
+        resolvedFromAppId = true;
+        // The platform installs a build by its identifier and these versions, never by repository id: without them a
+        // run can install any other build of the app the project holds.
+        if (!keepAppData && !appIsDemo) {
+          const release = app.releaseVersion != null && String(app.releaseVersion).trim() ? String(app.releaseVersion).trim() : undefined;
+          const build = app.buildVersion != null && String(app.buildVersion).trim() ? String(app.buildVersion).trim() : undefined;
+          if (release && !('digitalai:appReleaseVersion' in extraCaps)) extraCaps['digitalai:appReleaseVersion'] = release;
+          if (build && !('digitalai:appBuildVersion' in extraCaps)) extraCaps['digitalai:appBuildVersion'] = build;
+          if ((release || build) && !flowTests) {
+            pinnedBuild = { releaseVersion: release, buildVersion: build };
+            capNotes.push(`Build pinned: digitalai:appReleaseVersion ${release ?? '(none)'} / digitalai:appBuildVersion ${build ?? '(none)'}, the build of application ${appId}. The platform picks a build by the app's identifier and these versions; without them a run can install another build of the app. Remove them to run on whichever build the project holds.`);
+          }
+        }
+        if (explorationApp && id !== explorationApp) {
+          return { content: [{ type: 'text', text: `Error: application ${appId} is ${id}, but the exploration is of ${explorationApp}. Nothing was generated.` }], isError: true };
+        }
       }
 
-      // Clear demo steps whenever a custom (non-ExperiBank) app is specified.
-      const clearTestBody = Boolean(
-        platform === 'android' ? resolvedPackageName : resolvedBundleIdentifier
-      );
-      const pageObjectsRequested = structure === 'page-objects';
+      // The demo only when the user asked for it: demo: true, or they named ExperiBank (its package, bundle id or app id).
+      if (demoRequested && targetsCustomApp && !appIsDemo) {
+        return { content: [{ type: 'text', text: 'Error: demo: true builds the ExperiBank sample app; it cannot be combined with another app. Leave out demo for the user’s own app.' }], isError: true };
+      }
+      const demo = demoRequested === true || namesDemo || appIsDemo;
+      const clearTestBody = !demo;
+      const placeholder = clearTestBody && !flowTests;
+      const pageObjectsRequested = structure === 'page-objects' && !flowTests;
       const pageObjectsApplied = pageObjectsRequested && (language === 'nodejs' || ((language === 'java-junit5' || language === 'java-testng') && isAppiumOss));
       const structureNote = pageObjectsRequested && !pageObjectsApplied
         ? (language === 'python' || language === 'robot'
@@ -1537,15 +2047,21 @@ export function registerBoilerplateTools(server: McpServer): void {
           : 'structure: "page-objects" needs an Appium Server project for Java (java-client 11 / Selenium 4); this Grid project is generated flat.')
         : undefined;
 
+      // An app launched from the phone with no known activity: Appium Server starts the package's launcher activity, so
+      // the appActivity line is left out instead of carrying a placeholder that fails the session.
+      const omitAppActivity = !!installedNotInRepo && isAppiumOss && platform === 'android' && !resolvedMainActivity;
       const vars = {
         instanceUrl: rawBaseUrl,
         instanceHost,
-        testName,
+        // Tests from an exploration are named after the app, not the template's "My First Mobile Test";
+        // the explorationFlow column tells the flows apart.
+        testName: flowTests && testName === 'My First Mobile Test' ? `${explorationApp} - explored flows` : testName,
         deviceCategory,
         packageName: platform === 'android' ? resolvedPackageName : undefined,
         mainActivity: platform === 'android' ? resolvedMainActivity : undefined,
         bundleIdentifier: platform === 'ios' ? resolvedBundleIdentifier : undefined,
         clearTestBody,
+        demo,
         region,
         performanceTransactions: includePerformanceTransactions,
         axeScan: includeAxeScan,
@@ -1555,12 +2071,19 @@ export function registerBoilerplateTools(server: McpServer): void {
         reportStatus: reportStatus !== false,
         extraCaps,
         keepAppData,
+        omitAppActivity,
+        osVersion,
         pageObjects: pageObjectsApplied,
+        ...(flowTests ? { flowTests } : {}),
       };
 
-      const files = getFilesForVariant(platform, language, isAppiumOss, projectType, pageObjectsApplied ? 'page-objects' : 'flat', clearTestBody);
+      // The build tool the project already uses (a Maven-only folder was answered "standalone-gradle").
+      const evidence = choice.ok ? choice.analysis.testFrameworks.flatMap((f) => f.evidence) : [];
+      const mavenOnly = evidence.some((e) => /(^|\/)pom\.xml$/i.test(e)) && !evidence.some((e) => /(^|\/)build\.gradle(\.kts)?$/i.test(e));
+      const effProjectType: ProjectType = projectType ?? (mavenOnly ? 'standalone-maven' : 'standalone-gradle');
+      const files = getFilesForVariant(platform, language, isAppiumOss, effProjectType, pageObjectsApplied ? 'page-objects' : 'flat', clearTestBody);
 
-      // Grid scripts carry non-obvious workarounds (pinned clients, JWP capability
+      // Grid scripts carry non-obvious requirements (pinned clients, JWP capability
       // format, element wrappers). Once the file leaves this response, the
       // serverModeNote leaves with it — so the explanation must live IN the source.
       const gridHeader = (filename: string): string => {
@@ -1571,8 +2094,8 @@ export function registerBoilerplateTools(server: McpServer): void {
         if (isAppiumOss || !isSource) return '';
         const text =
           'WHY THIS LOOKS DIFFERENT FROM STANDARD APPIUM DOCS:\n' +
-          'This script targets the Digital.ai Appium Grid — a proprietary JWP-era protocol that\n' +
-          'predates the W3C WebDriver spec. The pinned client versions, desired-capabilities\n' +
+          'This script targets the Digital.ai Appium Grid, which uses the JSON Wire Protocol (JWP),\n' +
+          'not the W3C WebDriver format. The pinned client versions, desired-capabilities\n' +
           'session format, and element handling below are REQUIRED by that protocol.\n' +
           'Do not "upgrade" them to match current Appium documentation — the Grid will reject\n' +
           'the session (the error "Cant run Appium Grid with Appium client 8+" means the W3C\n' +
@@ -1589,7 +2112,7 @@ export function registerBoilerplateTools(server: McpServer): void {
           const raw = readBoilerplateFile(platform, language, f.diskName, f.sharedDir);
           const substituted = substitute(raw, language, platform, vars);
           const content = f.diskName.startsWith('gradle')
-            ? adaptGradleForProjectType(substituted, projectType)
+            ? adaptGradleForProjectType(substituted, effProjectType)
             : substituted;
           return { ...f, content: gridHeader(f.filename) + content };
         });
@@ -1610,10 +2133,10 @@ export function registerBoilerplateTools(server: McpServer): void {
         if (decision.enabled) {
           const retries = resolveMaxRetryAttempts({
             requested: orchestrationMaxRetries,
-            placeholderBody: clearTestBody,
+            placeholderBody: placeholder,
             performanceTransactions: includePerformanceTransactions === true,
           });
-          const prefix = projectType === 'android-gradle-submodule' ? 'e2e-tests/' : '';
+          const prefix = effProjectType === 'android-gradle-submodule' ? 'e2e-tests/' : '';
           for (const f of resolved) {
             if (f.diskName.startsWith('gradle')) f.content = addOrchestrationToGradle(f.content);
             else if (f.diskName.startsWith('maven')) f.content = addOrchestrationToMaven(f.content);
@@ -1660,14 +2183,59 @@ export function registerBoilerplateTools(server: McpServer): void {
               'orchestrator/rendered/, which is git-ignored, never into a tracked file). Otherwise the project builds and runs exactly like the classic boilerplate.',
             runCommands: { gradle: 'gradle test', maven: 'mvn test' },
             buildId: 'Set BUILD_ID (CI usually does) to group a build\'s results in Reporter; defaults to "local".',
-            requirements: 'When attached: Java 17 or 21 JDK; JUnit 5 / TestNG 7+; Appium java-client 8–11 (this boilerplate uses 11.0.0 + selenium-java 4.51.0, run with the agent attached).',
+            requirements: 'When attached: Java 17 or 21 JDK; JUnit 5 / TestNG 7+; Appium java-client 8–11 (this boilerplate uses 11.0.0 + selenium-java 4.51.0).',
             jdkTrustNote: JDK_TRUST_NOTE,
             gitignore: GITIGNORE_ADVICE,
             logs: 'smart-agent/<run-id>/smartagent-main.log — add smart-agent/ to your .gitignore.',
           };
         }
 
+        // The project already has this framework: return the test (and screen) files only; build files come back as
+        // references, so a second framework or an overwritten build file never happens by accident.
+        const isProjectFile = (f: { diskName: string; filename: string; isInstructions?: boolean }) =>
+          !!f.isInstructions || /^(gradle|maven|pip|package)/.test(f.diskName) || /wdio(-oss)?\.conf\.js$/.test(f.filename);
+        const reference = addToExisting ? resolved.filter(isProjectFile) : [];
+        if (reference.length) for (const r of reference) resolved.splice(resolved.indexOf(r), 1);
+        const appUnderTest = demo
+          ? { kind: 'demo', name: 'ExperiBank (sample app)', note: 'Training/demo only — not the user’s app.' }
+          : targetsCustomApp
+            ? { kind: 'customer', ...(vars.packageName ? { packageName: vars.packageName } : {}), ...(vars.mainActivity ? { mainActivity: vars.mainActivity } : {}), ...(vars.bundleIdentifier ? { bundleId: vars.bundleIdentifier } : {}), ...(appId !== undefined ? { appId } : {}), ...(pinnedBuild ? { build: pinnedBuild } : {}), ...(installedNotInRepo ? { install: 'not in the project repository: the test launches the copy already on the phone (noReset)' } : {}) }
+            : { kind: 'unspecified', note: 'No app was given: ask the user which app, and fill the <your app …> placeholders.' };
         const structured = {
+          appUnderTest,
+          runnable: demo || !!flowTests,
+          ...(flowTests ? { exploration: {
+            jobId: mapId,
+            tests: flowTests.flows.map((f) => ({ flow: f.id, title: f.title, kind: f.kind })),
+            ...(flowSkipped.length ? { skipped: flowSkipped } : {}),
+            testData: envVarsFor(flowTests.flows, flowTests.login),
+            ...(optionalEnvVarsFor(flowTests.flows).length + expectEnvVarsFor(flowTests.flows).length ? {
+              optionalTestData: [...optionalEnvVarsFor(flowTests.flows), ...expectEnvVarsFor(flowTests.flows)],
+              optionalTestDataNote: [
+                optionalEnvVarsFor(flowTests.flows).length ? 'Drop-downs: each keeps the value it shows unless its variable is set to the start of one of its options (app_map_flows lists the options the exploration read).' : '',
+                expectEnvVarsFor(flowTests.flows).length ? `Result checks: ${expectEnvVarsFor(flowTests.flows).join(', ')} = a text the app shows after that form is submitted successfully (a confirmation message, the next screen's title). Never a value that changes per run or per user (an amount, a balance, a date, a greeting with a name). Until set, the test passes after the submit tap and prints that the result is not checked.` : '',
+              ].filter(Boolean).join(' '),
+            } : {}),
+            ...(explorationBuild?.release || explorationBuild?.build ? { build: { releaseVersion: explorationBuild.release, buildVersion: explorationBuild.build, note: 'The tests run on the build the exploration mapped (digitalai:appReleaseVersion / appBuildVersion). Remove those capabilities to run them on whichever build the project holds.' } } : {}),
+            ...(flowTests.login ? { loginNote: `The test report's step list records the text a test types, so treat ${LOGIN_PASSWORD_ENV} as visible to anyone who opens these reports. Tell the user: use a test-only account that reaches no real data, and have their own testing or security reviewer check the tests before they run in a shared project.` } : {}),
+            ...(buildNote ? { buildWarning: buildNote } : {}),
+            reportKey: `digitalai:explorationRun = ${mapId}`,
+            map: mapExportPath
+              ? `Written to ${mapExportPath}: copy that file into the project as exploration/${mapId}.json (do not read it into the conversation).`
+              : explorationMap
+              ? `Included as ${explorationMap.filename}: keep it with the tests.`
+              : explorationFile
+                ? `Read from ${explorationFile}; not sent back.`
+                : `Not included. If the project has no exploration/${mapId}.json yet, call again with includeMap: true to keep it with the tests (another machine can regenerate or compare from it).`,
+            next: (getDeploymentMode() === 'local' ? 'Save the files, then validate_test_script paths: [the saved test file(s)] (the server reads them; do not send their content). ' : '') + 'First check which variables are already set in your shell (names only, never print values): DIGITAL_AI_ACCESS_KEY (the key of the project the tests report into) and the testData variables; ask the user only for the missing ones, and never choose test data (amounts, payees) or result texts yourself or write them into a file. The USER sets the login variables in their own terminal: never read a saved test login (setup app-login) out of the keychain, the credential store or any file to set them, and never ask for the password in the chat. Then run the tests, then call app_map_flows with this jobId: it lists the runs (found by the report key) and their results.' + (flowTests.flows.some((f) => f.kind === 'form') ? ` Form flows: the exploration never submitted the form; ask the USER what the app shows after a successful submit and have them set ${expectEnvVarsFor(flowTests.flows).join(' / ')}.` : ''),
+          } } : {}),
+          // A client in a cloud sandbox cannot run the test it wrote: say so and give the run command.
+          ...(isLocalClient() ? {} : { runNote: RUN_NOTE }),
+          framework: {
+            language, choice: choice.note,
+            ...(addToExisting ? { addedToExistingFramework: true, note: 'The project already has this framework: only test/screen files are returned; compare referenceFiles with your build files for missing dependencies.' } : {}),
+            ...(modeFit.note ? { addedToExistingFramework: false, otherModeFramework: modeFit.note } : {}),
+          },
           platform,
           language,
           serverMode: isAppiumOss ? 'oss' : 'grid',
@@ -1676,36 +2244,41 @@ export function registerBoilerplateTools(server: McpServer): void {
               'Java: java-client 11.x + selenium-java 4.51 (Java 11+; a Java 17 or 21 JDK only when the Test Orchestrator agent is attached), UiAutomator2Options/XCUITestOptions, AppiumBy, URI.create(...).toURL() (no DesiredCapabilities, no MobileBy). ' +
               'Python: Appium-Python-Client 6.x, UiAutomator2Options / XCUITestOptions. ' +
               'If you need Grid mode, switch to a Grid-enabled profile and regenerate — the APIs are incompatible.'
-            : 'Appium Grid (legacy) — Digital.ai JWP-era protocol, NOT standard Appium Server. ' +
+            : 'Appium Grid: the Digital.ai JSON Wire Protocol (JWP) session format, NOT standard Appium Server. ' +
               'Java: java-client 7.6.0, Java 8+, DesiredCapabilities + AndroidElement. ' +
               'Python: appium-python-client 2.2.0 + selenium 4.9.0 pinned, desired_capabilities= dict. ' +
-              'All workarounds in this boilerplate exist because of this protocol difference. ' +
+              'The pinned clients and capability format in this boilerplate are required by this protocol. ' +
               'Switching to an OSS profile requires regenerating the boilerplate — the client versions and capability classes differ.',
           deviceCategory,
           region: region ?? null,
           deviceQueryNote: region
             ? `deviceQuery scoped to region '${region}' — sessions will only route to devices in that region.`
-            : "deviceQuery is region-unscoped. Sessions may route to devices in any region, including devices that have been offline for extended periods. Call find_available_device first to get a healthy region, then re-call get_test_boilerplate with that region value.",
-          testName,
-          projectType: projectType ?? 'standalone-gradle',
+            : "deviceQuery is region-unscoped. Sessions may route to devices in any region. Call find_available_device first to get a healthy region, then re-call get_test_boilerplate with that region value.",
+          ...(osVersion && osVersionQuery(osVersion) ? { osVersion, osVersionNote: `deviceQuery pinned to OS ${platform === 'android' ? 'Android' : 'iOS'} ${osVersionQuery(osVersion)!.match(/\d+/)![0]} (${osVersionQuery(osVersion)}).` } : {}),
+          testName: vars.testName,
+          ...(language.startsWith('java') ? { projectType: effProjectType } : {}),
           structure: pageObjectsApplied ? 'page-objects' : 'flat',
           ...(structureNote ? { structureNote } : {}),
-          files: [...resolved.map(f => ({ filename: f.filename, content: f.content })), ENV_EXAMPLE_FILE],
+          files: [...resolved.map(f => ({ filename: f.filename, content: f.content })), ...(addToExisting ? [] : [flowTests ? envExampleFor(envVarsFor(flowTests.flows, flowTests.login), [...optionalEnvVarsFor(flowTests.flows), ...expectEnvVarsFor(flowTests.flows)]) : ENV_EXAMPLE_FILE]), ...(explorationMap ? [explorationMap] : [])],
+          ...(reference.length ? { referenceFiles: reference.map((f) => ({ filename: f.filename, content: f.content })) } : {}),
           orchestration: orchestrationInfo,
           ...(automotive ? { automotive } : {}),
           ...(capNotes.length ? { capabilityNotes: capNotes } : {}),
-          setupNote: setupNote(language, isAppiumOss, projectType, resolved.filter((f) => !f.isInstructions).map((f) => f.filename)),
-          appNote: appNote(platform, vars.packageName, vars.bundleIdentifier, vars.mainActivity, resolvedFromAppId),
+          setupNote: setupNote(language, isAppiumOss, effProjectType, resolved.filter((f) => !f.isInstructions).map((f) => f.filename)),
+          appNote: appNote(platform, vars.packageName, vars.bundleIdentifier, vars.mainActivity, resolvedFromAppId, demo, flowTests ? mapId : undefined, installedNotInRepo ? (omitAppActivity ? 'installed-no-activity' : 'installed') : undefined),
           parallelNote: parallelNote(language, isAppiumOss),
           credentialSetup: CREDENTIAL_SETUP,
-          // v38: when a custom app is targeted the test body is a placeholder, NOT a finished test.
-          requiresVerifiedSelectors: clearTestBody,
-          ...(clearTestBody && {
+          // When a custom app is targeted the test body is a placeholder, NOT a finished test.
+          requiresVerifiedSelectors: placeholder,
+          ...(placeholder && {
             placeholderWarning:
               'THIS IS NOT A RUNNABLE TEST. The test body is a placeholder with a deliberate fail()/raise guard and ' +
               'non-real <…> example selectors. Before this is usable you MUST replace the placeholder block with steps ' +
               'using element IDs captured from a live inspection (start_inspection_session -> get_element_tree, or ' +
-              'open_mobile_studio), and obtain any credentials from the user. NEVER guess selectors from the package ' +
+              'open_mobile_studio); the test reads credentials from environment variables. Two ways to get the selectors, the USER chooses: ' +
+              'GUIDED (start_inspection_session: they lead screen by screen) or AUTOMATIC (start_app_exploration maps every ' +
+              'reachable screen, then get_test_boilerplate mapId writes the tests); ask if they have not said. ' +
+              'Logins come from a saved test login (setup app-login), never the chat. NEVER guess selectors from the package ' +
               'name and NEVER invent credentials. Do NOT present this scaffold to the user as a completed test.',
           }),
         };
@@ -1722,10 +2295,12 @@ export function registerBoilerplateTools(server: McpServer): void {
         const serverModeLabel = isAppiumOss ? 'Appium Server (OSS)' : 'Appium Grid';
         const regionLabel = region ? `Region: ${region}` : 'Region: unscoped (all regions)';
         const lines: string[] = [
-          `# ${platformLabel} — ${langLabel[language]} Boilerplate (${serverModeLabel})`,
+          demo ? `# DEMO — ExperiBank sample app: ${platformLabel} — ${langLabel[language]} (${serverModeLabel})` : `# ${platformLabel} — ${langLabel[language]} framework structure (${serverModeLabel})`,
           '',
-          `> **Setup:** ${setupNote(language, isAppiumOss, projectType, resolved.filter((f) => !f.isInstructions).map((f) => f.filename))}`,
-          `> **App:** ${appNote(platform, vars.packageName, vars.bundleIdentifier, vars.mainActivity, resolvedFromAppId)}`,
+          `> **Framework:** ${choice.note}`,
+          ...(isLocalClient() ? [] : [`> **Running it:** ${RUN_NOTE}`]),
+          `> **Setup:** ${setupNote(language, isAppiumOss, effProjectType, resolved.filter((f) => !f.isInstructions).map((f) => f.filename))}`,
+          `> **App:** ${appNote(platform, vars.packageName, vars.bundleIdentifier, vars.mainActivity, resolvedFromAppId, demo, flowTests ? mapId : undefined, installedNotInRepo ? (omitAppActivity ? 'installed-no-activity' : 'installed') : undefined)}`,
           `> **Device query:** ${regionLabel}${region ? '' : ' — re-call with region=<value> from find_available_device to scope to healthy devices only.'}`,
           `> ${CREDENTIAL_SETUP_TEXT}`,
           '',
@@ -1749,13 +2324,17 @@ export function registerBoilerplateTools(server: McpServer): void {
             ? `> 🚗 **Automotive projection: ON** — ${automotive.note}`
             : `> ⚠️ **Automotive projection requested but not applied:** ${automotive.note} Generated the classic boilerplate instead.`, '');
         }
+        if (modeFit.note) lines.push(`> **Framework:** ${modeFit.note}`, '');
         for (const note of capNotes) lines.push(`> **Capabilities:** ${note}`, '');
-        if (clearTestBody) {
+        if (flowTests) {
+          lines.push(`> ✅ **Tests from exploration ${mapId}:** one test per flow the user accepted (${flowTests.flows.map((f) => f.title).join('; ')}), steps from verified locators. Test data from: ${envVarsFor(flowTests.flows, flowTests.login).join(', ') || 'none'}.${optionalEnvVarsFor(flowTests.flows).length ? ` Optional (drop-downs keep the value shown unless set to an option's text): ${optionalEnvVarsFor(flowTests.flows).join(', ')}.` : ''} Runs carry digitalai:explorationRun = ${mapId}; afterwards app_map_flows lists them.${flowSkipped.length ? ` Skipped: ${flowSkipped.join('; ')}.` : ''}`, '');
+        }
+        if (placeholder) {
           lines.push(
             '> ⛔ **NOT A FINISHED TEST.** The test body is a placeholder with a deliberate fail-guard and ' +
             'non-real `<…>` example selectors. Replace it with steps using element IDs from a live inspection ' +
-            '(`start_inspection_session` → `get_element_tree`, or `open_mobile_studio`) and get credentials from ' +
-            'the user. Never guess selectors from the package name; never invent credentials; never deliver this scaffold as-is.',
+            '(`start_inspection_session` → `get_element_tree`, or `open_mobile_studio`); the test reads credentials from ' +
+            'environment variables (a live session types a saved test login: setup app-login). Never ask for a password in the chat; never guess selectors from the package name; never invent credentials; never deliver this scaffold as-is.',
             '',
           );
         }
@@ -1883,34 +2462,60 @@ export function registerBoilerplateTools(server: McpServer): void {
     }
   );
 
-  // ── validate_test_script (v43 Fix D — delivery backstop) ───────────────────
+  // ── validate_test_script (delivery backstop) ───────────────────
   server.tool(
     'validate_test_script',
     'Backstop check for a generated or hand-written mobile test BEFORE you present or save it. ' +
     'Pass the full script content (or files: [{fileName, content}] for a project of several files, one call for all); this scans for the markers of a non-functional test: unreplaced ' +
     '<…> placeholder selectors, the deliberate scaffold fail-guard (or a scaffold whose guard was removed without any ' +
     'real step being written), placeholder/fabricated credentials, ' +
-    'and resource IDs from a known prior fabrication incident. Returns isError when any high-severity ' +
+    'and commonly invented example resource IDs. Returns isError when any high-severity ' +
     'pattern is found — a test that fails this is NOT runnable and must not be delivered as finished. ' +
     'It also WARNS (never blocks) on flakiness patterns: fixed sleeps, index-based XPath, a static/suite-level ' +
     'shared driver, implicit + explicit waits mixed, iOS //*[@name=] XPath where accessibility id is the same match, ' +
-    'and client APIs removed from the current Appium clients (correct only for Appium Grid projects). ' +
-    'This catches the case the get_test_boilerplate gate cannot: a script you wrote yourself with guessed ' +
+    'and client APIs removed from the current Appium clients (correct only for Appium Grid projects); and on INTENT: a test that does not state its use case and expected outcome, and action steps without a comment saying what they do and what should happen. Write the intent from what the USER said the test is for. ' +
+    'It also catches a script you wrote yourself with guessed ' +
     'selectors. A clean result is necessary but not sufficient — it cannot confirm selectors are REAL, only ' +
     'that obvious placeholders are gone; the authoritative source for selectors is still a live inspection.',
     {
       scriptContent: z.string().optional().describe('The full text of ONE test script to validate. For a project of several files use files instead.'),
+      originalContent: z.string().optional().describe('Test debugging: the same test file BEFORE a repair. The repaired file (scriptContent, or the one file in files / paths) must keep every check and expected value, its use case and expected outcome word for word, and add no skip; a repair changes only how a step is done.'),
       fileName: z.string().optional().describe('Optional file name, used only to label the result.'),
       files: z.array(z.object({ fileName: z.string(), content: z.string() })).min(1).max(40).optional()
         .describe('Several files in ONE call (a page-objects project, a spec plus its config): each gets its own verdict and the answer an overall one. Use instead of scriptContent.'),
+      paths: z.array(z.string()).min(1).max(40).optional()
+        .describe('Files already saved in the project, read by the server (relative to the workspace folder, or full paths): use instead of sending their content. Not under Docker.'),
       outputFormat: outputFormatParam,
     },
-    async ({ scriptContent, fileName, files, outputFormat }) => {
+    async ({ scriptContent, fileName, files: givenFiles, paths, originalContent, outputFormat }) => {
+      let files = givenFiles;
+      if (paths) {
+        // A 24 KB generated spec sent back as an argument made agents shorten it, or send a placeholder by mistake
+        // The server reads the saved files instead (local installs: its disk is the user's).
+        if (getDeploymentMode() !== 'local') return { content: [{ type: 'text' as const, text: 'Error: paths needs the server on this machine (it runs in a container here): pass files [{ fileName, content }] instead.' }], isError: true };
+        const read: Array<{ fileName: string; content: string }> = [];
+        for (const p of paths) {
+          const abs = (await absoluteExplorationPath(p)) ?? p;
+          const bad = validateInputPath(abs);
+          if (bad) return { content: [{ type: 'text' as const, text: `Error: ${bad}${isAbsolute(abs) ? '' : ' A relative path is read from the client\'s workspace folder, and none holds it: give the full path.'}` }], isError: true };
+          if (!existsSync(abs)) return { content: [{ type: 'text' as const, text: `Error: ${abs} does not exist.` }], isError: true };
+          read.push({ fileName: p, content: readFileSync(abs, 'utf8') });
+        }
+        files = [...(files ?? []), ...read];
+      }
       if (!files && scriptContent === undefined) {
-        return { content: [{ type: 'text' as const, text: 'Error: pass scriptContent (one file) or files ([{ fileName, content }], several files in one call).' }], isError: true };
+        return { content: [{ type: 'text' as const, text: 'Error: pass paths (saved files), scriptContent (one file) or files ([{ fileName, content }], several files in one call).' }], isError: true };
+      }
+      // A repaired test against the file before the repair: the guard runs first, and blocks on its own.
+      let guard: ReturnType<typeof repairGuardIssues> = [];
+      if (originalContent !== undefined) {
+        const repaired = scriptContent ?? (files?.length === 1 ? files[0].content : undefined);
+        if (repaired === undefined) return { content: [{ type: 'text' as const, text: 'Error: originalContent compares ONE repaired file: pass it as scriptContent, or as the only file in files / paths.' }], isError: true };
+        guard = repairGuardIssues(originalContent, repaired);
+        if (files?.length === 1) { scriptContent = files[0].content; fileName = fileName ?? files[0].fileName; files = undefined; }
       }
       if (files) {
-        // One call for a multi-file project: six files used to take six calls, each sending a whole file back.
+        // One call for a multi-file project, instead of one call per file.
         const perFile = files.map((f) => {
           const found = detectFabricationIssues(f.content);
           const highN = found.filter((i) => i.severity === 'high').length;
@@ -1926,8 +2531,7 @@ export function registerBoilerplateTools(server: McpServer): void {
           warningCount: perFile.reduce((n, f) => n + f.warningCount, 0),
           files: perFile,
           guidance: overall === 'fail'
-            ? 'Do NOT present these files as a finished test. Replace every flagged placeholder with element IDs captured from a live ' +
-              'inspection (start_inspection_session -> get_element_tree, or open_mobile_studio), and obtain real credentials from the user.'
+            ? `Do NOT present these files as a finished test. ${fixGuidance(isWebScript(files.map((f) => f.content).join('\n')))}`
             : 'No placeholder/fabrication markers found in any file. This does NOT prove the selectors are real — only that obvious ' +
               'placeholders are absent. If you did not capture these from an inspection or app source, verify before delivering.',
         };
@@ -1944,7 +2548,7 @@ export function registerBoilerplateTools(server: McpServer): void {
         const resAll = respond(outputFormat, structuredAll, out.join('\n'));
         return highTotal > 0 ? { ...resAll, isError: true } : resAll;
       }
-      const issues = detectFabricationIssues(scriptContent ?? '');
+      const issues = [...guard, ...detectFabricationIssues(scriptContent ?? '')];
       const high = issues.filter((i) => i.severity === 'high');
       const label = fileName ? ` (${fileName})` : '';
       const verdict = high.length > 0 ? 'fail' : 'pass';
@@ -1956,9 +2560,7 @@ export function registerBoilerplateTools(server: McpServer): void {
         issues,
         guidance:
           high.length > 0
-            ? 'Do NOT present this script as a finished test. Replace every flagged placeholder with element IDs ' +
-              'captured from a live inspection (start_inspection_session -> get_element_tree, or open_mobile_studio), ' +
-              'and obtain real credentials from the user.'
+            ? `Do NOT present this script as a finished test. ${fixGuidance(isWebScript(scriptContent ?? ''))}`
             : 'No placeholder/fabrication markers found. This does NOT prove the selectors are real — only that obvious ' +
               'placeholders are absent. If you did not capture these from an inspection or app source, verify before delivering.',
       };
@@ -1983,18 +2585,25 @@ export function registerBoilerplateTools(server: McpServer): void {
     'get_web_test_boilerplate',
     'Generate a Selenium WebDriver test script for web browser automation against the Digital.ai Selenium Grid. ' +
     '\n\n' +
-    'GATE: If a target URL is provided (real site), a live browser inspection session must exist ' +
-    '(start_browser_inspection_session → get_page_dom / find_web_elements) OR confirmSelectorsVerified must be true. ' +
-    'This prevents fabricated CSS selectors from being shipped as finished tests.\n\n' +
+    'Returns the FRAMEWORK STRUCTURE (dependencies, session setup, waits, reporting); the page steps are a placeholder with a ' +
+    'fail guard until you fill them with selectors captured in a live browser session (start_browser_inspection_session → ' +
+    'get_page_dom / find_web_elements). url only fills the navigate line.\n\n' +
+    'FRAMEWORK CHOICE — the USER decides the language/framework, once per project; do not pick one yourself. The first call for ' +
+    'a project returns the project analysis and a recommendation with no code (or asks the user directly where the client ' +
+    'supports it); ask the user, then call again with language and confirmedByUser: true. A second framework next to an existing ' +
+    'one needs newFramework: true.\n\n' +
     'By default, the generated test is BROWSER-NEUTRAL — it reads the browser name from an environment variable ' +
     'or config at runtime, so a single script runs on Chrome, Firefox, Edge, or Safari without code changes. ' +
     'Set targetBrowser to generate browser-specific setup code (ChromeOptions, FirefoxOptions, etc.).\n\n' +
     'When shadowDomSupport is enabled, a shadowQuery() helper is included for interacting with elements ' +
     'inside Shadow DOM trees (React, Angular, Web Components).',
     {
+      confirmedByUser: z.boolean().optional().describe('true only when the USER chose this language (you asked them). Saves it as the project’s framework.'),
+      newFramework: z.boolean().optional().describe('true only when the user wants a SECOND test framework in a project that already has one.'),
       language: z
         .enum(['java-junit5', 'java-testng', 'nodejs', 'python', 'robot', 'playwright'])
-        .describe('Target language and test framework. "robot" = Robot Framework + SeleniumLibrary (no shadowQuery helper; Opera unsupported). "playwright" = Playwright Test driving Chrome or Edge on the Digital.ai Selenium agent (EXPERIMENTAL platform feature; verified with @playwright/test 1.65.0 — the cloud report shows Passed even when a test fails, trust the Playwright report). For firefox/webkit or cloud-side runs use execute_playwright_run.'),
+        .optional()
+        .describe('The framework THE USER chose (omit on the first call for a project to get the recommendation; never choose it yourself). "robot" = Robot Framework + SeleniumLibrary (no shadowQuery helper; Opera unsupported). "playwright" = Playwright Test driving Chrome or Edge on the Digital.ai Selenium agent (EXPERIMENTAL platform feature; works with @playwright/test 1.65.0; the cloud report holds one record per browser session, so read pass/fail from the Playwright report). For firefox/webkit or cloud-side runs use execute_playwright_run.'),
       testName: z
         .string()
         .optional()
@@ -2024,11 +2633,7 @@ export function registerBoilerplateTools(server: McpServer): void {
       confirmSelectorsVerified: z
         .boolean()
         .optional()
-        .describe(
-          'Set to true when CSS selectors were captured from a live browser inspection session ' +
-          '(get_page_dom / find_web_elements) or authoritative source. Required when url is provided and no ' +
-          'live browser session exists.'
-        ),
+        .describe('No longer needed: the structure is always returned with placeholder steps. Accepted for older callers; it changes nothing.'),
       acceptInsecureCerts: z
         .boolean()
         .optional()
@@ -2040,43 +2645,18 @@ export function registerBoilerplateTools(server: McpServer): void {
       outputFormat: outputFormatParam,
     },
     async (args) => {
-      const language = args.language;
+      const choice = await decideFramework({ kind: 'web', options: WEB_LANGUAGES, requested: args.language, confirmedByUser: args.confirmedByUser, newFramework: args.newFramework, tool: 'get_web_test_boilerplate' });
+      if (!choice.ok) return respond(args.outputFormat, choice.answer, choice.text);
+      const language = choice.language;
       const insecure = args.acceptInsecureCerts === true;
       const testName = args.testName ?? 'WebTest';
       const targetUrl = args.url ?? '';
       // The grid matches browserName case-sensitively: "microsoftedge" → 400 "No browser found matching the desired
-      // capabilities", so a plain toLowerCase() broke Edge. Map to the names
+      // capabilities"), so a plain toLowerCase() would break Edge. Map to the names
       // list_available_browsers returns; anything else passes through unchanged.
       const targetBrowser = canonicalBrowserName(args.targetBrowser);
       const shadowDomSupport = args.shadowDomSupport ?? 'auto';
-
-      // Gate: if a real URL is specified, require a live browser session or explicit selector confirmation.
-      const targetsRealSite = !!targetUrl;
-      if (targetsRealSite) {
-        const liveBrowserSessions = listActiveSessions().filter((s) => s.platform === 'web');
-        const hasLiveSession = liveBrowserSessions.length > 0;
-        if (!hasLiveSession && !args.confirmSelectorsVerified) {
-          const structured = {
-            status: 'blocked',
-            reason: 'no_verified_selectors',
-            message:
-              'Cannot generate a web test for a real URL without verified selectors. ' +
-              'Start a browser inspection session first (start_browser_inspection_session), navigate to the target URL, ' +
-              'discover element selectors with get_page_dom and find_web_elements, ' +
-              'then call get_web_test_boilerplate again. ' +
-              'Alternatively, pass confirmSelectorsVerified: true if selectors were captured from a prior session or authoritative source.',
-            instructions: [
-              '1. start_browser_inspection_session(inspectionBrowser="chrome")',
-              '2. navigate_to(handle, "' + targetUrl + '")',
-              '3. get_page_dom(handle) — inspect elements; use find_web_elements to verify specific selectors',
-              '4. take_inspection_screenshot(handle) — confirm each step visually',
-              '5. stop_browser_inspection_session(handle)',
-              '6. get_web_test_boilerplate(language="' + language + '", url="' + targetUrl + '", confirmSelectorsVerified=true)',
-            ],
-          };
-          return { ...respond(args.outputFormat, structured, structured.message), isError: true as const };
-        }
-      }
+      // No selector gate: the output is always the structure with a placeholder body; url fills the navigate line.
 
       // No access key in any generated file — every template reads DIGITAL_AI_ACCESS_KEY (src/utils/credential-env.ts).
       const baseUrl = getActiveUrl() || '[Enter Instance here]';
@@ -2120,7 +2700,7 @@ export function registerBoilerplateTools(server: McpServer): void {
           `${indent}${c} Replace this block with steps built from selectors discovered LIVE:`,
           `${indent}${c}   start_browser_inspection_session -> get_page_dom / find_web_elements`,
           `${indent}${c} NEVER guess CSS selectors from the page title or URL.`,
-          `${indent}${c} NEVER invent credentials — ask the user for login details.`,
+          `${indent}${c} NEVER invent credentials: the test reads them from environment variables the user sets (never ask for a password in the chat).`,
           `${indent}${c} ============================================================================`,
         ].join('\n');
 
@@ -2261,8 +2841,8 @@ export function registerBoilerplateTools(server: McpServer): void {
         const framework = language === 'java-junit5' ? 'junit5' : 'testng';
         filename = `${testClass}.java`;
         const isJunit5 = language === 'java-junit5';
-        // TestNG: one session per test method (@BeforeMethod, instance methods). The old static @BeforeClass referenced the
-        // instance driver and never compiled.
+        // TestNG: one session per test method (@BeforeMethod, instance methods). A static @BeforeClass would reference the
+        // instance driver and not compile.
         const beforeAnn  = isJunit5 ? '@BeforeAll' : '@BeforeMethod';
         const afterAnn   = isJunit5 ? '@AfterAll' : '@AfterMethod';
         const testAnn    = '@Test';
@@ -2358,7 +2938,7 @@ export function registerBoilerplateTools(server: McpServer): void {
           `</project>`,
         ].join('\n');
 
-        const structured = {
+        const structured = { framework: { language, choice: choice.note, ...(choice.addToExisting ? { addedToExistingFramework: true, note: "The project already has this framework: add the test file to it; do not overwrite its build files (compare them for missing dependencies)." } : {}) },
           language,
           testName,
           targetBrowser: targetBrowser ?? 'browser-neutral (env var BROWSER)',
@@ -2398,7 +2978,7 @@ export function registerBoilerplateTools(server: McpServer): void {
 
       if (language === 'python') {
         filename = `test_${testName.toLowerCase()}.py`;
-        // Joined with the 8-space body indent — the elements themselves carry none (they used to, which double-indented
+        // Joined with the 8-space body indent — the elements themselves carry none (indenting them too would double-indent
         // the browser-neutral variant into an IndentationError).
         const browserCap = targetBrowser
           ? `caps["browserName"] = "${targetBrowser}"`
@@ -2460,7 +3040,7 @@ export function registerBoilerplateTools(server: McpServer): void {
           `selenium>=4.51.0,<5`,
         ].join('\n');
 
-        const structured = {
+        const structured = { framework: { language, choice: choice.note, ...(choice.addToExisting ? { addedToExistingFramework: true, note: "The project already has this framework: add the test file to it; do not overwrite its build files (compare them for missing dependencies)." } : {}) },
           language,
           testName,
           targetBrowser: targetBrowser ?? 'browser-neutral (env var BROWSER)',
@@ -2538,13 +3118,13 @@ export function registerBoilerplateTools(server: McpServer): void {
           `    [Teardown]    Set Log Level    \${level}`,
           ``,
           `Close Cloud Browser`,
-          `    # Report the real outcome: without this a failed step or assertion can still show as Passed in the platform report.`,
+          `    # Report Robot's own outcome (including failed steps and assertions) as the platform report status.`,
           `    Run Keyword And Ignore Error    Report Test Outcome    \${TEST STATUS}    \${TEST MESSAGE}`,
           `    Close Browser`,
         ].join('\n');
         const library = readFileSync(join(BOILERPLATE_DIR, 'Web', 'Robot Framework', 'DigitalAiWebReport.py'), 'utf-8').replace(/\r\n/g, '\n');
         const requirements = 'robotframework==7.5\nrobotframework-seleniumlibrary==6.9.0';
-        const structured = {
+        const structured = { framework: { language, choice: choice.note, ...(choice.addToExisting ? { addedToExistingFramework: true, note: "The project already has this framework: add the test file to it; do not overwrite its build files (compare them for missing dependencies)." } : {}) },
           language,
           testName,
           targetBrowser: targetBrowser ?? 'browser-neutral (env var BROWSER)',
@@ -2579,10 +3159,10 @@ export function registerBoilerplateTools(server: McpServer): void {
       }
 
       // Playwright on the Selenium agent (EXPERIMENTAL platform feature — Chrome and Edge only). With
-      // @playwright/test 1.65.0 against Chrome 158 / Edge 157: SELENIUM_REMOTE_URL +
+      // @playwright/test, SELENIUM_REMOTE_URL +
       // SELENIUM_REMOTE_CAPABILITIES ('digitalai:options': { accessKey, testName }) runs the tests with no local
-      // browser; the documented connectOptions.wsEndpoint = <cloud>/wd/hub fails (Playwright looks for its own server
-      // and gets a 404 on /wd/hub/json). The cloud keeps ONE report per worker session, Passed even when a test failed.
+      // browser. connectOptions.wsEndpoint is not used: <cloud>/wd/hub is a Selenium endpoint, not a Playwright server.
+      // The cloud keeps one report per worker session; per-test results are in the Playwright report.
       if (language === 'playwright') {
         if (targetBrowser && targetBrowser !== 'chrome' && targetBrowser !== 'MicrosoftEdge') {
           return { content: [{ type: 'text', text: `Error: Playwright on the Digital.ai Selenium agent drives chrome or MicrosoftEdge only (got ${targetBrowser}). For firefox/webkit run the project in the cloud's Playwright containers with execute_playwright_run.` }], isError: true };
@@ -2591,8 +3171,7 @@ export function registerBoilerplateTools(server: McpServer): void {
         const placeholder = webPlaceholderBody(language, '  ', targetUrl);
         // Two targets from one config: the Selenium agent (default; key required) or Playwright's own browsers — inside
         // the Playwright container execute_playwright_run uses (Microsoft's image sets PLAYWRIGHT_BROWSERS_PATH; there is
-        // no key there) or locally with DIGITAL_AI_PLAYWRIGHT_TARGET=local. Before this, the agent-only config would
-        // throw for the missing key / reach for the Selenium agent from inside the container (Playwright-Issues #9).
+        // no key there) or locally with DIGITAL_AI_PLAYWRIGHT_TARGET=local.
         const pwConfig = [
           `// playwright.config.js — two targets:`,
           `//  • Digital.ai Selenium agent (default; EXPERIMENTAL platform feature): Chrome or Edge in the cloud, driven from`,
@@ -2647,12 +3226,12 @@ export function registerBoilerplateTools(server: McpServer): void {
         const guidance = [
           'EXPERIMENTAL platform feature: Playwright drives Chrome or Edge on the Digital.ai Selenium agent.',
           'npm install, then npx playwright test — no "npx playwright install" needed (the browser runs in the cloud).',
-          'The Digital.ai report is one record per browser session and shows Passed even when a test failed — the Playwright list/HTML report is the source of truth.',
+          'The Digital.ai report is one record per browser session, not per test; the Playwright list/HTML report is the source of truth for pass/fail.',
           'Keep @playwright/test close to the cloud browser version (Playwright talks CDP); 1.65.0 was verified against Chrome 158 and Edge 157.',
           'The same project runs with execute_playwright_run too: inside the Playwright container the config switches to chromium, firefox and webkit and needs no key. Locally, DIGITAL_AI_PLAYWRIGHT_TARGET=local does the same (after npx playwright install).',
           'Replace the placeholder with selectors from get_page_dom / find_web_elements. Playwright CSS locators pierce shadow DOM on their own.',
         ];
-        const structured = {
+        const structured = { framework: { language, choice: choice.note, ...(choice.addToExisting ? { addedToExistingFramework: true, note: "The project already has this framework: add the test file to it; do not overwrite its build files (compare them for missing dependencies)." } : {}) },
           language,
           testName,
           targetBrowser: targetBrowser ?? 'chrome (BROWSER env var: chrome | MicrosoftEdge)',
@@ -2706,7 +3285,7 @@ export function registerBoilerplateTools(server: McpServer): void {
         `        'digitalai:accessKey': ${JS_KEY_EXPR},`,
         `        'digitalai:testName': '${testName}',`,
         `        // Keep classic WebDriver: under WebDriver BiDi (wdio 9+'s default) browser.execute('seetest:client.…') runs as`,
-        `        // page JavaScript, so the cloud never receives the report status and a failed test is reported Passed.`,
+        `        // page JavaScript, so the report status the test sets would not reach the cloud.`,
         `        'wdio:enforceWebDriverClassic': true,`,
         ...(insecure ? [`        acceptInsecureCerts: true, // site uses a self-signed/untrusted certificate`] : []),
         `    }],`,
@@ -2731,7 +3310,7 @@ export function registerBoilerplateTools(server: McpServer): void {
         `});`,
       ].join('\n');
 
-      const structured = {
+      const structured = { framework: { language, choice: choice.note, ...(choice.addToExisting ? { addedToExistingFramework: true, note: "The project already has this framework: add the test file to it; do not overwrite its build files (compare them for missing dependencies)." } : {}) },
         language,
         testName,
         targetBrowser: targetBrowser ?? 'browser-neutral (env var BROWSER)',
@@ -2747,7 +3326,7 @@ export function registerBoilerplateTools(server: McpServer): void {
           'Replace the placeholder test body with selectors from get_page_dom / find_web_elements.',
           webBrowserGuidance(targetBrowser, 'nodejs'),
           'WebdriverIO 9 needs Node.js 18.20.8+, 20.20.2+, 22.23.4+, 24.22.1+ or 26.12.1+. Keep wdio:enforceWebDriverClassic in wdio.conf.js — ' +
-            'without it (wdio 9+ default) the cloud report shows Passed even when the test fails.',
+            'without it (wdio 9+ default) the report status the test sets does not reach the cloud report.',
           `Grid URL: ${gridUrl}`,
         ],
       };
@@ -2769,4 +3348,17 @@ export function registerBoilerplateTools(server: McpServer): void {
       return respond(args.outputFormat, structured, humanText);
     }
   );
+}
+
+/** The project copy of a map, written beside the saved maps (local mode); undefined when it cannot be written. */
+function writeMapExport(mapId: string, content: string): string | undefined {
+  try {
+    const dir = join(explorationDir(), 'for-projects');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, `${mapId}.json`);
+    writeFileSync(file, content, 'utf8');
+    return file;
+  } catch {
+    return undefined;
+  }
 }

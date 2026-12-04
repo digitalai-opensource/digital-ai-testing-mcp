@@ -1,7 +1,7 @@
 /**
  * Android Auto / CarPlay projection (automotive_control + start_inspection_session automotiveProjection).
  *
- * Wire behavior mirrored from live probes (2026-10-09, Appium Server Android phones):
+ * Wire behavior mirrored from live probes:
  *  - digitalai:automotive.start("800x480") → projection on; getScreenshot → base64 PNG; tap(x, y); stop → off
  *  - with the digitalai:automotiveProjection capability the platform refuses start AND stop
  *  - getDump is "not implemented for Android devices"
@@ -33,10 +33,10 @@ function session(handle: string, extra: Partial<InspectionSession> = {}): Inspec
 beforeAll(async () => {
   api = await startStubApi((req) => {
     if (req.path === '/api/v1/users/my-account-info') return accountInfo('ProjectAdmin', 'Mobile QA');
-    // Session START (projection via capability) — the live Appium-infrastructure failure, verified 2026-10-10.
+    // Session START (projection via capability) — the live Appium-infrastructure failure, verified.
     if (req.path === '/wd/hub/session' && req.method === 'POST') {
       sessionBodies.push(req.json as { desiredCapabilities: Record<string, unknown> });
-      // Live 2026-10-14 (CarPlay, iPhone 13 Pro Max): the host's projection service missed the platform's 60 s deadline.
+      // Live (CarPlay, iPhone 13 Pro Max): the host's projection service missed the platform's 60 s deadline.
       if ((req.json as { desiredCapabilities?: { platformName?: string } }).desiredCapabilities?.platformName === 'iOS') {
         return reply(500, { value: { message: 'Failed to prepare the Appium Infrastructure: DEADLINE_EXCEEDED: CallOptions deadline exceeded after 59.999413458s. Name resolution delay 0.000333542 seconds. [closed=[], open=[[connecting_and_lb_delay=20265291ns, remote_addr=localhost/127.0.0.1:9726]]]' } });
       }
@@ -61,7 +61,7 @@ beforeAll(async () => {
       const message = script === 'digitalai:automotive.start' ? 'Failed to execute start("LOW")' : 'Automotive projection is not specified';
       return reply(script === 'digitalai:automotive.start' ? 500 : 404, { value: { error: 'unknown error', message } });
     }
-    // Live CarPlay responses 2026-10-14: the host's projection service missed the platform's 60 s deadline, and a
+    // Live CarPlay responses the host's projection service missed the platform's 60 s deadline, and a
     // second start in the same session is refused because the platform counts the failed one as executed.
     if (req.path.includes('sid-CARPLAYDEADLINE')) {
       return reply(500, { value: { error: 'unknown error', message: 'CallOptions deadline exceeded after 59.999961917s. Name resolution delay 0.000000000 seconds. [closed=[], open=[[remote_addr=localhost/127.0.0.1:9726]]]' } });
@@ -215,7 +215,7 @@ describe('start_inspection_session — automotiveProjection start failures', () 
   it('a failed projection start uses an Android 10+ default query and deletes only its own Error report', async () => {
     setAccessLevelOverrideForTests('cloud-admin');
     await assert.rejects(
-      createInspectionSession({ platform: 'android', automotiveProjection: '800x480', testName: 'Automotive start' }),
+      createInspectionSession({ platform: 'android', automotiveProjection: '800x480', testName: 'automotive' }),
       (e: Error) => /Android 10 or later/.test(e.message) && /The report this attempt created \(9001\) was deleted\./.test(e.message)
     );
     assert.equal(sessionBodies[0].desiredCapabilities['digitalai:deviceQuery'], "@os='android' and @category='PHONE' and @version>='10.0'");
@@ -235,7 +235,7 @@ describe('start_inspection_session — automotiveProjection start failures', () 
     // The project-level refusal needs the project flag readable and false; when it can't be read the platform decides,
     // so assert only that either path ends with a clear sentence about report 9001.
     await assert.rejects(
-      createInspectionSession({ platform: 'android', testName: 'Automotive start' }),
+      createInspectionSession({ platform: 'android', testName: 'automotive' }),
       (e: Error) => /9001/.test(e.message)
     );
   });
@@ -244,7 +244,7 @@ describe('start_inspection_session — automotiveProjection start failures', () 
     setAccessLevelOverrideForTests('cloud-admin');
     await assert.rejects(
       createInspectionSession({ platform: 'ios', automotiveProjection: '800x480', instrumentCluster: 'Map', testName: 'CarPlay' }),
-      (e: Error) => /did not finish starting CarPlay/.test(e.message) && /tap Allow/.test(e.message) && /report the host name/.test(e.message)
+      (e: Error) => /did not start within the platform/.test(e.message) && /tap Allow/.test(e.message) && /report the device's host name/.test(e.message)
     );
     assert.equal(sessionBodies.at(-1)?.desiredCapabilities['digitalai:automotiveProjection'], '800x480');
     assert.equal(sessionBodies.at(-1)?.desiredCapabilities['digitalai:instrumentCluster'], 'Map');

@@ -39,28 +39,25 @@ fidelity-results/
 .mcp.json
 .mcp.json.*
 
-# Developer guide — contains internal implementation notes not intended for public distribution.
-# Share manually with developer workstations; not needed by the MCP runtime.
+# Local developer notes
 CLAUDE.md
 
-# Remediation Reports from the UAT Test Tooling
+# Local reports
 reports/
 # ...except the example reports in the customer docs (made-up data, scripts/example-reports.ts)
 !docs/examples/reports/
 remediation/
-# Internal tooling for evaluating debug-mode remediation notes — kept on developer workstations, not published
-tests/remediation-intake/
-tests/remediation-digest.test.ts
+
+
 
 # Docs — only the customer-facing docs ship with the product (the README links
-# into each); everything else (gap analyses, UAT suite, API mapping, publishing
-# guide) is internal tooling kept locally.
+# into each).
 docs/*.md
 !docs/tools.md
 !docs/examples.md
 !docs/limitations.md
 !docs/recommended-agent-guardrails.md
 !docs/reports.md
+!docs/upgrading-to-3.0.md
 
-# Internal best-practice source baseline — never published (names third-party sources)
-docs/best-practice-review.md
+

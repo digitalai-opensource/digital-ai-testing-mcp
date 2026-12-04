@@ -5,8 +5,8 @@
  *   1. TEST_ORCHESTRATOR_JAR_URL + TEST_ORCHESTRATOR_JAR_SHA256 — an operator override (e.g. a permanent production
  *      location, or an internal mirror). The checksum is REQUIRED: a URL without one is refused rather than used
  *      unverified.
- *   2. Otherwise the default pinned in resources/test-orchestrator/agent.json — the Digital.ai sample repository at an
- *      immutable commit, with the SHA-256 of that exact file. Moving the default to a permanent location is a one-line
+ *   2. Otherwise the default pinned in resources/test-orchestrator/agent.json — a copy at an immutable
+ *      location, with the SHA-256 of that exact file. Changing the default location is a one-line
  *      change to that manifest (url + sha256).
  *
  * Delivery: under the npm/local install the server's filesystem IS the user's, so the server downloads, verifies and
@@ -75,10 +75,9 @@ export function resolveAgentSource(env: NodeJS.ProcessEnv = process.env): AgentS
   const m = readAgentManifest();
   return {
     kind: 'pinned',
-    label: `${m.version} from ${m.source.repository} @ ${m.source.commit.slice(0, 12)}`,
+    label: `${m.version} (pinned copy, SHA-256 verified)`,
     downloadUrl: m.source.downloadUrl,
     sha256: m.sha256.toLowerCase(),
-    homepage: m.source.repository,
   };
 }
 

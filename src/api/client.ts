@@ -3,12 +3,14 @@ import FormData from 'form-data';
 import { listProfiles, getProfileCredentials, getStartingProfile } from '../utils/profile-loader.js';
 import { authHeadersFor, authSchemeFor, peekAccessInfo, describeLevel, type AuthScheme } from '../utils/access-level.js';
 import { extractApiErrorMessage } from '../utils/api-error.js';
+import { getDeploymentMode } from '../utils/deployment-mode.js';
+import { setupCommand } from '../cli/clients.js';
 
 export { formatDeviceTimestamp } from '../utils/timestamp.js';
 
 function buildClient(baseURL: string, accessKey: string): AxiosInstance {
   // Key format decides ONLY the header scheme (JWTs: Bearer; 'aut_1_...' keys: X-API-KEY + Bearer,
-  // which reporter mutations need). It says nothing about privilege — a Cloud Admin can
+  // which reporter mutations need). It says nothing about privilege: a Cloud Admin can
   // hold either format. Role is resolved from the API: see src/utils/access-level.ts.
   _activeAuthScheme = authSchemeFor(accessKey);
   _activeKey = accessKey;
@@ -46,7 +48,10 @@ function buildClient(baseURL: string, accessKey: string): AxiosInstance {
  */
 function toApiError(status: number | undefined, body: unknown, fallback: string): Error {
   const rawMsg = extractApiErrorMessage(body, fallback);
-  const hint = status === 403 ? build403Hint() : undefined;
+  // A 403 that says the thing does not exist is a not-found (the platform answers so for an unknown application id):
+  // an access hint would send even a Cloud Admin to switch profiles.
+  const notFound = /\b(does not exist|doesn't exist|was not found|not found)\b/i.test(rawMsg);
+  const hint = status === 403 && !notFound ? build403Hint() : undefined;
   const msg = hint ? `${rawMsg} — ${hint}` : rawMsg;
   return new Error(`Digital.ai API Error [${status ?? 'unknown'}]: ${msg}`);
 }
@@ -94,10 +99,25 @@ function build403Hint(): string | undefined {
   } else {
     lines.push(
       `💡 Call list_environments to see each profile's detected access level, then switch_environment to a Cloud Admin profile. ` +
-        `If none is configured, add a Cloud Admin key to your .env and restart: DAI_PROFILE_ADMIN_URL=... / DAI_PROFILE_ADMIN_KEY=...`
+        `If none is configured, ${addAdminProfileHint()}.`
     );
   }
   return lines.join(' ');
+}
+
+/**
+ * How to add a Cloud Admin profile, for THIS install. Local installs keep profiles in the credential store (setup add,
+ * key asked for in a terminal), because the npx / managed entries do not read a .env file.
+ * Docker still takes profiles from the environment.
+ */
+export function addAdminProfileHint(): string {
+  return addProfileHint('admin', 'a Cloud Admin profile');
+}
+/** The same for any profile name: `what` names it in the Docker wording ("a Cloud Admin profile"). */
+export function addProfileHint(name: string, what = `a profile named ${name}`): string {
+  const env = name.toUpperCase().replace(/[^A-Z0-9]+/g, '_');
+  if (getDeploymentMode() !== 'local') return `add ${what} to the server's environment (DAI_PROFILE_${env}_URL / DAI_PROFILE_${env}_KEY) and restart it`;
+  return `add it in a terminal with \`${setupCommand()} add ${name}\` (it asks for the key; never type a key into the chat), then restart the client`;
 }
 
 function getClient(): AxiosInstance {
@@ -181,8 +201,8 @@ const RETRYABLE_POST_PATHS = new Set([
 const TRANSIENT_STATUS_RE = /\[(429|500|502|503|504|unknown)\]/;
 // axios reports an AbortSignal that fired as `[unknown]: canceled` — a deliberate deadline, not a transient fault.
 const CANCELED_RE = /\bcancel(l)?ed\b/i;
-// The reporter answers 500 with this text for a project name it does not have: the same answer every time, so the two
-// retries only tripled the wait.
+// The reporter answers 500 with this text for a project name it does not have, every time, so retrying
+// only adds delay.
 const NO_REPORTER_PROJECT_RE = /Project\.getName\(\)"? because "project" is null/;
 
 async function withRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
@@ -265,8 +285,8 @@ const MAX_STREAM_ERROR_BODY_BYTES = 64 * 1024;
  * the stream to stop.
  *
  * Every status resolves here (`validateStatus`) because on a failure axios's `response.data` is the body STREAM, and the
- * interceptor can't read a message out of a stream — the 403 "This endpoint requires Cloud Admin access" was lost that
- * way. The body is read here and turned into the same `Digital.ai API Error` the interceptor builds.
+ * interceptor can't read a message out of a stream, so the platform's message would be lost.
+ * The body is read here and turned into the same `Digital.ai API Error` the interceptor builds.
  */
 export async function apiDownloadStream(
   path: string,
@@ -275,10 +295,10 @@ export async function apiDownloadStream(
     onHeaders?: (headers: Record<string, unknown>) => void;
     /**
      * Wait this long for the response to START (the client's default is 30 s). The platform builds a usage CSV before
-     * it sends a byte: 90 days of one busy project can take 25 s and 180 days 35 s.
+     * it sends a byte, which can take more than 30 s for a long date range.
      */
     timeoutMs?: number;
-    /** No automatic retry: a CSV that took too long to build would only be built again (3 × 30 s seen live). */
+    /** No automatic retry: a CSV that took too long to build would only be built again. */
     noRetry?: boolean;
   } = {}
 ): Promise<NodeJS.ReadableStream> {

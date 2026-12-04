@@ -1,6 +1,6 @@
 /**
  * Reporter status coverage — all SIX statuses (Passed, Failed, Error, Incomplete, Skipped, Healed) must reach every
- * summary. The summaries once hardcoded Passed/Failed/Incomplete: Error records
+ * summary. Before the summaries hardcoded Passed/Failed/Incomplete: on a live tenant ~27k Error records
  * were missing from get_project_test_summary, and get_test_view_summary 400'd on every call (wrong path).
  *
  * Pure helpers are tested directly; the two summary tools run through a real MCP client/server pair against a local
@@ -107,6 +107,13 @@ beforeAll(async () => {
             { 'device.pool.actual': 'shared', passedCount: 3, errorCount: 1, _count_: 4 },
           ] }));
         }
+        // Top names of the window: grouped by name with a status filter (and run-id bounds).
+        if (body.groupBy?.[0] === 'name') {
+          const status = body.filter?.find((f: { property: string }) => f.property === 'status')?.value;
+          const counts = new Map<string, number>();
+          for (const r of recentByStatus[status] ?? []) counts.set(String(r.name), (counts.get(String(r.name)) ?? 0) + 1);
+          return void res.end(JSON.stringify({ count: counts.size, data: [...counts].map(([name, n]) => ({ name, _count_: n })) }));
+        }
         return void res.end(JSON.stringify({ count: null, data: [] }));
       }
       if (url.startsWith('/reporter/api/tests/list')) {
@@ -171,6 +178,15 @@ describe('get_project_test_summary — all statuses', () => {
     const text = res.content.map((c) => c.text ?? '').join('');
     assert.match(text, /Error:\s+27131/);
     assert.match(text, /Top erroring tests/);
+    assert.match(text, /All-time counts/, 'no dates: the status counts are all-time');
+  });
+
+  it('with a start date every count covers the window, and says so', async () => {
+    const startDate = new Date(Date.now() - 7 * 86_400_000).toISOString();
+    const res = (await client.callTool({ name: 'get_project_test_summary', arguments: { startDate, outputFormat: 'human' } })) as { content: Array<{ text?: string }> };
+    assert.match(res.content.map((c) => c.text ?? '').join(''), /Counts in the window/);
+    const j = (await client.callTool({ name: 'get_project_test_summary', arguments: { startDate, outputFormat: 'json' } })) as { content: Array<{ text?: string }> };
+    assert.match(j.content[0].text ?? '', /"windowAppliesTo": ?"every count/);
   });
 });
 

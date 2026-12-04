@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { startStubApi, accountInfo } from './helpers/offline.js';
-import { SERVER_OPTIONS, applyStoredOptions, findServerOption, readStoredOptions } from '../src/utils/server-options.js';
+import { DEPRECATED_SETTINGS, SERVER_OPTIONS, applyStoredOptions, findServerOption, readStoredOptions, storedOldOptionNames } from '../src/utils/server-options.js';
 
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -25,9 +25,30 @@ function storeWith(options: unknown): NodeJS.ProcessEnv {
   return { MCP_CREDENTIAL_STORE_DIR: dir };
 }
 
+describe('feedback reporting keeps its names from before 3.0', () => {
+  it('"debug" and MCP_DEBUG_MODE are read (never offered); a stored MCP_DEBUG_MODE applies as MCP_FEEDBACK_REPORTING', () => {
+    assert.equal(findServerOption('debug'), undefined, 'an old name is not offered for setting');
+    assert.equal(findServerOption('debug', true)?.env, 'MCP_FEEDBACK_REPORTING');
+    assert.equal(findServerOption('mcp_debug_mode', true)?.env, 'MCP_FEEDBACK_REPORTING');
+    assert.equal(findServerOption('feedback-reporting')?.env, 'MCP_FEEDBACK_REPORTING');
+    assert.deepEqual(storedOldOptionNames(storeWith({ debug: 'true', MCP_TOOLSETS: 'core' })).map((o) => o.stored), ['debug']);
+    const env = storeWith({ MCP_DEBUG_MODE: 'true' });
+    assert.deepEqual(applyStoredOptions(env).applied, { MCP_FEEDBACK_REPORTING: 'true' });
+    // A client configuration that still sets the old variable wins over the stored value.
+    const env2 = { ...storeWith({ 'feedback-reporting': 'true' }), MCP_DEBUG_MODE: 'false' };
+    const r = applyStoredOptions(env2);
+    assert.deepEqual(r.applied, {});
+    assert.deepEqual(r.overridden, ['MCP_FEEDBACK_REPORTING']);
+  });
+});
+
 describe('which options can be stored, and how a value is checked', () => {
-  it('five options, found by variable name or short name; never a credential, a path or a store setting', () => {
-    assert.deepEqual(SERVER_OPTIONS.map((o) => o.env), ['MCP_TOOLSETS', 'MCP_REPORT_POINTER', 'MCP_UPDATE_CHECK', 'MCP_DEBUG_MODE', 'MCP_SESSION_IDLE_TIMEOUT_SECONDS']);
+  it('every active setting, found by variable name or short name; never a credential, a store setting or one from before 3.0', () => {
+    assert.deepEqual(SERVER_OPTIONS.map((o) => o.env), ['MCP_TOOLSETS', 'MCP_REPORT_POINTER', 'MCP_UPDATE_CHECK', 'MCP_DATA_DIR', 'MCP_REPORTS_IN_DATA_DIR', 'MCP_FEEDBACK_REPORTING',
+      'MCP_INSPECTION_MAP', 'MCP_FRAMEWORK_CHOICE', 'MCP_SESSION_IDLE_TIMEOUT_SECONDS', 'REQUEST_TIMEOUT_MS', 'UPLOAD_TIMEOUT_MS', 'USAGE_REPORT_TIMEOUT_MS', 'INSPECTION_SESSION_TIMEOUT_MS',
+      'ACCESS_PROBE_TIMEOUT_MS', 'MCP_REPORT_SYNC_LIMIT_MS', 'MCP_SHUTDOWN_TIMEOUT_MS', 'MCP_FORM_TIMEOUT_MS', 'TEST_ORCHESTRATOR_JAR_URL', 'TEST_ORCHESTRATOR_JAR_SHA256']);
+    for (const d of DEPRECATED_SETTINGS) assert.equal(findServerOption(d.name), undefined, d.name);
+    for (const never of ['AXE_DEVTOOLS_API_KEY', 'MCP_DEPLOYMENT_MODE', 'MCP_SERVER_NAME', 'MCP_INSTALL_DIR']) assert.equal(findServerOption(never), undefined, never);
     assert.equal(findServerOption('toolsets')?.env, 'MCP_TOOLSETS');
     assert.equal(findServerOption(' mcp_report_pointer ')?.alias, 'report-pointer');
     for (const never of ['DIGITAL_AI_ACCESS_KEY', 'DIGITAL_AI_BASE_URL', 'PATH', 'MCP_CREDENTIAL_STORE', 'MCP_CREDENTIAL_STORE_DIR', 'MCP_REPORT_DIR', 'NODE_OPTIONS']) {
@@ -54,6 +75,29 @@ describe('which options can be stored, and how a value is checked', () => {
     assert.deepEqual(idle.check('600'), { value: '600' });
     for (const v of ['30', '5000', '90.5', 'ten']) assert.ok('error' in idle.check(v), v);
   });
+
+  it('times: milliseconds, or with s / m, inside each range; the framework choice; the JAR address and checksum', () => {
+    const req = findServerOption('request-timeout')!;
+    assert.deepEqual(req.check('60000'), { value: '60000' });
+    assert.deepEqual(req.check('90s'), { value: '90000' });
+    assert.deepEqual(req.check('2m'), { value: '120000' });
+    for (const v of ['1s', '20m', 'soon']) assert.ok('error' in req.check(v), v);
+    assert.deepEqual(findServerOption('shutdown-timeout')!.check('0'), { value: '0' });
+    assert.deepEqual(findServerOption('framework-choice')!.check('Trust-Caller'), { value: 'trust-caller' });
+    assert.ok('error' in findServerOption('framework-choice')!.check('always'));
+    assert.ok('error' in findServerOption('orchestrator-jar-url')!.check('http://example.com/a.jar'));
+    assert.deepEqual(findServerOption('orchestrator-jar-sha256')!.check('A'.repeat(64)), { value: 'a'.repeat(64) });
+    assert.deepEqual(findServerOption('inspection-maps')!.check('off'), { value: 'false' });
+  });
+
+  it('data-dir: a full path to a folder (quotes dropped), never a relative path or a drive root', () => {
+    const d = findServerOption('data-dir')!;
+    assert.equal(d.env, 'MCP_DATA_DIR');
+    const full = join(tmpdir(), 'dai data');
+    assert.deepEqual(d.check(`"${full}"`), { value: full });
+    assert.match(String((d.check('data') as { error: string }).error), /full path/);
+    assert.match(String((d.check(process.platform === 'win32' ? 'C:\\' : '/') as { error: string }).error), /root of a drive/);
+  });
 });
 
 describe('reading and applying the stored options', () => {
@@ -64,7 +108,7 @@ describe('reading and applying the stored options', () => {
     assert.deepEqual(r.problems, [
       'option MCP_SESSION_IDLE_TIMEOUT_SECONDS: use a whole number of seconds from 60 to 1800; it is ignored',
       'option "DIGITAL_AI_ACCESS_KEY" is not one this server stores; it is ignored',
-      'option MCP_DEBUG_MODE: the value is not text; it is ignored']);
+      'option MCP_FEEDBACK_REPORTING: the value is not text; it is ignored']);
     assert.ok(!JSON.stringify(r).includes('aut_1_x'), 'a value that is not an option is never repeated');
     assert.deepEqual(readStoredOptions({ ...env, MCP_CREDENTIAL_STORE: 'off' }), { options: {}, problems: [] });
     assert.deepEqual(readStoredOptions(storeWith(undefined)), { options: {}, problems: [] });

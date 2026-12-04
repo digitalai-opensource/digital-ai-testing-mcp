@@ -1,13 +1,13 @@
 /**
  * Reporter test statuses — one definition of the status set, how each counts, and the pass rate.
  *
- * On POST /reporter/api/tests/grouped with pivotBy ["status"]: the reporter has SIX statuses,
- * not three. Tools that hardcoded Passed/Failed/Incomplete silently dropped the rest — Error
- * records (often a large failure bucket) never appeared in any summary. Platform 26.9 made this worse: tests
+ * POST /reporter/api/tests/grouped with pivotBy ["status"] shows the reporter has SIX statuses,
+ * not three. Code that knows only Passed/Failed/Incomplete drops the rest, including Error
+ * records, often a large share of failures. Since platform 26.9, tests
  * interrupted by a client crash or an infrastructure problem now end as Error ("Device Session ended before test
  * completion") instead of Incomplete.
  *
- * status_code values observed live: Healed=5, Error=4, Skipped=3. `success` is FALSE for Healed (and for Error and
+ * status_code values: Healed=5, Error=4, Skipped=3. `success` is FALSE for Healed (and for Error and
  * Skipped), so `success` alone is not a reliable "passed" signal — classify by status.
  */
 

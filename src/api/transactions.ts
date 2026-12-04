@@ -8,8 +8,8 @@ import type { Transaction } from '../types/digital-ai.js';
 // Auth: works for all roles. Cloud Admin sees all projects; project-level keys
 // (Project Admin and Project User) see only their own project's transactions.
 //
-// Filtering: ALL filter/sort/pagination body params are refused (401) or
-// ignored. The list endpoint always returns all records; filter client-side.
+// Filtering: the list endpoint does not apply filter/sort/pagination body
+// params. The list endpoint always returns all records; filter client-side.
 
 interface TransactionListResponse {
   count: null;     // Always null — use data.length for the count
@@ -41,7 +41,7 @@ function normalise(t: Transaction): Transaction {
 
 export async function listTransactions(): Promise<Transaction[]> {
   try {
-    // Empty body required — the endpoint refuses or ignores filter params.
+    // Empty body required — the endpoint does not apply filter params.
     const res = await apiPost<TransactionListResponse>('/reporter/api/transactions/list', {});
     return (res.data ?? []).map(normalise);
   } catch (e) {

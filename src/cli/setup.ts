@@ -9,12 +9,17 @@
  * All terminal I/O goes through SetupIO so tests can drive the command without a terminal.
  */
 import { parseArgs } from 'node:util';
-import { SERVER_OPTIONS, findServerOption, readStoredOptions, type ServerOption } from '../utils/server-options.js';
+import { APP_LOGIN_NAME_RE, deleteAllAppLoginSecrets, listAppLogins, removeAppLogin, resolveAppLogin, saveAppLogin } from '../utils/app-logins.js';
+import { DEPRECATED_SETTINGS, SERVER_OPTIONS, applyStoredOptions, findDeprecatedSetting, findServerOption, readStoredOptions, storedOldOptionNames, type ServerOption } from '../utils/server-options.js';
+import { applyMoves, planMoves, type FileKind, type Source } from '../utils/settings-migration.js';
 import { createInterface } from 'node:readline';
 import { verifyCredential, type CredentialCheck } from '../api/access-level.js';
 import { isKnownNotCloudAdmin, type AccessInfo } from '../utils/access-level.js';
 import {
   deleteKeyFromKeychain,
+  deleteKeychainAccount,
+  setupStamp,
+  keychainOrphans,
   deleteStoreFiles,
   getKeychain,
   findRawProfileName,
@@ -27,6 +32,7 @@ import {
   readStoreFileRaw,
   restoreStoreBackup,
   saveKeyToKeychain,
+  storeDir,
   storePath,
   validUrl,
   writeStore,
@@ -36,9 +42,14 @@ import { accessSync, constants as fsConstants, existsSync, mkdirSync, statSync }
 import { homedir } from 'node:os';
 import { getServerVersion } from '../utils/version.js';
 import { getDeploymentMode, runningInContainer } from '../utils/deployment-mode.js';
-import { installKind } from '../utils/update-check.js';
-import { redact } from '../utils/remediation.js';
-import { credentialEnvPresence } from '../utils/profile-loader.js';
+import { installKind, updateStateFile } from '../utils/update-check.js';
+import { dataFolderStatusLine, explorationDir } from '../utils/data-dir.js';
+import { reportFolderStatusLine } from '../utils/report-folder.js';
+import { choiceStorePath } from '../utils/framework-choice.js';
+import { defaultPolicy, describePolicy, installRoot, isInstalled, npxNodeModules, policyFromSpec, pruneVersions, readPointer, samePolicy, stalePartials, typedNpxSpec, versionDir, writeLauncher, writePointer, type CurrentPointer, type UpdateChannel, type UpdatePolicy } from '../utils/managed-install.js';
+import { compareVersions, copyFromNpx, npmInstallVersion } from '../api/managed-update.js';
+import { redact, feedbackWhere } from '../utils/remediation.js';
+import { credentialEnvPresence, loneAccessKeyNote } from '../utils/profile-loader.js';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import * as ui from './ui.js';
 import {
@@ -58,6 +69,7 @@ import {
   manualClients,
   pasteSnippet,
   removeClientEntry,
+  removeEntryVars,
   writeClientEntry,
   SERVER_ENTRY_NAME,
   setupCommand,
@@ -96,10 +108,13 @@ Commands:
   test [name]         Check one profile, or all, against the API
   doctor              A report for support: install, profiles, keychain and AI clients (never a key)
   path                Show where the profiles file is
-  reports [folder|off]  Show or set the folder finished reports are saved to (fast, no rewriting by the AI)
-  options [name [value|default]]  Show or set server options (a smaller tool list, the report pointer, debug mode, …)
+  reports [off]       Show where reports are saved (the data folder's reports/), or clear a report folder from before 3.0
+  app-login [name [remove]]  Save a test login for App Exploration (password in the OS keychain), list or remove one
+  options [name [value|default]]  Show or set server options (a smaller tool list, the report pointer, feedback reporting, …)
   repair              Restore the profiles file from its backup
   reset               Delete the profiles file, its backups and the keys it keeps in the OS keychain
+  cleanup             Remove OS keychain entries of this server that no profiles file names (asks for each)
+  update-policy [latest|next|pinned]  Show or set how the local copy AI clients start updates (releases, betas, or stay)
   clients             Show which AI clients are set up to start this server
   clients add [client…]     Add the server to AI clients (every one installed, or the ones named)
   clients remove [client…]  Remove it from AI clients
@@ -113,8 +128,12 @@ Options for add:
   --skip-check        Save without checking the key against the API
 Options for clients add:
   --config <file>     The config file to edit, for ONE named client (Claude Desktop on Windows, when setup cannot tell)
+  --pin               Start exactly this version (e.g. a beta under test) instead of following @latest / @next
 Options for doctor:
   --offline           Skip checking each profile against the API
+  --migrate           Replace settings from before 3.0 (shows the plan, then asks): values become options, the
+                      server's files move into the data folder, old variables leave the AI clients' entries
+  --data-dir <folder> The data folder --migrate uses when none is set
 Options for every command:
   --yes, -y           Answer yes to confirmations (replace, remove, repair, reset)
 
@@ -122,10 +141,10 @@ The access key is in the Digital.ai Testing portal: click your name (top right) 
 Environment variables in an AI client's configuration (DIGITAL_AI_BASE_URL, DIGITAL_AI_ACCESS_KEY, DAI_PROFILE_*)
 always take precedence over these profiles.`;
 
-// In Claude Desktop, without a folder the AI writes a 20 KB report out itself (~1 min, ~6k output
+// Without a report folder the AI writes each report out itself (slow, and it costs output
 // tokens); with one the server saves it in seconds. Desktop's agent can only link a file in a folder added to the task.
-const REPORT_DIR_WHY = 'Reports (create_report, render_report) are saved there in seconds instead of the AI writing each one out (about a minute and ~6,000 tokens per report).';
-const REPORT_DIR_DESKTOP = 'Claude Desktop: also add this folder to a conversation ("Add folder") to get a link to each report in the chat.';
+const REPORT_DIR_WHY = 'Reports (create_report, render_report) are saved there in seconds instead of the AI writing each one out (which is slower and costs output tokens).';
+const REPORT_DIR_DESKTOP = 'Claude Desktop: also add the reports folder to a conversation ("Add folder") to get a link to each report in the chat.';
 
 const RESTART = 'Restart your AI client, or reconnect the digital-ai-testing MCP server, to use the change.';
 const PASTE_HINT = 'Ctrl+V does not paste in this window: right-click to paste, then press Enter.';
@@ -306,15 +325,18 @@ interface Flags {
   default?: boolean;
   'skip-check'?: boolean;
   config?: string;
+  pin?: boolean;
   yes?: boolean;
+  migrate?: boolean;
+  'data-dir'?: string;
 }
 
 async function cmdAdd(io: SetupIO, nameArg: string | undefined, flags: Flags) {
   const data = loadForEdit();
   storeOffNote(io);
 
-  // In a terminal: numbered steps with space between them (output that runs together is hard to
-  // read). Step 3 only when there are AI clients to offer.
+  // In a terminal: numbered steps with space between them so the output is easy to read.
+  // Step 3 only when there are AI clients to offer.
   const guided = io.interactive && !flags['key-stdin'];
   const clientsToOffer = io.interactive && !flags.yes ? pendingClients(io) : undefined;
   const steps = clientsToOffer ? 3 : 2;
@@ -402,7 +424,7 @@ async function cmdAdd(io: SetupIO, nameArg: string | undefined, flags: Flags) {
       keyLocation = 'file';
     }
   }
-  data.profiles[name] = keyLocation === 'os' ? { url, keyStore: 'os' } : { url, key };
+  data.profiles[name] = { ...(keyLocation === 'os' ? { url, keyStore: 'os' } : { url, key }), ...setupStamp(previous) };
 
   // Default
   const currentDefault = typeof data.default === 'string' ? data.default.trim().toLowerCase() : undefined;
@@ -451,8 +473,8 @@ async function cmdAdd(io: SetupIO, nameArg: string | undefined, flags: Flags) {
 }
 
 /**
- * "Restart your AI client" only when one runs this server: on a machine with none set up it read as a step to do
- * (seen on a clean Windows Sandbox). Without any, it points to "setup clients add" instead.
+ * "Restart your AI client" only when one runs this server: on a machine with none set up it reads as a step to do.
+ * Without any, it points to "setup clients add" instead.
  */
 function restartNote(io: SetupIO) {
   const ctx = io.clients ?? defaultClientContext();
@@ -476,54 +498,45 @@ function reportDirInput(typed: string): string | null {
   return isAbsolute(expanded) ? resolve(expanded) : null;
 }
 
-/** Creates the folder, checks it can be written, saves it as reportDir. Throws SetupError with the reason. */
-function saveReportDir(folder: string): string {
-  try {
-    mkdirSync(folder, { recursive: true });
-    accessSync(folder, fsConstants.W_OK);
-  } catch (e) {
-    throw new SetupError(`The folder ${folder} cannot be used: ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}. Nothing was changed.`);
-  }
-  const data = loadForEdit();
-  data.reportDir = folder;
-  writeStore(data);
-  return folder;
-}
-
-function reportDirSavedLines(io: SetupIO, folder: string) {
-  io.out(`${ui.green('Saved')} the report folder: ${folder}`);
-  io.out(ui.gray(`  ${REPORT_DIR_WHY}`));
-  io.out(ui.gray(`  ${REPORT_DIR_DESKTOP}`));
-  if (process.env.MCP_REPORT_DIR?.trim()) io.out(ui.yellow(`  MCP_REPORT_DIR is set here (${process.env.MCP_REPORT_DIR.trim()}); where a client sets it, it wins over this folder.`));
-}
-
-/** Step 2 of the guided add: offer a report folder when none is set (MCP_REPORT_DIR in this terminal is suggested). */
+/**
+ * Step 2 of the guided add: offer a data folder when none is set (one folder for maps, feedback notes, framework choices
+ * and reports). A report folder from before 3.0, or MCP_DATA_DIR in this terminal, is suggested.
+ */
 async function askReportDir(io: SetupIO) {
-  const current = readReportDirSetting();
-  if (current.dir || current.error) return;
-  const suggested = process.env.MCP_REPORT_DIR?.trim() ? reportDirInput(process.env.MCP_REPORT_DIR) : null;
+  if (readStoredOptions().options.MCP_DATA_DIR) return;
+  const before = readReportDirSetting().dir ?? process.env.MCP_REPORT_DIR?.trim();
+  const suggested = (process.env.MCP_DATA_DIR?.trim() && reportDirInput(process.env.MCP_DATA_DIR)) || (before ? reportDirInput(before) : null);
+  const later = `  Skipped. Set one later with: ${setupCommand()} options data-dir <folder>, then ${setupCommand()} options reports-in-data-dir on`;
   io.out('');
-  io.out(`Optional: a folder for reports. ${REPORT_DIR_WHY}`);
+  io.out(`Optional: a data folder for this server's files (app maps, feedback notes, framework choices) and reports, saved in its reports/ folder. ${REPORT_DIR_WHY}`);
   for (let attempt = 1; attempt <= 3; attempt++) {
-    const typed = await io.ask(suggested ? `Report folder [${suggested}] (type "skip" to skip): ` : 'Report folder (full path; Enter to skip): ');
+    const typed = await io.ask(suggested ? `Data folder [${suggested}] (type "skip" to skip): ` : 'Data folder (full path; Enter to skip): ');
     if (/^skip$/i.test(typed.trim()) || (!typed.trim() && !suggested)) {
-      io.out(ui.gray(`  Skipped. Set one later with: ${setupCommand()} reports <folder>`));
+      io.out(ui.gray(later));
       return;
     }
     const folder = typed.trim() ? reportDirInput(typed) : suggested;
     if (!folder) {
-      io.err(`"${typed}" is not a full folder path (for example ${process.platform === 'win32' ? 'C:\\Users\\you\\Reports' : '~/Reports'}).`);
+      io.err(`"${typed}" is not a full folder path (for example ${process.platform === 'win32' ? 'C:\\Users\\you\\digital-ai-testing' : '~/digital-ai-testing'}).`);
       continue;
     }
     try {
-      reportDirSavedLines(io, saveReportDir(folder));
+      mkdirSync(join(folder, 'reports'), { recursive: true });
+      accessSync(folder, fsConstants.W_OK);
     } catch (e) {
-      io.err((e as Error).message);
+      io.err(`The folder ${folder} cannot be used: ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}.`);
       continue;
     }
+    const data = loadForEdit();
+    const options = data.options && typeof data.options === 'object' && !Array.isArray(data.options) ? { ...(data.options as Record<string, unknown>) } : {};
+    data.options = { ...options, MCP_DATA_DIR: folder, MCP_REPORTS_IN_DATA_DIR: 'true' };
+    writeStore(data);
+    io.out(`${ui.green('Saved')} the data folder: ${folder} (reports in ${join(folder, 'reports')})`);
+    io.out(ui.gray(`  ${REPORT_DIR_DESKTOP}`));
+    if (before) io.out(ui.yellow(`  A report folder from before 3.0 is still set (${before}): ${setupCommand()} doctor --migrate moves its reports here.`));
     return;
   }
-  io.out(ui.gray(`  Skipped. Set one later with: ${setupCommand()} reports <folder>`));
+  io.out(ui.gray(later));
 }
 
 /**
@@ -549,6 +562,11 @@ function cmdOptions(io: SetupIO, nameArg: string | undefined, valueArgs: string[
     return;
   }
   const option = findServerOption(nameArg);
+  // Names from before 3.0 are still read, never set: say what replaced them.
+  const renamed = option ? undefined : findServerOption(nameArg, true);
+  if (renamed) throw new SetupError(`"${nameArg}" is the name before 3.0: use ${renamed.alias} (${renamed.env}). Nothing was changed.`, 2);
+  const old = findDeprecatedSetting(nameArg) ?? (/^(report-?dir|reports?)$/i.test(nameArg.trim()) ? findDeprecatedSetting('MCP_REPORT_DIR') : undefined);
+  if (old) throw new SetupError(`${old.name} is a setting from before 3.0: use ${old.replacement}. ${setupCommand()} doctor --migrate replaces it everywhere. Nothing was changed.`, 2);
   if (!option) throw new SetupError(`"${nameArg}" is not a server option. Options: ${SERVER_OPTIONS.map((o) => o.alias).join(', ')}. Nothing was changed.`, 2);
   if (!valueArgs.length) {
     describe(option);
@@ -559,7 +577,7 @@ function cmdOptions(io: SetupIO, nameArg: string | undefined, valueArgs: string[
   const typed = valueArgs.join(',');
   const data = loadForEdit();
   const current = data.options && typeof data.options === 'object' && !Array.isArray(data.options) ? { ...(data.options as Record<string, unknown>) } : {};
-  const existing = Object.keys(current).find((k) => findServerOption(k) === option);
+  const existing = Object.keys(current).find((k) => findServerOption(k, true) === option);
   if (/^(default|unset|clear|remove)$/i.test(typed)) {
     if (!existing) {
       io.out(`${option.alias} was not set. The server uses ${option.fallback}.`);
@@ -583,17 +601,63 @@ function cmdOptions(io: SetupIO, nameArg: string | undefined, valueArgs: string[
   io.out(RESTART_CLIENTS);
 }
 
+/**
+ * Test logins for App Exploration: the user name in the profiles file, the password in the OS keychain. The agent passes
+ * only the name (start_app_exploration testLogin), so the password never passes through the chat or a client config.
+ */
+async function cmdAppLogin(io: SetupIO, nameArg: string | undefined, rest: string[], flags: Flags) {
+  storeOffNote(io);
+  if (!nameArg) {
+    const { logins, error } = listAppLogins();
+    if (error) throw new SetupError(`The profiles file cannot be read: ${error}.`);
+    if (!logins.length) io.out('No test logins saved.');
+    for (const l of logins) io.out(`${ui.command(l.name)}  user ${l.username}  ${ui.gray('(password in the OS keychain)')}`);
+    io.out('');
+    io.out(`Save one:    ${ui.command(`${setupCommand()} app-login <name>`)}`);
+    io.out(`Remove one:  ${ui.command(`${setupCommand()} app-login <name> remove`)}`);
+    io.out(ui.gray('The AI names the login ("use the test login mytest"); it never sees the password.'));
+    return;
+  }
+  const name = nameArg.trim().toLowerCase();
+  if (!APP_LOGIN_NAME_RE.test(name)) throw new SetupError(`"${nameArg}" cannot be a test-login name: use letters, digits, - and _ (up to 64). Nothing was changed.`, 2);
+  if (rest.length > 1 || (rest.length === 1 && !/^(remove|delete)$/i.test(rest[0]))) throw new SetupError(`Unexpected argument: ${rest[rest.length - 1]}\n\n${USAGE}`, 2);
+  const data = loadForEdit();
+  if (rest.length === 1) {
+    const r = removeAppLogin(data, name);
+    if (r.keychainError) io.err(ui.yellow(`The OS keychain could not be checked (${r.keychainError}); remove "${KEYCHAIN_SERVICE}" / "app-login:${name}" there by hand if it exists.`));
+    io.out(r.existed ? `${ui.green('Removed')} the test login ${name}.` : `There is no test login ${name}. Nothing was changed.`);
+    return;
+  }
+  if (!io.interactive && !flags['key-stdin']) throw new SetupError('Run this in a terminal (it asks for the user name and a hidden password), or pipe the user name and the password on two lines with --key-stdin.', 2);
+  let username: string;
+  let password: string;
+  if (flags['key-stdin']) {
+    const [u, ...pw] = (await io.readStdin()).replace(/\r/g, '').split('\n');
+    username = (u ?? '').trim();
+    password = pw.join('\n').replace(/\n+$/, '');
+  } else {
+    io.out(`Test login "${name}" for App Exploration. Use a TEST account, never a real customer's.`);
+    username = (await io.ask('User name: ')).trim();
+    password = await io.askSecret('Password (hidden): ');
+  }
+  if (!username || !password) throw new SetupError('Both a user name and a password are needed. Nothing was changed.', 2);
+  const saved = saveAppLogin(data, name, username, password);
+  if (!saved.ok) throw new SetupError(`The password could not be saved: ${saved.error}. Nothing was changed. The fallback is two environment variables in the AI client's configuration (loginUserEnv / loginPasswordEnv).`);
+  io.out(`${ui.green('Saved')} the test login ${name} (user ${username}; the password is in the OS keychain).`);
+  io.out(`Ask the AI to explore your app "with the test login ${name}". No restart is needed.`);
+}
+
 function cmdReports(io: SetupIO, arg: string | undefined) {
   storeOffNote(io);
   if (!arg) {
     const current = readReportDirSetting();
     const env = process.env.MCP_REPORT_DIR?.trim();
     if (current.error) io.out(`${ui.red('The report folder setting cannot be used:')} ${current.error}.`);
-    else if (current.dir) io.out(`Report folder: ${current.dir}`);
-    else io.out(`No report folder is set. Set one with: ${ui.command(`${setupCommand()} reports <folder>`)}`);
+    else if (current.dir) io.out(`Report folder: ${current.dir} ${ui.yellow(`(set before 3.0: ${setupCommand()} doctor --migrate moves it into the data folder)`)}`);
+    else io.out(`Reports are saved in the data folder: ${ui.command(`${setupCommand()} options data-dir <folder>`)} and ${ui.command(`${setupCommand()} options reports-in-data-dir on`)} (they go to <folder>/reports).`);
     io.out(ui.gray(`  ${REPORT_DIR_WHY}`));
     io.out(ui.gray(`  ${REPORT_DIR_DESKTOP}`));
-    if (env) io.out(ui.yellow(`  MCP_REPORT_DIR is set in this terminal (${env}); where a client's configuration sets it, it wins.`));
+    if (env) io.out(ui.yellow(`  MCP_REPORT_DIR is set in this terminal (${env}): a setting from before 3.0 (${setupCommand()} doctor --migrate).`));
     return;
   }
   if (/^(off|none|clear)$/i.test(arg)) {
@@ -607,28 +671,22 @@ function cmdReports(io: SetupIO, arg: string | undefined) {
     io.out(`${ui.green('Removed')} the report folder. Reports go to a temporary folder, and the AI writes them out where it cannot copy them.`);
     return;
   }
+  // Setting a report folder this way is from before 3.0: the data folder holds reports now.
   const folder = reportDirInput(arg);
   if (!folder) throw new SetupError(`"${arg}" is not a full folder path. Nothing was changed.`, 2);
-  reportDirSavedLines(io, saveReportDir(folder));
+  throw new SetupError(
+    `"setup reports <folder>" is from before 3.0. Reports go to the data folder now:\n` +
+      `  ${setupCommand()} options data-dir "${folder}"\n  ${setupCommand()} options reports-in-data-dir on\n` +
+      `Reports are then saved in ${join(folder, 'reports')}. Nothing was changed.`, 2);
 }
 
 /**
- * A client entry about to be replaced sets MCP_REPORT_DIR: keep it as the report folder for every client
- * ("copy it if it's already been set"). Only when none is set; never fails the client step.
+ * A client entry about to be replaced sets MCP_REPORT_DIR: keep it as the report folder for every client.
+ * Only when none is set; never fails the client step.
  */
 function adoptEntryReportDir(io: SetupIO, t: ClientTarget) {
   const v = entryEnv(t).MCP_REPORT_DIR?.trim();
-  if (!v || !isAbsolute(v)) return;
-  const current = readReportDirSetting();
-  if (current.dir || current.error) return;
-  try {
-    const data = loadForEdit();
-    data.reportDir = v;
-    writeStore(data);
-    io.out(`${t.label}'s entry sets MCP_REPORT_DIR=${v}: saved it as the report folder for every AI client (${setupCommand()} reports to change it).`);
-  } catch {
-    // An unreadable profiles file: the profile import step already said how to fix it.
-  }
+  if (v) io.out(ui.yellow(`${t.label}'s entry sets MCP_REPORT_DIR=${v}, a setting from before 3.0: ${setupCommand()} doctor --migrate moves it into the data folder.`));
 }
 
 function cmdList(io: SetupIO) {
@@ -728,8 +786,16 @@ async function cmdDoctor(io: SetupIO, flags: Flags): Promise<boolean> {
   const env = credentialEnvPresence();
   say(`  DIGITAL_AI_BASE_URL: ${env.baseUrl ?? 'not set'} · DIGITAL_AI_ACCESS_KEY: ${env.accessKeySet ? 'set' : 'not set'}`);
   say(`  DAI_PROFILE_* profiles: ${env.namedProfiles.length ? env.namedProfiles.join(', ') : 'none'}`);
+  const loneKey = loneAccessKeyNote();
+  if (loneKey) say(`  Note: ${loneKey}`);
   const settings = Object.keys(process.env).filter((k) => /^MCP_/.test(k) && !/(KEY|TOKEN|SECRET|PASSWORD)/i.test(k)).sort();
   say(`  MCP_* settings: ${settings.length ? settings.map((k) => `${k}=${process.env[k]}`).join(' ') : 'none'}`);
+
+  // The server puts the stored options into its environment at start: the lines below use the same, on a copy (this
+  // process's own environment stays as it was), so they name the folders the server will use.
+  const serverEnv = { ...process.env };
+  applyStoredOptions(serverEnv);
+  say(`  ${dataFolderStatusLine({ maps: explorationDir(serverEnv), frameworks: choiceStorePath(serverEnv), updateCheck: updateStateFile(serverEnv), feedback: feedbackWhere(serverEnv) }, serverEnv)}`);
 
   say('');
   const store = readStore();
@@ -755,8 +821,21 @@ async function cmdDoctor(io: SetupIO, flags: Flags): Promise<boolean> {
     say(`  PROBLEM ${s.name}: ${s.reason}`);
     problems++;
   }
+  // Saved test logins (App Exploration): names only, and whether each password is in the keychain. The password is
+  // read to check it is there and never printed.
+  const appLogins = listAppLogins();
+  if (appLogins.error) say(`  Test logins: cannot be read (${appLogins.error})`);
+  else if (!appLogins.logins.length) say(`  Test logins: none saved (${setupCommand()} app-login <name> saves one)`);
+  else {
+    say(`  Test logins (${appLogins.logins.length}):`);
+    for (const l of appLogins.logins) {
+      const r = resolveAppLogin(l.name, setupCommand());
+      say(`    ${l.name}: ${r.password ? 'password in the OS keychain' : `PROBLEM — ${r.reason}`}`);
+      if (!r.password) problems++;
+    }
+  }
   const reportDir = readReportDirSetting();
-  say(`  Report folder: ${reportDir.dir ?? (reportDir.error ? `PROBLEM — ${reportDir.error}` : `not set (reports are written out by the AI where it cannot copy them; ${setupCommand()} reports <folder>)`)}`);
+  say(`  ${reportDir.error ? `Report folder: PROBLEM — ${reportDir.error}` : reportFolderStatusLine(serverEnv)}`);
   if (reportDir.error) problems++;
   const serverOptions = readStoredOptions();
   const optionList = Object.entries(serverOptions.options).map(([k, v]) => `${k}=${v}`);
@@ -766,7 +845,21 @@ async function cmdDoctor(io: SetupIO, flags: Flags): Promise<boolean> {
     say(`  PROBLEM: several profiles and no default — fix: ${setupCommand()} default <name>`);
     problems++;
   }
+  if (keychain.keychain) {
+    const orphaned = keychainOrphans();
+    if (orphaned.error) say(`  Keychain entries: not checked (${orphaned.error})`);
+    else if (orphaned.orphans.length) say(`  WARNING: ${orphaned.orphans.length} OS keychain entr${orphaned.orphans.length === 1 ? 'y' : 'ies'} of this server that no profiles file names (left by a deleted or moved store): ${orphaned.orphans.map((a) => `"${a}"`).join(', ')}. Remove with: ${setupCommand()} cleanup`);
+    else say('  Keychain entries: every entry of this server belongs to a profiles file');
+  }
 
+  say('');
+  const pointer = readPointer(installRoot());
+  say(pointer
+    ? `Local copy: ${pointer.version}${pointer.previous ? ` (previous ${pointer.previous} kept)` : ''} in ${installRoot()} — updates: ${describePolicy(pointer.policy)}${isInstalled(installRoot(), pointer.version) ? '' : ' — PROBLEM: that version is missing; run clients add again'}`
+    : `Local copy: none (${setupCommand()} clients add creates it; entries then start in about a second)`);
+  if (pointer && !isInstalled(installRoot(), pointer.version)) problems++;
+  const leftovers = stalePartials(installRoot());
+  if (leftovers.length) say(`  Unfinished install folder${leftovers.length === 1 ? '' : 's'} (an install that stopped): ${leftovers.join(', ')} — removed at the next start of the server or the next clients add.`);
   say('');
   const ctx = io.clients ?? defaultClientContext();
   const entry = buildLaunchEntry(ctx);
@@ -778,11 +871,175 @@ async function cmdDoctor(io: SetupIO, flags: Flags): Promise<boolean> {
   }
   say(`  ${'claude-code'.padEnd(22)} ${claudeStatusLine(ctx, entry, false)}${claudeCodeTarget(ctx).detected ? ` — ${claudeCodeTarget(ctx).file} (user scope)` : ''}`);
   for (const l of overrideLines(ctx)) say(l);
+  const old = collectDeprecated(ctx);
+  if (old.length) {
+    say('');
+    say('Settings from before 3.0 (still read; replace them with the newer ones):');
+    for (const f of old) say(`  WARNING: ${f.name}${f.kind === 'folder' ? ` = ${f.value}` : ''} in ${f.label} → ${f.replacement}`);
+    say(`  Replace them all: ${setupCommand()} doctor --migrate`);
+  }
   say('');
   say(problems ? `${problems} problem${problems === 1 ? '' : 's'} found (marked PROBLEM or FAILED above).` : 'No problems found.');
 
   for (const l of lines) io.out(redact(l));
   return problems === 0;
+}
+
+// ─── Settings from before 3.0 ─────────────────────────────────────────────────
+
+/** A deprecated setting found in this terminal, in our entry of an AI client, or in the profiles file. */
+interface OldSetting {
+  name: string;
+  value: string;
+  replacement: string;
+  label: string;
+  where: 'terminal' | 'client' | 'claude-code' | 'store-report-dir' | 'store-option';
+  kind: 'value' | 'folder' | 'option-name';
+  option?: string;
+  files?: FileKind;
+  target?: ClientTarget;
+}
+
+function collectDeprecated(ctx: ClientContext): OldSetting[] {
+  const out: OldSetting[] = [];
+  const fromEnv = (env: Record<string, string | undefined>, label: string, where: OldSetting['where'], target?: ClientTarget) => {
+    for (const d of DEPRECATED_SETTINGS) {
+      const v = env[d.name]?.trim();
+      if (v) out.push({ name: d.name, value: v, replacement: d.replacement, label, where, kind: d.files ? 'folder' : 'value', option: d.option, files: d.files, target });
+    }
+  };
+  fromEnv(process.env, 'this terminal', 'terminal');
+  for (const t of knownClients(ctx)) if (t.detected && !t.choices) fromEnv(entryEnv(t), `${t.label}'s entry (${t.file})`, 'client', t);
+  const claude = claudeCodeTarget(ctx);
+  if (claude.detected) fromEnv(entryEnv(claude), `Claude Code's entry (${claude.file})`, 'claude-code', claude);
+  if (isStoreEnabled()) {
+    const report = readReportDirSetting();
+    if (report.dir) out.push({ name: 'report folder (setup reports)', value: report.dir, replacement: 'data-dir with reports-in-data-dir on (reports go to <data folder>/reports/)', label: 'the profiles file', where: 'store-report-dir', kind: 'folder', files: 'reports' });
+    for (const o of storedOldOptionNames()) out.push({ name: `option "${o.stored}"`, value: o.stored, replacement: `${o.option.alias} (${o.option.env})`, label: 'the profiles file', where: 'store-option', kind: 'option-name', option: o.option.env });
+  }
+  return out;
+}
+
+/**
+ * `setup doctor --migrate`: replaces the settings from before 3.0. Values become stored options, the server's files in
+ * the old folders move into the data folder (never overwriting), and the old variables are removed from OUR entries in
+ * the AI clients (with a backup). Shows the plan first and asks.
+ */
+async function cmdMigrate(io: SetupIO, flags: Flags) {
+  storeOffNote(io);
+  const ctx = io.clients ?? defaultClientContext();
+  const found = collectDeprecated(ctx);
+  if (!found.length) {
+    io.out('No settings from before 3.0 were found: nothing to migrate.');
+    return;
+  }
+  const data = loadForEdit();
+  const stored = readStoredOptions().options;
+  const folders = found.filter((f) => f.kind === 'folder');
+
+  // The data folder: one already set (stored, in a client entry or this terminal), else --data-dir, else asked.
+  const fromEntries = [claudeCodeTarget(ctx), ...knownClients(ctx)].filter((t) => t.detected && !t.choices).map((t) => entryEnv(t).MCP_DATA_DIR?.trim()).find(Boolean);
+  const existingData = stored.MCP_DATA_DIR ?? fromEntries ?? process.env.MCP_DATA_DIR?.trim();
+  let dataFolder = existingData;
+  if (!dataFolder && folders.length) {
+    const reportFolder = folders.find((f) => f.files === 'reports')?.value;
+    // A report folder is often one the user added to Claude Desktop: as the data folder its reports/ stays inside it.
+    const suggested = flags['data-dir'] ?? reportFolder ?? storeDir();
+    const typed = io.interactive && !flags.yes && !flags['data-dir']
+      ? (await io.ask(`Data folder for maps, feedback notes, framework choices${reportFolder ? ' and reports' : ''} [${suggested}]: `)).trim()
+      : '';
+    const checked = findServerOption('data-dir')!.check(typed || suggested);
+    if ('error' in checked) throw new SetupError(`Data folder: ${checked.error}. Nothing was changed.`, 2);
+    dataFolder = checked.value;
+  }
+
+  // The plan.
+  const debug = found.find((f) => f.option === 'MCP_FEEDBACK_REPORTING' && f.kind === 'value');
+  const debugValue = debug ? findServerOption('feedback-reporting')!.check(debug.value) : undefined;
+  const sources: Source[] = folders.map((f) => ({ kind: f.files!, folder: f.value }));
+  const newData = !existingData && !!dataFolder;
+  if (newData && resolve(dataFolder!) !== resolve(storeDir())) {
+    // The old default places (beside the profiles file) move too, so everything is in one folder.
+    sources.push({ kind: 'maps', folder: join(storeDir(), 'maps') }, { kind: 'feedback', folder: join(storeDir(), 'feedback'), projectFolders: true }, { kind: 'frameworks', folder: storeDir() });
+  }
+  const moves = dataFolder ? planMoves(sources, dataFolder) : [];
+  const reports = folders.some((f) => f.files === 'reports');
+  const clientVars = found.filter((f) => f.where === 'client' || f.where === 'claude-code');
+  const terminalVars = found.filter((f) => f.where === 'terminal');
+
+  io.out('Migrating settings from before 3.0:');
+  if (debugValue && 'value' in debugValue && stored.MCP_FEEDBACK_REPORTING === undefined) io.out(`  • feedback-reporting = ${debugValue.value} (from ${debug!.name} in ${debug!.label})`);
+  for (const f of found.filter((x) => x.where === 'store-option')) io.out(`  • ${f.name} in the profiles file is renamed ${f.replacement}`);
+  if (newData) io.out(`  • data-dir = ${dataFolder}`);
+  else if (dataFolder && folders.length) io.out(`  • the data folder already set is used: ${dataFolder}`);
+  if (reports && stored.MCP_REPORTS_IN_DATA_DIR !== 'true') io.out(`  • reports-in-data-dir = true (reports are saved in ${join(dataFolder!, 'reports')})`);
+  if (found.some((f) => f.where === 'store-report-dir')) io.out('  • the report folder set with "setup reports" is removed from the profiles file');
+  io.out(`  • ${moves.length ? `${moves.length} file(s) of this server move into the data folder (none is overwritten):` : 'no files to move'}`);
+  for (const k of ['maps', 'feedback', 'frameworks', 'reports'] as const) {
+    const n = moves.filter((m) => m.kind === k);
+    if (n.length) io.out(`      ${n.length} ${k === 'frameworks' ? 'framework choice file' : k === 'maps' ? 'map(s)' : k === 'feedback' ? 'feedback note file(s)' : 'report(s)'} from ${[...new Set(n.map((m) => dirname(m.from)))].join(', ')}`);
+  }
+  const byClient = new Map<string, OldSetting[]>();
+  for (const f of clientVars) byClient.set(f.label, [...(byClient.get(f.label) ?? []), f]);
+  for (const [label, list] of byClient) io.out(`  • ${list.map((f) => f.name).join(', ')} removed from ${label} (a backup is kept)`);
+  if (!(await confirm(io, !!flags.yes, 'Go ahead? [y/N] ', `Run it again with --yes${folders.length && !existingData ? ' (and --data-dir <folder>)' : ''}.`))) {
+    io.out('Nothing was changed.');
+    return;
+  }
+
+  // 1. The profiles file: options, the data folder, the old report folder.
+  const options = data.options && typeof data.options === 'object' && !Array.isArray(data.options) ? { ...(data.options as Record<string, unknown>) } : {};
+  for (const f of found.filter((x) => x.where === 'store-option')) {
+    if (options[f.option!] === undefined) options[f.option!] = options[f.value];
+    delete options[f.value];
+  }
+  if (debugValue && 'value' in debugValue && options.MCP_FEEDBACK_REPORTING === undefined) options.MCP_FEEDBACK_REPORTING = debugValue.value;
+  if (newData) options.MCP_DATA_DIR = dataFolder;
+  if (reports) options.MCP_REPORTS_IN_DATA_DIR = 'true';
+  if (Object.keys(options).length) data.options = options;
+  delete data.reportDir;
+  writeStore(data);
+  io.out(`${ui.green('Saved')} the options in ${storePath()}.`);
+
+  // 2. The files.
+  if (moves.length) {
+    const r = applyMoves(moves);
+    io.out(`${ui.green('Moved')} ${r.moved.length} file(s) into ${dataFolder}.`);
+    for (const k of r.kept) io.out(ui.yellow(`  Left in place: ${k.from} (${k.reason})`));
+  }
+
+  // 3. The AI clients' entries.
+  for (const [label, list] of byClient) {
+    const names = list.map((f) => f.name);
+    const t = list[0].target!;
+    if (list[0].where === 'claude-code') {
+      io.out(`Claude Code: ${removeClaudeCodeVars(ctx, names)}`);
+      continue;
+    }
+    const r = removeEntryVars(t, names);
+    io.out(r.ok ? `${label}: ${ui.green('removed')} ${r.removed.join(', ') || 'nothing'}${r.backup ? ` (backup ${r.backup})` : ''}` : `${label}: ${ui.yellow('not changed')} — ${r.error}. Remove ${names.join(', ')} from its "${SERVER_ENTRY_NAME}" entry by hand.`);
+  }
+  if (terminalVars.length) {
+    io.out(ui.yellow(`This terminal sets ${terminalVars.map((f) => f.name).join(', ')}: remove ${terminalVars.length === 1 ? 'it' : 'them'} from your shell profile or .env file (setup cannot change those).`));
+  }
+  if (reports) io.out(`Claude Desktop: add ${join(dataFolder!, 'reports')} to a conversation ("Add folder") to get a link to each report.`);
+  io.out(RESTART);
+}
+
+/** Claude Code's entry through its own CLI (it rewrites its settings file while it runs). Returns a status line. */
+function removeClaudeCodeVars(ctx: ClientContext, names: string[]): string {
+  const cli = ctx.claudeCli?.();
+  const t = claudeCodeTarget(ctx);
+  const old = currentJsonEntry(t) as Record<string, unknown> | undefined;
+  const env = old && typeof old.env === 'object' && old.env ? { ...(old.env as Record<string, unknown>) } : undefined;
+  if (!old || !env) return 'no entry to change.';
+  if (!cli) return ui.yellow(`not changed — the claude command was not found. Remove ${names.join(', ')} from its "${SERVER_ENTRY_NAME}" entry (claude mcp remove, then claude mcp add-json).`);
+  for (const n of names) delete env[n];
+  const next = { ...old, env };
+  if (!cli.run(['mcp', 'remove', SERVER_ENTRY_NAME, '-s', 'user']).ok) return ui.yellow('not changed — "claude mcp remove" failed.');
+  if (cli.run(['mcp', 'add-json', '--scope', 'user', SERVER_ENTRY_NAME, JSON.stringify(next)]).ok) return `${ui.green('removed')} ${names.join(', ')} (claude mcp add-json --scope user).`;
+  const restored = cli.run(['mcp', 'add-json', '--scope', 'user', SERVER_ENTRY_NAME, JSON.stringify(old)]).ok;
+  return ui.yellow(`not changed — "claude mcp add-json" failed.${restored ? ' The previous entry was put back.' : ' The previous entry could NOT be put back: run setup clients add claude-code.'}`);
 }
 
 async function cmdTest(io: SetupIO, nameArg: string | undefined) {
@@ -834,6 +1091,25 @@ async function cmdRepair(io: SetupIO, flags: Flags) {
   restartNote(io);
 }
 
+/**
+ * `setup cleanup`: removes OS keychain entries of this server that no profiles file names (keychainOrphans). Each entry
+ * is confirmed on its own; --yes removes them all (outside a terminal it is required). Nothing outside this server's
+ * service is ever listed or touched, and no secret is printed.
+ */
+async function cmdCleanup(io: SetupIO, flags: Flags) {
+  const { orphans, error } = keychainOrphans();
+  if (error) throw new SetupError(`The OS keychain cannot be checked: ${error}.`);
+  if (!orphans.length) { io.out(`No leftover entries: every OS keychain entry of "${KEYCHAIN_SERVICE}" belongs to a profiles file.`); return; }
+  io.out(`${orphans.length} OS keychain entr${orphans.length === 1 ? 'y' : 'ies'} of "${KEYCHAIN_SERVICE}" that no profiles file names:`);
+  let removed = 0;
+  for (const a of orphans) {
+    if (!(await confirm(io, !!flags.yes, `  Remove "${a}"? [y/N] `, 'Add --yes to remove every entry listed.'))) { io.out(`  kept "${a}"`); continue; }
+    const r = deleteKeychainAccount(a);
+    if (r.ok) { removed++; io.out(`  removed "${a}"`); } else io.err(`  "${a}" could not be removed: ${r.error}`);
+  }
+  io.out(`${removed} removed, ${orphans.length - removed} kept.`);
+}
+
 async function cmdReset(io: SetupIO, flags: Flags) {
   const raw = readStoreFileRaw();
   const path = storePath();
@@ -851,6 +1127,8 @@ async function cmdReset(io: SetupIO, flags: Flags) {
     const del = deleteKeyFromKeychain(n);
     if (!del.ok) io.err(`The key of "${n}" could not be removed from the OS keychain: ${del.error}. Remove "${KEYCHAIN_SERVICE}" / "${keychainAccount(n)}" there by hand.`);
   }
+  const appLogins = deleteAllAppLoginSecrets(raw.data);
+  if (appLogins.length) io.out(`Removed the password${appLogins.length === 1 ? '' : 's'} of ${appLogins.length} test login${appLogins.length === 1 ? '' : 's'} from the OS keychain.`);
   const removed = deleteStoreFiles();
   io.out(`Removed ${removed.length} file${removed.length === 1 ? '' : 's'}${keychainNames.length ? ` and ${keychainNames.length} OS keychain entr${keychainNames.length === 1 ? 'y' : 'ies'}` : ''}.`);
   if (!raw.data && raw.exists) io.err('The profiles file could not be read, so keys it kept in the OS keychain (if any) were not removed.');
@@ -916,8 +1194,8 @@ function overrideLines(ctx: ClientContext): string[] {
   const found = claudeCodeProjectOverrides(ctx);
   if (found.length === 0) return [];
   const n = new Set(found.map((o) => o.project.toLowerCase())).size;
-  // A short headline, then one block per project with aligned rows (one long sentence per
-  // project, wrapped by the terminal, was hard to read).
+  // A short headline, then one block per project with aligned rows: one long sentence per project,
+  // wrapped by the terminal, is hard to read.
   const lines = [
     '',
     `  ${ui.bold(ui.yellow('WARNING'))}  ${ui.bold(`${n} Claude Code project${n === 1 ? ' uses its' : 's use their'} own server entry, not this setup`)}`,
@@ -956,7 +1234,7 @@ function cmdClientsList(io: SetupIO, ctx: ClientContext) {
   for (const m of manualClients()) io.out(ui.gray(`  ${m.id.padEnd(22)} ${m.label}: ${m.how}`));
   io.out('');
   describeEntry(io, entry);
-  // The command only when there is something to do: after "set up" it read as a step still open.
+  // The command only when there is something to do: after "set up" it reads as a step still open.
   const claude = claudeCodeTarget(ctx);
   const done = claude.detected && (() => {
     const s = clientStatus(claude, claudeCodeEntry(entry, ctx.platform));
@@ -1064,7 +1342,7 @@ async function importEntryProfiles(io: SetupIO, t: ClientTarget, yes: boolean): 
       notImported.push(p.name);
       continue;
     }
-    data.profiles[name] = { url, keyStore: 'os' };
+    data.profiles[name] = { url, keyStore: 'os', ...setupStamp(data.profiles[name]) };
     imported.push(name);
     if (p.name === 'default') importedDefault = name;
     io.out(`  ${label(p)} → profile "${name}" (${roleLine(check.info)}).`);
@@ -1154,8 +1432,8 @@ async function addToClients(io: SetupIO, ctx: ClientContext, targets: ClientTarg
     io.out(`${t.label}: ${ui.green(s.hasEntry ? 'updated' : 'added')} ${ui.gray(`(${t.file}${r.backup ? `; previous version kept as ${r.backup}` : ''})`)}.`);
     for (const n of s.otherNames) io.out(`  It also starts this server as "${n}" — remove that entry in ${t.file} to avoid two copies.`);
     if (s.envFile) io.out(`  The entry also loads variables from ${s.envFile} (kept). If that file sets DIGITAL_AI_* or DAI_PROFILE_* keys, they still win over the credential store — remove them there.`);
-    // Windows only: there Claude Desktop's config has several possible locations (see CLAUDE.md). macOS has one, and the
-    // note read as noise there.
+    // Windows only: there Claude Desktop's config has several possible locations. macOS has one, so the
+    // note is not shown there.
     if (t.id === 'claude-desktop' && ctx.platform === 'win32') {
       io.out(
         '  To confirm Claude Desktop reads this file: quit it completely (also from the system tray), start it again, ' +
@@ -1169,8 +1447,8 @@ async function addToClients(io: SetupIO, ctx: ClientContext, targets: ClientTarg
 
 /**
  * Claude Code, user scope (every project): runs `claude mcp add-json --scope user` itself when the claude command is
- * found — the CLI is Claude Code's own way to change its settings, so a running session does not overwrite the change
- * (entries added that way survive a running session). An existing entry is handled like
+ * found — the CLI is Claude Code's own way to change its settings, so a running session does not overwrite the change.
+ * An existing entry is handled like
  * the other clients: its profiles are offered for import and its other settings kept; replacing needs a yes.
  * `explicit`: Claude Code was named, so "not found" or a decline counts as not changed. `approved`: the user already said
  * yes to adding (guided setup), so a NEW entry is not asked about again.
@@ -1283,9 +1561,12 @@ async function offerClients(io: SetupIO, p: PendingClients) {
     io.out(`  ${ui.command(`${setupCommand()} clients add`)}`);
     return;
   }
-  const res = await addToClients(io, ctx, targets, false);
-  const cc = claude ? await addToClaudeCode(io, ctx, false, false, true) : { changed: 0 };
-  if (res.changed + cc.changed > 0) await warmNote(io, ctx, entry);
+  // The guided setup keeps the local copy too (as "clients add" does), so the entries it writes start in about a second
+  // and follow the channel of the command the user ran. When the copy cannot be prepared the entries start npx, as said.
+  const local = await prepareManagedInstall(io, ctx, {});
+  const res = await addToClients(io, local, targets, false);
+  const cc = claude ? await addToClaudeCode(io, local, false, false, true) : { changed: 0 };
+  if (res.changed + cc.changed > 0) await warmNote(io, local, local === ctx ? entry : buildLaunchEntry(local));
 }
 
 /**
@@ -1295,10 +1576,19 @@ async function offerClients(io: SetupIO, p: PendingClients) {
 async function warmNote(io: SetupIO, ctx: ClientContext, entry: LaunchEntry) {
   if (!ctx.warmStart) return;
   io.out('');
-  io.out('Starting the server once, as your AI clients will (the first run downloads it)…');
+  const local = !!ctx.managedRoot;
+  io.out(
+    local
+      ? 'Starting the local copy once, as your AI clients will…'
+      : 'Starting the server once, as your AI clients will (the first run downloads it)…'
+  );
   const r = await ctx.warmStart(entry);
   const secs = (r.ms / 1000).toFixed(1);
-  if (r.ok) io.out(`  The server ${ui.green('started')} in ${secs} s${r.version ? ` (version ${r.version})` : ''}.`);
+  if (r.ok) {
+    io.out(`  The server ${ui.green('started')} in ${secs} s${r.version ? ` (version ${r.version})` : ''}.`);
+    // A just-copied version is slower on its first start (the system checks the new files once); later starts are not.
+    if (local && r.ms > 4000) io.out('  The first start of a new copy is slower; later starts take about 1–2 s.');
+  }
   else {
     io.out(
       `  The server ${ui.yellow('did not start')} (${r.error}, after ${secs} s). If an AI client reports a timeout, reconnect the server ` +
@@ -1307,8 +1597,84 @@ async function warmNote(io: SetupIO, ctx: ClientContext, entry: LaunchEntry) {
   }
 }
 
+/**
+ * The managed local copy before entries are written (src/utils/managed-install.ts): the running version goes into
+ * <root>/versions/<version> (copied from the npx folder, else installed with npm), the launcher and current.json are
+ * written, and the update policy follows the command the user ran: @latest / no version → releases, @next → betas, an
+ * exact version or --pin → stays. A saved policy that differs is changed only with the user's yes (--yes outside a
+ * terminal). Returns the context to build entries with; on any failure the npx entry is kept and the reason shown.
+ */
+async function prepareManagedInstall(io: SetupIO, ctx: ClientContext, flags: Flags): Promise<ClientContext> {
+  const m = ctx.manage;
+  const version = ctx.version;
+  if (!m || !version || !['npx', 'npm', 'managed'].includes(m.kind)) return ctx;
+  const root = m.root;
+  try {
+    const saved = readPointer(root);
+    const asked = policyFromSpec(m.kind === 'npx' ? typedNpxSpec(m.modulePath, version) : null, version, !!flags.pin);
+    let policy: UpdatePolicy = asked ?? saved?.policy ?? defaultPolicy(version);
+    let source: CurrentPointer['policySource'] = asked ? 'command' : saved?.policySource ?? 'default';
+    if (asked && saved && !samePolicy(asked, saved.policy)) {
+      const q = `Updates: this computer's copy ${describePolicy(saved.policy)}; the command you ran ${describePolicy(asked).replace(/^follows/, 'would follow').replace(/^stays/, 'would stay')}. Change it? [Y/n] `;
+      const yes = flags.yes ? true : io.interactive ? !/^n/i.test((await io.ask(q)).trim()) : false;
+      if (!yes) {
+        policy = saved.policy; source = saved.policySource;
+        io.out(`Updates: kept — ${describePolicy(saved.policy)}${!io.interactive && !flags.yes ? ' (add --yes to change it, or use setup update-policy)' : ''}.`);
+      } else {
+        // Said in every case, also with --yes where nothing was asked: a policy that changes without a word was missed.
+        const why = flags.pin ? '--pin' : asked.channel === 'pinned' ? 'the command named an exact version' : `the command named @${asked.channel}`;
+        io.out(`Updates: changed from ${describePolicy(saved.policy)} to ${describePolicy(asked)} (${why}).`);
+      }
+    }
+    // A copy that follows a channel may already have updated itself past the version this setup runs as (npx can serve
+    // an older cached version): it stays where it is. Only a pin to this version moves it back.
+    if (saved && policy.channel !== 'pinned' && compareVersions(saved.version, version) > 0 && isInstalled(root, saved.version)) {
+      writeLauncher(root);
+      writePointer(root, { ...saved, policy, policySource: source });
+      io.out(`Local copy: ${saved.version} is newer than this setup (${version}), so it is kept. AI clients start it with node, no download at start. Updates: ${describePolicy(policy)}${source === 'default' ? ' (the default for this version)' : ''}.`);
+      return Object.assign(Object.create(ctx) as ClientContext, { managedRoot: root });
+    }
+    if (!isInstalled(root, version)) {
+      const fromNpx = m.kind === 'npx' ? npxNodeModules(m.modulePath) : null;
+      io.out(`Installing a local copy of ${version} in ${versionDir(root, version)}${fromNpx ? ' (copied from npx, no download)' : ' (with npm, once)'}…`);
+      if (fromNpx) copyFromNpx(root, version, fromNpx); else await npmInstallVersion(root, version);
+    }
+    writeLauncher(root);
+    const keepPrevious = saved && saved.version !== version ? saved.version : saved?.previous;
+    writePointer(root, { version, ...(keepPrevious && keepPrevious !== version ? { previous: keepPrevious } : {}), policy, policySource: source, ...(saved?.checkedAt ? { checkedAt: saved.checkedAt } : {}) });
+    pruneVersions(root, [version, ...(keepPrevious ? [keepPrevious] : [])]);
+    io.out(`Local copy: ${version} — AI clients start it with node, no download at start. Updates: ${describePolicy(policy)}${source === 'default' ? ' (the default for this version)' : ''}.`);
+    return Object.assign(Object.create(ctx) as ClientContext, { managedRoot: root });
+  } catch (e) {
+    io.err(ui.yellow(`The local copy could not be prepared (${(e as Error).message.split('\n')[0]}); the entry starts the server with npx instead.`));
+    return Object.assign(Object.create(ctx) as ClientContext, { managedRoot: undefined });
+  }
+}
+
+/** `setup update-policy [latest|next|pinned]`: show or set how the local copy updates. */
+function cmdUpdatePolicy(io: SetupIO, value: string | undefined) {
+  const root = installRoot();
+  const p = readPointer(root);
+  if (!p) throw new SetupError(`There is no local copy yet. Create it with: ${setupCommand()} clients add`, 1);
+  if (!value) {
+    io.out(`Local copy: ${p.version}${p.previous ? ` (previous ${p.previous} kept)` : ''} in ${root}`);
+    io.out(`Updates: ${describePolicy(p.policy)} (${p.policySource === 'update-policy' ? 'set with update-policy' : p.policySource === 'command' ? 'from the command setup was run with' : 'the default for this version'}).`);
+    io.out(`Change with: ${setupCommand()} update-policy latest|next|pinned`);
+    return;
+  }
+  const v = value.toLowerCase();
+  if (!['latest', 'next', 'pinned'].includes(v)) throw new SetupError('update-policy takes latest (releases), next (betas) or pinned (stay on the installed version).', 2);
+  const policy: UpdatePolicy = v === 'pinned' ? { channel: 'pinned', version: p.version } : { channel: v as UpdateChannel };
+  // A changed channel is checked at the next start, not in 24 h.
+  writePointer(root, { ...p, policy, policySource: 'update-policy', checkedAt: undefined });
+  io.out(`Updates: ${describePolicy(policy)}. ${policy.channel === 'pinned' ? 'Nothing will change by itself.' : 'The next start of the server checks for a newer version and installs it for the start after.'}`);
+}
+
 async function cmdClients(io: SetupIO, sub: string | undefined, ids: string[], flags: Flags) {
-  const ctx = io.clients ?? defaultClientContext();
+  const base0 = io.clients ?? defaultClientContext();
+  const base = sub === 'add' ? await prepareManagedInstall(io, base0, flags) : base0;
+  const ctx: ClientContext = flags.pin ? Object.assign(Object.create(base) as ClientContext, { pin: true }) : base;
+  if (flags.pin && sub !== 'add') throw new SetupError('--pin applies to "clients add" only.', 2);
   if (sub === undefined || sub === 'list') {
     if (ids.length) throw new SetupError(`Unexpected argument: ${ids[0]}`, 2);
     cmdClientsList(io, ctx);
@@ -1395,7 +1761,10 @@ export async function runSetupCli(argv: string[], io: SetupIO = terminalIO()): P
           default: { type: 'boolean' },
           'skip-check': { type: 'boolean' },
           config: { type: 'string' },
+          pin: { type: 'boolean' },
           offline: { type: 'boolean' },
+          migrate: { type: 'boolean' },
+          'data-dir': { type: 'string' },
           yes: { type: 'boolean', short: 'y' },
           help: { type: 'boolean', short: 'h' },
         },
@@ -1415,6 +1784,10 @@ export async function runSetupCli(argv: string[], io: SetupIO = terminalIO()): P
     }
     if (command === 'options' || command === 'option') {
       cmdOptions(io, name, extra);
+      return 0;
+    }
+    if (command === 'app-login' || command === 'app-logins') {
+      await cmdAppLogin(io, name, extra, flags);
       return 0;
     }
     if (extra.length > 0) throw new SetupError(`Unexpected argument: ${extra[0]}\n\n${USAGE}`, 2);
@@ -1446,7 +1819,11 @@ export async function runSetupCli(argv: string[], io: SetupIO = terminalIO()): P
         await cmdTest(io, name);
         break;
       case 'doctor':
+        if (flags.migrate) { await cmdMigrate(io, flags); break; }
         if (!(await cmdDoctor(io, flags))) return 1;
+        break;
+      case 'migrate':
+        await cmdMigrate(io, flags);
         break;
       case 'path':
         cmdPath(io);
@@ -1456,6 +1833,12 @@ export async function runSetupCli(argv: string[], io: SetupIO = terminalIO()): P
         break;
       case 'reset':
         await cmdReset(io, flags);
+        break;
+      case 'cleanup':
+        await cmdCleanup(io, flags);
+        break;
+      case 'update-policy':
+        cmdUpdatePolicy(io, name);
         break;
       default:
         throw new SetupError(`Unknown command: ${command}\n\n${USAGE}`, 2);

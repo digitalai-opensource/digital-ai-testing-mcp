@@ -1,7 +1,7 @@
 /**
  * Line selection for get_test_log — pure, so it is unit-tested without an attachment ZIP.
- * Appium log lines are long (capability JSON), so a line count alone is a poor size bound: 400 lines measured
- * ~80k characters live. `contains` narrows to matching lines plus context; `maxChars` is the hard ceiling and keeps
+ * Appium log lines are long (capability JSON), so a line count alone is a poor size bound: 400 lines can be
+ * ~80k characters. `contains` narrows to matching lines plus context; `maxChars` is the hard ceiling and keeps
  * the END of the selection (where the failure usually is).
  */
 
@@ -34,6 +34,8 @@ export interface LogView {
 
 export function selectLogLines(content: string, opts: LogViewOptions): LogView {
   const lines = content.split('\n');
+  // A log that ends with a newline is not one line longer: the empty piece after it is not a line.
+  if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
   const maxChars = opts.maxChars ?? DEFAULT_LOG_MAX_CHARS;
 
   // Each entry is a line index, or -1 for a "--" separator between non-adjacent match groups.

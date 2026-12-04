@@ -12,7 +12,7 @@ FROM node:26-alpine AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
 # The server's filesystem is the container's, not the caller's machine. Stated explicitly so the image does not
-# depend on the code's default (which may become `local` for npm installs). `docker run -e` / `--env-file` still
+# depend on container detection. `docker run -e` / `--env-file` still
 # override it.
 ENV MCP_DEPLOYMENT_MODE=docker
 COPY package*.json ./

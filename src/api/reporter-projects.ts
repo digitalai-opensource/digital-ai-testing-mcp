@@ -16,8 +16,8 @@ export async function getReporterProjects(): Promise<ReporterProject[]> {
 }
 
 /**
- * The reporter's answer for a project name it does not have is a 500 with a Java NullPointerException text
- * ("Cannot invoke …Project.getName() because project is null", for a cloud project that never
+ * The reporter's answer for a project name it does not have is an error whose text names
+ * "Project.getName() because project is null" (for a cloud project that never
  * produced a report and for a made-up name). Returns the message to show instead, or null for any other error.
  */
 export function explainUnknownReporterProject(message: string, projectName?: string): string | null {
@@ -30,8 +30,8 @@ export function explainUnknownReporterProject(message: string, projectName?: str
 /** Shared parameter text for every reporter tool's projectId. */
 export const REPORTER_PROJECT_ID_DESC =
   'REPORTER project ID — the project_id on a report record, or the id from get_reporter_project_storage. It is NOT the ' +
-  'cloud project ID that get_server_info / check_connectivity / list_projects show (the two differ: the Default project ' +
-  'was 2 there and 1 in the reporter). Resolved to the project name before the call; prefer projectName.';
+  'cloud project ID that get_server_info / check_connectivity / list_projects show (the two usually differ). ' +
+  'Resolved to the project name before the call; prefer projectName.';
 
 const nameCache = new Map<string, { at: number; names: Map<number, string> }>();
 /** In-flight lookups per credential, so parallel reporter calls on a cold cache share one /reporter/api/projects fetch. */
@@ -43,7 +43,7 @@ const CACHE_MS = 10 * 60_000;
  * filters inside the current reporter context (a project_id filter from the Default context gave
  * 0 records, while projectName returned that project's records). So a reporter projectId is mapped to its name through
  * /reporter/api/projects. projectName wins when both are given. Throws when the id cannot be resolved — silently
- * ignoring it (the old behaviour) answered for the wrong project.
+ * ignoring it would answer for the wrong project.
  */
 export async function resolveReporterProjectName(projectId?: number, projectName?: string): Promise<string | undefined> {
   if (projectName || projectId === undefined) return projectName;

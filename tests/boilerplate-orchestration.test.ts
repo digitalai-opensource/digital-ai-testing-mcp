@@ -26,7 +26,21 @@ vi.mock('../src/api/users.js', () => ({
   },
 }));
 
-import { registerBoilerplateTools } from '../src/tools/boilerplate-tools.js';
+// The app repository: unreadable by default (a lookup that fails changes nothing), so the template sweeps below see the
+// classic output. Cases that need records set `repo.apps` / `repo.info`.
+const repo = vi.hoisted(() => ({
+  apps: undefined as Array<Record<string, unknown>> | undefined,
+  info: undefined as Record<string, unknown> | undefined,
+  infoError: 'Digital.ai API Error [403]: The application does not exist',
+}));
+vi.mock('../src/api/applications.js', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  getApplications: async () => { if (!repo.apps) throw new Error('getApplications failed: simulated network error'); return repo.apps; },
+  getApplicationInfo: async () => { if (!repo.info) throw new Error(`getApplicationInfo failed: ${repo.infoError}`); return repo.info; },
+}));
+
+import { registerBoilerplateTools, detectFabricationIssues } from '../src/tools/boilerplate-tools.js';
+import { setAccessLevelOverrideForTests } from '../src/utils/access-level.js';
 import { resetClient } from '../src/api/client.js';
 
 interface ToolResult { content: Array<{ type: string; text?: string }>; isError?: boolean }
@@ -68,7 +82,12 @@ afterAll(async () => {
 async function call(name: string, args: Record<string, unknown>): Promise<ToolResult> {
   return (await client.callTool({ name, arguments: args })) as unknown as ToolResult;
 }
-async function gen(args: Record<string, unknown>): Promise<{ json: Gen; human: string; res: ToolResult }> {
+// Most cases here check the template structure through the ExperiBank demo (its steps are real): the demo has to be
+// asked for since 2.6.0. A call that names an app, or says demo: false, gets the customer form.
+const withDemo = (args: Record<string, unknown>) =>
+  args.demo !== undefined || args.appId !== undefined || args.packageName || args.bundleIdentifier ? args : { ...args, demo: true };
+async function gen(rawArgs: Record<string, unknown>): Promise<{ json: Gen; human: string; res: ToolResult }> {
+  const args = withDemo(rawArgs);
   const res = await call('get_test_boilerplate', { ...args, outputFormat: 'json' });
   const text = res.content.map((c) => c.text ?? '').join('');
   const json = JSON.parse(text) as Gen;
@@ -246,9 +265,9 @@ describe('get_test_boilerplate — automotiveProjection (Android Auto / CarPlay)
 });
 
 describe('get_test_boilerplate — reportStatus (report the real outcome)', () => {
-  // A session with no WebDriver errors is reported Passed even when the test failed on its own
-  // assertion; with the wrapper the report is Failed with the assertion message as the cause (Grid and Appium Server).
-  // The Grid runs 0-argument seetest commands in the inline form ("seetest:client.stopStepsGroup()") — verified 2026-10-19.
+  // The report status reflects the session unless the test writes its own; with the wrapper a failed assertion makes
+  // the report Failed with the assertion message as the cause (Grid and Appium Server).
+  // The Grid runs 0-argument seetest commands in the inline form ("seetest:client.stopStepsGroup()").
   const test = (g: Gen) => g.files.find((f) => /\.(java|py)$|Native\.js$/.test(f.filename) && !/conf/.test(f.filename))!.content;
 
   it('Appium Server: every language wraps the steps in a steps group and sets Passed/Failed', async () => {
@@ -260,7 +279,7 @@ describe('get_test_boilerplate — reportStatus (report the real outcome)', () =
         assert.match(t, /seetest:client\.stopStepsGroup/, `${platform}/${language}: group stop`);
         assert.match(t, /seetest:client\.setReportStatus['"], ['"]Passed/, `${platform}/${language}: Passed`);
         assert.match(t, /seetest:client\.setReportStatus['"], (?:skipped \? 'Skipped' : )?['"]Failed/, `${platform}/${language}: Failed`);
-        // A skipped test reports Skipped (the platform accepts it), not Failed.
+        // A skipped test reports Skipped, not Failed.
         const skipRe = {
           'java-junit5': /catch \(org\.opentest4j\.TestAbortedException e\) \{\n.*setReportStatus", "Skipped"/,
           'java-testng': /catch \(org\.testng\.SkipException e\) \{\n.*setReportStatus", "Skipped"/,
@@ -382,7 +401,7 @@ describe('get_test_boilerplate — appiumVersion and reportKeys', () => {
 });
 
 describe('get_test_boilerplate — appReset, deviceLanguage, autoAcceptAlerts, platformOptions', () => {
-  // Appium Server: app: cloud:… reinstalls the app at every session start; package-only +
+  // (Appium Server): app: cloud:… reinstalls the app at every session start; package-only +
   // noReset launches the installed app; appium:language/locale localise the iOS app (Android: whole device, persists);
   // autoAcceptAlerts accepted a Safari JS alert on its own.
   const test = (g: Gen) => g.files.map((f) => f.content).join('\n');
@@ -405,7 +424,7 @@ describe('get_test_boilerplate — appReset, deviceLanguage, autoAcceptAlerts, p
   });
 
   it('deviceCategory FOLDABLE (26.10) reaches the device query and keeps the region suffix', async () => {
-    // A foldable reports deviceCategory FOLDABLE and is NOT matched by @category='PHONE'.
+    // a foldable reports deviceCategory FOLDABLE and is NOT matched by @category='PHONE'.
     account.isAppiumOss = true; account.fail = false;
     for (const language of LANGS) {
       const t = test((await gen({ platform: 'android', language, deviceCategory: 'FOLDABLE', region: 'UK1', orchestration: 'off' })).json);
@@ -502,7 +521,7 @@ describe('get_web_test_boilerplate — file naming', () => {
 });
 
 describe('get_test_boilerplate — Robot Framework (Appium Server only)', () => {
-  // With robotframework 7.5 + AppiumLibrary 3.2.1, Android and iOS demo suites passed; a suite with
+  // (robotframework 7.5 + AppiumLibrary 3.2.1): Android and iOS demo suites passed; a suite with
   // a failing step reported Failed with Robot's message as the cause; report keys / newSessionWaitTimeout were honoured.
   const suite = (g: Gen) => g.files.find((f) => f.filename.endsWith('.robot'))!.content;
 
@@ -569,6 +588,52 @@ describe('generated demo tests pass their own validator with no warnings (releas
             assert.equal(j.verdict, 'pass', f.filename);
             const warn = j.issues.filter((i) => i.severity === 'warn');
             assert.equal(warn.length, 0, `${f.filename}: ${warn.map((w) => `${w.label}: ${w.detail}`).join(' | ')}`);
+          }
+        });
+      }
+    }
+  }
+});
+
+describe('no ExperiBank code in any output the user did not ask the demo for', () => {
+  // ExperiBank is the sample app every environment starts with: its code is delivered ONLY when the user asks to build
+  // against it. Every template, mode, platform, layout and app form is swept here, so a template change that lets a demo
+  // id, activity, credential or test name leak into a customer project fails CI.
+  const DEMO_TEXT = /experibank|LoginActivity|usernameTextField|passwordTextField|makePayment|Switzerland|quickStart\w*Demo|Quick Start \w+ Native Demo|["']company["']/i;
+  const forms = (platform: 'android' | 'ios') => platform === 'android'
+    ? [{}, { packageName: 'com.acme.shop', mainActivity: '.MainActivity' }, { packageName: 'com.acme.shop' }]
+    : [{}, { bundleIdentifier: 'com.acme.shop' }];
+  for (const isAppiumOss of [true, false]) {
+    for (const platform of ['android', 'ios'] as const) {
+      for (const language of ['python', 'java-junit5', 'java-testng', 'nodejs', 'robot'] as const) {
+        if (language === 'robot' && !isAppiumOss) continue;
+        it(`${isAppiumOss ? 'Appium Server' : 'Appium Grid'} ${platform} ${language}`, async () => {
+          account.isAppiumOss = isAppiumOss; account.fail = false;
+          for (const app of forms(platform)) {
+            for (const structure of ['flat', 'page-objects'] as const) {
+              const g = (await gen({ platform, language, structure, orchestration: 'off', demo: false, ...app })).json as Gen & { appUnderTest: { kind: string }; runnable: boolean };
+              assert.equal(g.runnable, false);
+              assert.equal(g.appUnderTest.kind, Object.keys(app).length ? 'customer' : 'unspecified');
+              for (const f of g.files) {
+                const m = f.content.match(DEMO_TEXT);
+                assert.equal(m, null, `${JSON.stringify(app)} ${structure} ${f.filename}: "${m?.[0]}"`);
+              }
+              const all = g.files.map((f) => f.content).join(String.fromCharCode(10));
+              if ('packageName' in app) assert.ok(all.includes('com.acme.shop'), 'the customer package is in the capabilities');
+              if ('bundleIdentifier' in app) assert.ok(all.includes('com.acme.shop'), 'the customer bundle id is in the capabilities');
+              if (Object.keys(app).length === 0) assert.match(all, /<your (app package|bundle id) from get_application_info>/);
+              if ('packageName' in app && !('mainActivity' in app)) assert.match(all, /<your main activity from get_application_info>/);
+              assert.match(all, /PLACEHOLDER TEST BODY/);
+              // The example lines are copied by agents: every quote they open is closed (Python By.ID once had none).
+              for (const line of all.split(String.fromCharCode(10)).filter((l) => /Example shape only|^\s*(#|\/\/)\s{3}\S/.test(l) && /<[^>]+>/.test(l))) {
+                assert.equal((line.match(/"/g) ?? []).length % 2, 0, `unbalanced quotes in an example line: ${line.trim()}`);
+              }
+              if (language === 'robot') assert.doesNotMatch(all, /goes through the find\(\) helper/, 'Robot has keywords, not find()');
+              // The scaffold carries its intent lines (flat and page objects alike), so the server's own check does not say they are missing.
+              for (const f of g.files.filter((x) => /PLACEHOLDER TEST BODY/.test(x.content))) {
+                assert.ok(!detectFabricationIssues(f.content).some((i) => i.label === 'test intent missing'), `${structure} ${f.filename}: test intent missing`);
+              }
+            }
           }
         });
       }
@@ -657,7 +722,30 @@ describe('get_test_boilerplate — structure: "page-objects" (release 4)', () =>
     assert.equal(b.files[0].verdict, 'pass');
     const none = await call('validate_test_script', {});
     assert.equal(none.isError, true);
-    assert.match(none.content.map((c) => c.text ?? '').join(''), /pass scriptContent \(one file\) or files/);
+    assert.match(none.content.map((c) => c.text ?? '').join(''), /pass paths \(saved files\), scriptContent \(one file\) or files/);
+  });
+
+  it('validate_test_script reads saved files by path', async () => {
+    const saved = process.env.MCP_DEPLOYMENT_MODE;
+    const dir = mkdtempSync(join(tmpdir(), 'dai-validate-'));
+    try {
+      process.env.MCP_DEPLOYMENT_MODE = 'local';
+      writeFileSync(join(dir, 'ok.js'), 'const x = 1;');
+      writeFileSync(join(dir, 'bad.js'), 'await $("<resource-id from get_element_tree>").click();');
+      const res = await call('validate_test_script', { paths: [join(dir, 'ok.js'), join(dir, 'bad.js')], outputFormat: 'json' });
+      assert.equal(res.isError, true);
+      const v = JSON.parse(res.content.map((c) => c.text ?? '').join(''));
+      assert.equal(v.fileCount, 2);
+      assert.deepEqual(v.failedFiles, [join(dir, 'bad.js')]);
+      const missing = await call('validate_test_script', { paths: [join(dir, 'nope.js')] });
+      assert.match(missing.content.map((c) => c.text ?? '').join(''), /does not exist/);
+      process.env.MCP_DEPLOYMENT_MODE = 'docker';
+      const docker = await call('validate_test_script', { paths: [join(dir, 'ok.js')] });
+      assert.match(docker.content.map((c) => c.text ?? '').join(''), /paths needs the server on this machine/);
+    } finally {
+      if (saved === undefined) delete process.env.MCP_DEPLOYMENT_MODE; else process.env.MCP_DEPLOYMENT_MODE = saved;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('Node (both modes): screenobjects folder + spec requiring LoginScreen', async () => {
@@ -702,7 +790,7 @@ describe('get_test_boilerplate — structure: "page-objects" (release 4)', () =>
   });
 });
 
-describe('get_web_test_boilerplate — fixes found running the templates live (2026-10-16)', () => {
+describe('get_web_test_boilerplate — fixes found running the templates live', () => {
   const webGen = async (args: Record<string, unknown>) => {
     const res = await call('get_web_test_boilerplate', { testName: 'Checkout', outputFormat: 'json', ...args });
     return { res, json: JSON.parse(res.content.map((c) => c.text ?? '').join('')) as { files: Array<{ filename: string; content: string }> } };
@@ -726,7 +814,7 @@ describe('get_web_test_boilerplate — fixes found running the templates live (2
   });
 
   it('nodejs: wdio 9 with classic WebDriver — under BiDi the report status never reaches the cloud', async () => {
-    // On cloud Chrome 157 with a deliberately failing test: wdio 8 → report Failed; wdio 9
+    // on cloud Chrome 157 with a deliberately failing test: wdio 8 → report Failed; wdio 9
     // without the flag → seetest:client.* ran as page JS ("client is not defined") and the report said Passed;
     // wdio 9 + wdio:enforceWebDriverClassic → Failed.
     const { json } = await webGen({ language: 'nodejs' });
@@ -738,7 +826,7 @@ describe('get_web_test_boilerplate — fixes found running the templates live (2
     }
   });
 
-  it('playwright: SELENIUM_REMOTE_URL route (@playwright/test 1.65.0), Chrome/Edge only, guarded placeholder', async () => {
+  it('playwright: SELENIUM_REMOTE_URL route, Chrome/Edge only, guarded placeholder', async () => {
     const { json } = await webGen({ language: 'playwright' });
     const names = json.files.map((f) => f.filename);
     assert.deepEqual(names, ['playwright.config.js', 'tests/Checkout.spec.js', 'package.json', '.env.example']);
@@ -752,7 +840,7 @@ describe('get_web_test_boilerplate — fixes found running the templates live (2
     assert.match(json.files[1].content, /throw new Error\('Replace this placeholder/);
     assert.match(json.files[1].content, /await page\.goto\(/);
     assert.equal(JSON.parse(json.files[2].content).devDependencies['@playwright/test'], '1.65.0');
-    assert.match(JSON.stringify((json as unknown as { guidance: string[] }).guidance), /shows Passed even when a test failed/);
+    assert.match(JSON.stringify((json as unknown as { guidance: string[] }).guidance), /one record per browser session/);
     const r = await call('get_web_test_boilerplate', { language: 'playwright', targetBrowser: 'firefox' });
     assert.equal(r.isError, true);
     assert.match(r.content[0].text ?? '', /chrome or MicrosoftEdge only[\s\S]*execute_playwright_run/);
@@ -816,7 +904,7 @@ describe('get_web_test_boilerplate — fixes found running the templates live (2
 });
 
 describe('get_test_boilerplate — NodeJS spec path matches wdio.conf.js', () => {
-  // Regression (live run 2026-10-16): the spec was returned as a bare "AndroidNative.js"; saved at the project root,
+  // Regression: the spec was returned as a bare "AndroidNative.js"; saved at the project root,
   // WebdriverIO found "0 spec files" and ran nothing, without an error.
   it('every platform × server mode returns the spec at the path its config loads', async () => {
     for (const oss of [true, false]) {
@@ -832,7 +920,7 @@ describe('get_test_boilerplate — NodeJS spec path matches wdio.conf.js', () =>
   });
 });
 
-describe('Node setup steps follow the emitted files (intake 2026-10-19)', () => {
+describe('Node setup steps follow the emitted files', () => {
   for (const structure of ['flat', 'page-objects'] as const) {
     it(`${structure}: every folder of every file is created and listed`, async () => {
       account.isAppiumOss = true; account.fail = false;
@@ -848,7 +936,7 @@ describe('Node setup steps follow the emitted files (intake 2026-10-19)', () => 
   }
 });
 
-describe('web templates wait explicitly and compile on TestNG (intake 2026-10-19)', () => {
+describe('web templates wait explicitly and compile on TestNG', () => {
   const webGen2 = async (language: string) => {
     const res = await call('get_web_test_boilerplate', { testName: 'Checkout', outputFormat: 'json', language });
     return JSON.parse(res.content.map((c) => c.text ?? '').join('')) as { files: Array<{ filename: string; content: string }> };
@@ -868,7 +956,7 @@ describe('web templates wait explicitly and compile on TestNG (intake 2026-10-19
   }
 });
 
-describe('no generated file carries the access key (credential handling, user decision 2026-11-12)', () => {
+describe('no generated file carries the access key', () => {
   const KEY = /aut_1_harness_key/;
   const READS_ENV = /DIGITAL_AI_ACCESS_KEY/;
 
@@ -906,7 +994,7 @@ describe('no generated file carries the access key (credential handling, user de
   });
 });
 
-describe('Python setup note names the test file (pytest only collects test_*.py on its own — live 2026-11-12)', () => {
+describe('Python setup note names the test file', () => {
   it('both server modes and platforms', async () => {
     for (const oss of [true, false]) {
       account.isAppiumOss = oss; account.fail = false;
@@ -967,7 +1055,7 @@ describe('playwright config switches between the Selenium agent and Playwright b
   });
 });
 
-describe('template client pins and driver names (best-practice review, 2026-11-12)', () => {
+describe('template client pins and driver names', () => {
   it('Appium Server: Python pins Appium-Python-Client ~=6.0 with typed options; every language names the driver', async () => {
     account.isAppiumOss = true; account.fail = false;
     for (const platform of ['android', 'ios']) {
@@ -1009,5 +1097,129 @@ describe('Node Appium Server placeholder shows the wdio 9 swipe with scrollableE
     account.isAppiumOss = false;
     const g = (await gen({ platform: 'android', language: 'nodejs', packageName: 'com.example.app', confirmSelectorsVerified: true })).json.files.map((f) => f.content).join('\n');
     assert.doesNotMatch(g, /driver\.swipe/, 'wdio 7 on the Grid has no driver.swipe');
+  });
+});
+
+describe('get_test_boilerplate: the app under test (repository build, installed app, OS version)', () => {
+  const all = (g: Gen) => g.files.map((f) => f.content).join('\n');
+  const notes = (g: Gen) => String((g as unknown as { capabilityNotes?: string[] }).capabilityNotes);
+  const LANGS = ['java-junit5', 'java-testng', 'python', 'nodejs', 'robot'];
+  const record = (platform: string, extra: Record<string, unknown> = {}) => ({
+    id: 4711, name: 'Shop', applicationName: 'Shop', osType: platform === 'android' ? 'ANDROID' : 'IOS',
+    ...(platform === 'android' ? { packageName: 'com.acme.shop', mainActivity: '.MainActivity' } : { bundleIdentifier: 'com.acme.shop' }),
+    version: '2.1', releaseVersion: '2.1', buildVersion: '57', fileType: 'apk', createdAt: 1, projectsInfo: [{ id: 1, name: 'Harness' }], ...extra,
+  });
+  const reset = () => { repo.apps = undefined; repo.info = undefined; repo.infoError = 'Digital.ai API Error [403]: The application does not exist'; setAccessLevelOverrideForTests(null); };
+
+  it('appId pins the build (digitalai:appReleaseVersion / appBuildVersion) in every language and both server modes', async () => {
+    for (const oss of [true, false]) {
+      account.isAppiumOss = oss; account.fail = false;
+      for (const platform of ['android', 'ios']) {
+        repo.info = record(platform);
+        for (const language of oss ? LANGS : LANGS.filter((l) => l !== 'robot')) {
+          const { json } = await gen({ platform, language, appId: 4711, orchestration: 'off' });
+          const t = all(json);
+          assert.match(t, /digitalai:appReleaseVersion['"]?(?:, |\] = |: |=)['"]?2\.1/, `${oss ? 'server' : 'grid'} ${platform}/${language}`);
+          assert.match(t, /digitalai:appBuildVersion['"]?(?:, |\] = |: |=)['"]?57/, `${oss ? 'server' : 'grid'} ${platform}/${language}`);
+          assert.match(notes(json), /Build pinned/);
+        }
+      }
+    }
+    reset();
+  });
+
+  it('a package or bundle id the project repository lacks gets the installed-app form: no app capability, noReset, no placeholder activity', async () => {
+    account.isAppiumOss = true; account.fail = false;
+    repo.apps = [];
+    for (const language of LANGS) {
+      const { json, human } = await gen({ platform: 'android', language, packageName: 'com.acme.uat', orchestration: 'off' });
+      const t = all(json);
+      assert.doesNotMatch(t, /cloud:com\.acme\.uat/, language);
+      assert.doesNotMatch(t, /<your main activity/, `${language}: no placeholder activity (Appium starts the default one)`);
+      assert.doesNotMatch(t, /appActivity|AppActivity|APP_ACTIVITY/, language);
+      assert.match(t, /appPackage|AppPackage|APP_PACKAGE/, language);
+      assert.match(t, /appium:noReset['"]?(?:, |\] = |: |=)(?:true|True|\$\{True\})/, language);
+      assert.match(notes(json), /not in the repository of project "Harness".*ALREADY ON THE PHONE.*upload the build/);
+      assert.match(human, /launches the copy already on the phone/);
+    }
+    // iOS: bundle id only.
+    const ios = all((await gen({ platform: 'ios', language: 'python', bundleIdentifier: 'com.acme.uat', orchestration: 'off' })).json);
+    assert.doesNotMatch(ios, /cloud:com\.acme\.uat/);
+    assert.match(ios, /bundleId/);
+    // A known activity is kept; a build in another project is named.
+    repo.apps = [record('android', { packageName: 'com.acme.uat', projectsInfo: [{ id: 9, name: 'Other Team' }] })];
+    const g = await gen({ platform: 'android', language: 'python', packageName: 'com.acme.uat', mainActivity: '.Start', orchestration: 'off' });
+    assert.match(all(g.json), /appActivity', '\.Start'/);
+    assert.match(notes(g.json), /A build of it is in "Other Team": ASK THE USER/);
+    // The Appium Grid needs the activity: the placeholder stays (the scaffold is flagged until it is filled).
+    account.isAppiumOss = false;
+    repo.apps = [];
+    const grid = await gen({ platform: 'android', language: 'python', packageName: 'com.acme.uat', orchestration: 'off' });
+    assert.doesNotMatch(all(grid.json), /cloud:com\.acme\.uat/);
+    assert.match(all(grid.json), /<your main activity/);
+    assert.match(notes(grid.json), /Appium Grid needs the activity/);
+    reset();
+  });
+
+  it('a package the project repository holds keeps the install form, with the activity from the record', async () => {
+    account.isAppiumOss = true; account.fail = false;
+    repo.apps = [record('android')];
+    const t = all((await gen({ platform: 'android', language: 'python', packageName: 'com.acme.shop', orchestration: 'off' })).json);
+    assert.match(t, /cloud:com\.acme\.shop\/\.MainActivity/);
+    assert.doesNotMatch(t, /noReset/);
+    // A project-role key gets records with an empty project list (its list is already its own project's): still the install form.
+    repo.apps = [record('android', { projectsInfo: [] })];
+    const role = all((await gen({ platform: 'android', language: 'python', packageName: 'com.acme.shop', orchestration: 'off' })).json);
+    assert.match(role, /cloud:com\.acme\.shop\/\.MainActivity/);
+    assert.doesNotMatch(role, /noReset/);
+    reset();
+  });
+
+  it('osVersion pins the deviceQuery to that major version in every language', async () => {
+    account.isAppiumOss = true; account.fail = false;
+    for (const language of LANGS) {
+      const { json } = await gen({ platform: 'android', language, osVersion: '15', region: 'US2', orchestration: 'off' });
+      assert.match(all(json), /@category='PHONE' and @version>='15\.0' and @version<'16\.0' and @region='US2'/, language);
+    }
+    const ios = (await gen({ platform: 'ios', language: 'nodejs', osVersion: '17.3.1', orchestration: 'off' })).json;
+    assert.match(all(ios), /@version>='17\.0' and @version<'18\.0'/);
+    assert.match(String((ios as unknown as { osVersionNote?: string }).osVersionNote), /pinned to OS iOS 17/);
+  });
+
+  it('a build the key cannot read is "not found in this project", never called deleted for a project key', async () => {
+    account.isAppiumOss = true; account.fail = false;
+    setAccessLevelOverrideForTests('project-user');
+    const res = await call('get_test_boilerplate', { platform: 'android', language: 'python', appId: 999 });
+    assert.equal(res.isError, true);
+    const text = res.content.map((c) => c.text ?? '').join('');
+    assert.match(text, /not found in this project \(it may be deleted or assigned to another project\): list_applications shows this project's builds/);
+    assert.doesNotMatch(text, /no longer in the repository/);
+    // A Cloud Admin key sees every project's builds: there it is gone.
+    setAccessLevelOverrideForTests('cloud-admin');
+    const admin = (await call('get_test_boilerplate', { platform: 'android', language: 'python', appId: 999 })).content.map((c) => c.text ?? '').join('');
+    assert.match(admin, /is not in the repository \(deleted, or the id is wrong\)/);
+    reset();
+  });
+});
+
+describe('validate_test_script: advice for the kind of script', () => {
+  const run = async (args: Record<string, unknown>) => {
+    const res = await call('validate_test_script', { ...args, outputFormat: 'json' });
+    return JSON.parse(res.content.map((c) => c.text ?? '').join('')) as { verdict: string; guidance: string };
+  };
+
+  it('a web script gets the browser inspection tools; credentials come from the environment, never the chat', async () => {
+    const spec = "import { test, expect } from '@playwright/test';\ntest('login', async ({ page }) => {\n  await page.goto('[Enter target URL here]');\n  await page.fill('<selector>', 'x');\n});\n";
+    const web = await run({ scriptContent: spec });
+    assert.equal(web.verdict, 'fail');
+    assert.match(web.guidance, /start_browser_inspection_session -> get_page_dom \/ find_web_elements/);
+    assert.doesNotMatch(web.guidance, /start_inspection_session|get_element_tree|open_mobile_studio/);
+    assert.match(web.guidance, /environment variables.*setup app-login.*Never ask for a password in the chat/);
+    assert.doesNotMatch(web.guidance, /real credentials from the user/);
+    const many = await run({ files: [{ fileName: 'login.spec.ts', content: spec }] });
+    assert.match(many.guidance, /start_browser_inspection_session/);
+    const mobile = await run({ scriptContent: "caps = {'appPackage': 'com.acme.app'}\ndriver.find_element(AppiumBy.ID, '<resource-id>').click()\n" });
+    assert.match(mobile.guidance, /start_inspection_session -> get_element_tree/);
+    assert.doesNotMatch(mobile.guidance, /real credentials from the user/);
   });
 });

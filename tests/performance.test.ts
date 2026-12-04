@@ -132,7 +132,7 @@ describe('buildComparison', () => {
     const si = cmp.metrics[0];
     assert.equal(cmp.sideA.n, 3);
     assert.equal(cmp.sideB.n, 3);
-    // Speed Index is a composite score, not a duration — its unit is "SI", never "ms" (v42).
+    // Speed Index is a composite score, not a duration — its unit is "SI", never "ms".
     assert.equal(si.unit, 'SI');
     assert.ok(si.deltaTrimmedMean != null && si.deltaTrimmedMean > 190 && si.deltaTrimmedMean < 210);
     assert.ok(si.percentChangeTrimmedMean != null && si.percentChangeTrimmedMean > 18);

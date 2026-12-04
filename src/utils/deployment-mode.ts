@@ -28,8 +28,8 @@ export function runningInContainer(): boolean {
  *   published image sets this explicitly (Dockerfile).
  * 'http' — reserved for a future HTTP-transport distribution; not yet implemented. Falls back to the cautious
  *   'docker' framing until it is.
- * Unset or empty → 'docker' inside a container, else 'local' (since 2.4.0; before, unset always meant 'docker', so
- *   every npm configuration had to set 'local'). An UNRECOGNIZED value (a typo) stays 'docker', the cautious framing.
+ * Unset or empty → 'docker' inside a container, else 'local'.
+ *   An UNRECOGNIZED value (a typo) stays 'docker', the cautious framing.
  *
  * Reads process.env directly rather than caching — deployment mode doesn't change within a real process's lifetime,
  * so there's no hot-path cost to worry about, and staying uncached keeps this trivially testable under both modes in

@@ -1,56 +1,81 @@
 /**
- * Debug mode (MCP_DEBUG_MODE=true) — remediation capture for ongoing improvement of the MCP.
+ * Feedback reporting (MCP_FEEDBACK_REPORTING=true) — remediation capture for ongoing improvement of the MCP.
  *
- * Off by default, and off means no behaviour change: nothing is logged or nudged, and record_remediation_note (always
- * listed) records nothing. set_debug_mode switches it on or off for the running process only; a restart goes back to
- * MCP_DEBUG_MODE.
+ * Off by default, and off means no behaviour change: nothing is logged or nudged, and record_feedback_note (always
+ * listed) records nothing. set_feedback_reporting switches it on or off for the running process only; a restart goes back to
+ * MCP_FEEDBACK_REPORTING.
  * On, three things work together:
  *  1. A server-side EVENT LOG of what the MCP observes itself — every tool call with timing, response size (a token
  *     proxy), outcome (ok / error / guard), and "retried after an error or guard" signals. The agent can't under-report
- *     these. Written to <project>/remediation/<session>.events.jsonl when the server runs on the user's machine
+ *     these. Written to <project>/mcp-feedback/<session>.events.jsonl when the server runs on the user's machine
  *     (MCP_DEPLOYMENT_MODE=local); kept in memory under Docker, where the server's filesystem is the container's.
- *  2. record_remediation_note — a structured tool the agent calls for what only it can know (user corrections, giving
- *     up, a better path, unclear guidance). Local: appended to <project>/remediation/<session>.md. Docker: the note
- *     text is returned for the agent to save in remediation/ of the project it is working in.
+ *  2. record_feedback_note — a structured tool the agent calls for what only it can know (user corrections, giving
+ *     up, a better path, unclear guidance). Local: appended to <project>/mcp-feedback/<session>.md. Docker: the note
+ *     text is returned for the agent to save in mcp-feedback/ of the project it is working in.
  * <project> = the CLIENT's project (the folder the agent works in), so notes sit next to the app/tests they are about:
- * MCP_REMEDIATION_DIR → the client's workspace roots (MCP roots/list) → ./remediation in the folder the server was
+ * MCP_FEEDBACK_DIR → the client's workspace roots (MCP roots/list) → ./mcp-feedback in the folder the server was
  * started in, if that looks like a project → nowhere (in memory, notes returned — as under Docker). Never the home
  * folder, a drive root or a system folder. The folder gets its own ".gitignore" containing "*" so it never ends up in the
- * customer's repo. Files carry the machine and user so batches from several machines can be merged and attributed.
+ * customer's repo. Files carry the machine and user name so notes from different machines can be told apart.
  *  3. NUDGES — one line placed FIRST in an error or guard response (a `_debugMode` field in JSON, else a leading text
  *     item), prompting a note at the moment it matters.
  * Everything written or returned is redacted (keys, JWTs, emails, signed-URL parameters).
  */
-import { appendFileSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'fs';
 import { homedir, hostname, userInfo } from 'os';
 import { join } from 'path';
 import { fileURLToPath } from 'url';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { getDeploymentMode } from './deployment-mode.js';
+import { dataDir } from './data-dir.js';
+import { isStoreEnabled, storeDir } from './credential-store.js';
+import { isMountedFolder } from './map-storage.js';
 
-/** The configured value: MCP_DEBUG_MODE, read live (like getDeploymentMode) so tests can flip it; "true"/"1"/"yes", case-insensitive. */
+/**
+ * The folder that holds the notes and event logs: `feedback/<project>/` in the server's data folder (MCP_DATA_DIR, else
+ * the settings folder beside the credential store), one subfolder per project so notes from a client with no project
+ * folder (Claude Desktop) are kept too. Without either (the credential store switched off and no MCP_DATA_DIR) it is
+ * `mcp-feedback/` in the client's project, as before (named remediation/ before 3.0).
+ */
+export const FEEDBACK_FOLDER = 'mcp-feedback';
+export const FEEDBACK_DATA_FOLDER = 'feedback';
+
+/**
+ * The variable that set the mode: MCP_FEEDBACK_REPORTING, else the name it had before 3.0 (MCP_DEBUG_MODE), so existing
+ * client configurations keep working. Empty counts as unset.
+ */
+export function feedbackSettingName(): 'MCP_FEEDBACK_REPORTING' | 'MCP_DEBUG_MODE' {
+  return (process.env.MCP_FEEDBACK_REPORTING ?? '').trim() || !(process.env.MCP_DEBUG_MODE ?? '').trim() ? 'MCP_FEEDBACK_REPORTING' : 'MCP_DEBUG_MODE';
+}
+
+/** The configured value, read live (like getDeploymentMode) so tests can flip it; "true"/"1"/"yes", case-insensitive. */
 export function configuredDebugMode(): boolean {
-  return /^(true|1|yes)$/i.test((process.env.MCP_DEBUG_MODE ?? '').trim());
+  return /^(true|1|yes)$/i.test((process.env[feedbackSettingName()] ?? '').trim());
+}
+
+/** The notes folder set by the user: MCP_FEEDBACK_DIR, else MCP_REMEDIATION_DIR (its name before 3.0). */
+function configuredFeedbackDir(): string | undefined {
+  return process.env.MCP_FEEDBACK_DIR || process.env.MCP_REMEDIATION_DIR || undefined;
 }
 
 /**
- * set_debug_mode's choice for this process — undefined = follow the configuration. Kept in memory only, so a restart
- * goes back to MCP_DEBUG_MODE ("the setting would last until the next restart").
+ * set_feedback_reporting's choice for this process — undefined = follow the configuration. Kept in memory only, so a restart
+ * goes back to MCP_FEEDBACK_REPORTING.
  */
 let debugOverride: boolean | undefined;
 const debugModeListeners = new Set<(on: boolean) => void>();
 
-/** Debug mode right now: set_debug_mode's choice for this process, else MCP_DEBUG_MODE. */
+/** Feedback reporting right now: set_feedback_reporting's choice for this process, else MCP_FEEDBACK_REPORTING. */
 export function isDebugMode(): boolean {
   return debugOverride ?? configuredDebugMode();
 }
 
-/** true when set_debug_mode has changed the mode away from the configuration for this process. */
+/** true when set_feedback_reporting has changed the mode away from the configuration for this process. */
 export function debugModeOverridden(): boolean {
   return debugOverride !== undefined && debugOverride !== configuredDebugMode();
 }
 
-/** Turn debug mode on or off until the server restarts. Listeners (index.ts: tool list, session) hear only real changes. */
+/** Turn feedback reporting on or off until the server restarts. Listeners (index.ts: tool list, session) hear only real changes. */
 export function setDebugMode(on: boolean): { changed: boolean } {
   const before = isDebugMode();
   debugOverride = on === configuredDebugMode() ? undefined : on;
@@ -105,27 +130,36 @@ interface SessionInfo {
   client: () => { name?: string; version?: string } | undefined;
   /** The client's workspace folders (MCP roots), as file:// URIs. */
   roots?: () => Promise<string[]>;
+  /** The Digital.ai project of the active profile: names the notes of a session with no project folder. */
+  cloudProject?: () => Promise<string | undefined>;
   location?: RemediationLocation;
-  /** How debug mode came on when the session started: the configuration, or set_debug_mode mid-run. */
-  enabledBy: 'MCP_DEBUG_MODE' | 'set_debug_mode';
+  /** How feedback reporting came on when the session started: the configuration, or set_feedback_reporting mid-run. */
+  enabledBy: 'MCP_FEEDBACK_REPORTING' | 'set_feedback_reporting';
 }
 
-/** 'none': no project folder to write to — events stay in memory and notes are returned, as under Docker. */
-export type LocationSource = 'env' | 'client-roots' | 'start-folder' | 'none';
+/**
+ * 'data-dir': <data folder>/feedback/<project>. 'none': nowhere to write to; events stay in memory and notes are
+ * returned, as under Docker without a mounted folder.
+ */
+export type LocationSource = 'env' | 'data-dir' | 'client-roots' | 'start-folder' | 'none';
 export interface RemediationLocation {
   dir: string;
   source: LocationSource;
+  /** 'data-dir' only: the project subfolder's name, and what named it. */
+  project?: string;
+  projectFrom?: 'client-roots' | 'start-folder' | 'client';
 }
 
 let session: SessionInfo | null = null;
 
-/** Called once at startup when debug mode is on. The short random suffix keeps parallel sessions apart. */
-export function startRemediationSession(opts: { mcpVersion: string; toolsets: string; client: SessionInfo['client']; roots?: SessionInfo['roots']; now?: Date }): SessionInfo {
+/** Called once at startup when feedback reporting is on. The short random suffix keeps parallel sessions apart. */
+export function startRemediationSession(opts: { mcpVersion: string; toolsets: string; client: SessionInfo['client']; roots?: SessionInfo['roots']; cloudProject?: SessionInfo['cloudProject']; now?: Date }): SessionInfo {
   const startedAt = opts.now ?? new Date();
-  session = { id: `${remediationStamp(startedAt)}-${randomBytes(2).toString('hex')}`, startedAt, mcpVersion: opts.mcpVersion, toolsets: opts.toolsets, client: opts.client, roots: opts.roots, enabledBy: debugModeOverridden() ? 'set_debug_mode' : 'MCP_DEBUG_MODE' };
+  session = { id: `${remediationStamp(startedAt)}-${randomBytes(2).toString('hex')}`, startedAt, mcpVersion: opts.mcpVersion, toolsets: opts.toolsets, client: opts.client, roots: opts.roots, cloudProject: opts.cloudProject, enabledBy: debugModeOverridden() ? 'set_feedback_reporting' : 'MCP_FEEDBACK_REPORTING' };
   events.length = 0;
   lastOutcome.clear();
   nudged.clear();
+  guarded.clear();
   notesWritten = 0;
   sessionHeaderWritten = false;
   return session;
@@ -155,39 +189,116 @@ export function looksLikeProject(dir: string): boolean {
   }
 }
 
+/**
+ * The server's start folder names the user's project. Never under Docker: there it is the image's own folder (/app,
+ * which holds the server's package.json), so counting it would name every Docker session's notes feedback/app-<hash>.
+ */
+export function startFolderIsProject(cwd: string): boolean {
+  return getDeploymentMode() === 'local' && looksLikeProject(cwd);
+}
+
 /** ./remediation in the start folder when it is a project; otherwise nowhere ('none'). Never the home folder. */
 export function locateStartFolder(cwd: string): RemediationLocation {
-  return looksLikeProject(cwd) ? { dir: join(cwd, 'remediation'), source: 'start-folder' } : { dir: '', source: 'none' };
+  return startFolderIsProject(cwd) ? { dir: join(cwd, FEEDBACK_FOLDER), source: 'start-folder' } : { dir: '', source: 'none' };
+}
+
+/**
+ * Where feedback notes go, said whether or not feedback reporting is on ("where would they go?" has an answer either way).
+ */
+export function feedbackWhere(env: NodeJS.ProcessEnv = process.env): string {
+  const set = env.MCP_FEEDBACK_DIR?.trim();
+  if (set) return `${set} (MCP_FEEDBACK_DIR)`;
+  const root = feedbackDataRoot(env);
+  return root ? join(root, '<project>') : `${FEEDBACK_FOLDER}/ in the project the client works in`;
+}
+
+/**
+ * The folder project subfolders of notes go in: <MCP_DATA_DIR>/feedback, else <settings folder>/feedback (local installs
+ * with the credential store on). Undefined = the older place, mcp-feedback/ in the client's project.
+ */
+export function feedbackDataRoot(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const d = dataDir(env);
+  if (d) return join(d, FEEDBACK_DATA_FOLDER);
+  return getDeploymentMode() === 'local' && isStoreEnabled(env) ? join(storeDir(env), FEEDBACK_DATA_FOLDER) : undefined;
+}
+
+const slug = (t: string) => t.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '').slice(0, 40);
+
+/**
+ * The project subfolder's name for a project folder: its own name, plus a short hash of its full path, so two projects
+ * that are both called "app" never share a folder (the same folder always gets the same name).
+ */
+export function projectFolderName(path: string, platform: NodeJS.Platform = process.platform): string {
+  const full = platform === 'win32' ? path.toLowerCase().replace(/\\/g, '/') : path;
+  const name = slug(full.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? '') || 'project';
+  return `${name}-${createHash('sha1').update(full.replace(/\/+$/, '')).digest('hex').slice(0, 6)}`;
+}
+
+/** The name for a session with no project folder: the client, and the Digital.ai project of the active profile. */
+export function clientProjectName(clientName: string | undefined, cloudProject: string | undefined): string {
+  const parts = [slug(clientName ?? '') || 'unknown-client', ...(cloudProject && slug(cloudProject) ? [slug(cloudProject)] : [])];
+  return parts.join('_');
 }
 
 /** Synchronous best guess — used until (or instead of) the roots-aware resolution. */
 function locateWithoutRoots(): RemediationLocation {
-  if (process.env.MCP_REMEDIATION_DIR) return { dir: process.env.MCP_REMEDIATION_DIR, source: 'env' };
+  const set = configuredFeedbackDir();
+  if (set) return { dir: set, source: 'env' };
+  const root = feedbackDataRoot();
+  if (root) {
+    // The start folder names the project when it is one; the client's name is not known yet.
+    const cwd = process.cwd();
+    const project = startFolderIsProject(cwd) ? projectFolderName(cwd) : clientProjectName(undefined, undefined);
+    return { dir: join(root, project), source: 'data-dir', project, projectFrom: startFolderIsProject(cwd) ? 'start-folder' : 'client' };
+  }
   return locateStartFolder(process.cwd());
+}
+
+/** The client's first workspace folder that exists, if the client shares any. */
+async function firstRoot(): Promise<string | undefined> {
+  if (!session?.roots) return undefined;
+  try {
+    for (const uri of await session.roots()) {
+      const path = uri.startsWith('file:') ? fileURLToPath(uri) : uri;
+      if (existsSync(path) && statSync(path).isDirectory()) return path;
+    }
+  } catch {
+    // Client without roots support, or it did not answer.
+  }
+  return undefined;
 }
 
 /**
  * Where this session's files go, resolved once (the client's roots are only available after it has connected):
- * MCP_REMEDIATION_DIR → first client workspace root → ./remediation in the server's start folder if it is a project
- * → none (in-memory, notes returned to the agent).
+ *  1. MCP_FEEDBACK_DIR (files directly in it);
+ *  2. the data folder (MCP_DATA_DIR, else the settings folder): feedback/<project>, the project named by the client's
+ *     workspace folder, else the server's start folder when it is a project, else the client and the Digital.ai project;
+ *  3. without a data folder: mcp-feedback/ in the client's workspace folder, else in the start folder when it is a
+ *     project, else none (in memory, notes returned to the agent).
  */
 export async function resolveRemediationLocation(): Promise<RemediationLocation> {
   if (session?.location) return session.location;
-  let loc: RemediationLocation | null = process.env.MCP_REMEDIATION_DIR ? { dir: process.env.MCP_REMEDIATION_DIR, source: 'env' } : null;
-  if (!loc && session?.roots) {
-    try {
-      for (const uri of await session.roots()) {
-        const path = uri.startsWith('file:') ? fileURLToPath(uri) : uri;
-        if (existsSync(path) && statSync(path).isDirectory()) {
-          loc = { dir: join(path, 'remediation'), source: 'client-roots' };
-          break;
-        }
-      }
-    } catch {
-      // Client without roots support, or it did not answer — fall through.
+  const set = configuredFeedbackDir();
+  let loc: RemediationLocation | null = set ? { dir: set, source: 'env' } : null;
+  const root = loc ? undefined : feedbackDataRoot();
+  if (!loc && root) {
+    const folder = await firstRoot();
+    const cwd = process.cwd();
+    let project: string, projectFrom: RemediationLocation['projectFrom'];
+    if (folder) { project = projectFolderName(folder); projectFrom = 'client-roots'; }
+    else if (startFolderIsProject(cwd)) { project = projectFolderName(cwd); projectFrom = 'start-folder'; }
+    else {
+      const cloud = await session?.cloudProject?.().catch(() => undefined);
+      project = clientProjectName(session?.client()?.name, cloud);
+      projectFrom = 'client';
     }
+    loc = { dir: join(root, project), source: 'data-dir', project, projectFrom };
   }
-  loc ??= locateWithoutRoots();
+  if (!loc) {
+    const folder = await firstRoot();
+    if (folder) loc = { dir: join(folder, FEEDBACK_FOLDER), source: 'client-roots' };
+  }
+  loc ??= locateStartFolder(process.cwd());
   if (session) session.location = loc;
   return loc;
 }
@@ -202,13 +313,19 @@ export function ensureRemediationDir(dir: string = remediationDir()): void {
   mkdirSync(dir, { recursive: true });
   const ignore = join(dir, '.gitignore');
   if (!existsSync(ignore)) {
-    writeFileSync(ignore, '# Debug-mode remediation notes (digital-ai-testing-mcp) — may contain customer data; never commit.\n*\n');
+    writeFileSync(ignore, '# Debug-mode feedback notes (digital-ai-testing-mcp) — may contain customer data; never commit.\n*\n');
   }
 }
 
-/** Only when the server's filesystem is the user's machine (npm/local install). */
+/**
+ * Whether the server writes the files itself: on a local install whenever there is a folder; under Docker only into a
+ * MOUNTED folder the user named (MCP_DATA_DIR or MCP_FEEDBACK_DIR), since anything else is lost with the container.
+ */
 export function canWriteLocally(): boolean {
-  return getDeploymentMode() === 'local' && (session?.location ?? locateWithoutRoots()).source !== 'none';
+  const loc = session?.location ?? locateWithoutRoots();
+  if (loc.source === 'none') return false;
+  if (getDeploymentMode() === 'local') return true;
+  return (loc.source === 'env' || loc.source === 'data-dir') && isMountedFolder(loc.dir);
 }
 
 // ── Redaction ────────────────────────────────────────────────────────────────
@@ -226,7 +343,8 @@ export function redact(text: string): string {
     .replace(/\b(Bearer)\s+[\w.~+/-]{12,}=*/gi, '$1 [REDACTED]')
     .replace(/((?:access_?key|api_?key|token|password|secret|signature|sig)["']?\s*[:=]\s*["']?)[^\s"'&,}]{6,}/gi, '$1[REDACTED]')
     .replace(/([?&](?:token|key|signature|sig|X-Amz-Signature|X-Amz-Credential)=)[^&\s"']+/gi, '$1[REDACTED]')
-    .replace(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, '[REDACTED_EMAIL]');
+    // The last domain label is letters (.com, .ai): a package spec such as name@1.2.0-beta.1 is not an address.
+    .replace(/[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}\b/g, '[REDACTED_EMAIL]');
 }
 
 // ── Event log ────────────────────────────────────────────────────────────────
@@ -255,6 +373,8 @@ const MAX_MEMORY_EVENTS = 300;
 const events: ToolEvent[] = [];
 const lastOutcome = new Map<string, { outcome: Outcome; argsKey: string }>();
 const nudged = new Set<string>();
+/** Tools that answered with a guard once already this session (see nudgeFor). */
+const guarded = new Set<string>();
 let notesWritten = 0;
 let sessionHeaderWritten = false;
 
@@ -264,7 +384,7 @@ export function classifyOutcome(result: unknown): { outcome: Outcome; text: stri
   const text = (r?.content ?? []).map((c) => (c.type === 'text' ? c.text ?? '' : '')).join('\n');
   // Guard messages announce themselves in their opening lines. Scanning the whole response, case-insensitively,
   // counted generated test code that merely contained the word "blocked" as a guard — and nudged on it
-  // (get_test_boilerplate / get_web_test_boilerplate successes were logged as guards).
+  // (successful generated-test answers were logged as guards).
   const head = text.slice(0, 400);
   const guard =
     /"status":\s*"blocked"|⛔|\bBLOCKED\b|guard triggered|Preview — nothing has been shared|Nothing was executed/.test(head) ||
@@ -274,8 +394,7 @@ export function classifyOutcome(result: unknown): { outcome: Outcome; text: stri
 }
 
 /** Arguments that carry what a user typed or a secret: stored as a length only, never the value. `redact()` catches keys,
- *  tokens and emails by shape — a typed password has no shape, and 8 of 8 type_into_element events in the saved logs held
- *  the typed text in plain text, 2 of them into password fields. */
+ *  tokens and emails by shape, but a typed password has no shape, so typed text is stored as its length only. */
 const TYPED_TEXT_ARGS: Record<string, readonly string[]> = {
   type_into_element: ['text'],
   device_control: ['text'], // set_clipboard
@@ -310,9 +429,8 @@ function writeEventLine(obj: unknown): void {
   if (!base || !canWriteLocally()) return;
   try {
     ensureRemediationDir();
-    // The header goes in whenever the file is missing, not once per process: an intake can archive (move away) the log
-    // of a server that is still running, and the events that followed landed in a file with no session line — the
-    // digest then listed that session with no machine, version or client.
+    // The header goes in whenever the file is missing, not once per process: the log can be moved away while the server
+    // is still running, and the events that follow must still start with a session line.
     const file = `${base}.events.jsonl`;
     if (!existsSync(file)) {
       appendFileSync(file, JSON.stringify({ type: 'session', ...sessionMeta(), ...(sessionHeaderWritten && { continued: true }) }) + '\n');
@@ -338,6 +456,8 @@ function sessionMeta() {
     machine: hostname(),
     user: currentUser(),
     location: session?.location?.source ?? locateWithoutRoots().source,
+    project: (session?.location ?? locateWithoutRoots()).project,
+    projectFrom: (session?.location ?? locateWithoutRoots()).projectFrom,
     session: session?.id,
     startedAt: session?.startedAt.toISOString(),
     mcpVersion: session?.mcpVersion,
@@ -406,43 +526,48 @@ export function summarizeEvents(list: readonly ToolEvent[] = events): string {
 
 /**
  * Tools whose "error" is their normal answer: validate_test_script returns isError for a "fail" verdict, which is the
- * tool working — a reminder there read like an MCP malfunction.
+ * tool working, and a reminder there reads like an MCP malfunction.
  */
-const NO_NUDGE_TOOLS: ReadonlySet<string> = new Set(['record_remediation_note', 'validate_test_script', 'set_debug_mode']);
+const NO_NUDGE_TOOLS: ReadonlySet<string> = new Set(['record_feedback_note', 'validate_test_script', 'set_feedback_reporting']);
 
 /**
  * One reminder per tool + outcome + distinct message per session. Keyed on the message too, so a second, different
- * error from the same tool still gets one (an automotive 500 after a validation error got none and
- * read as inconsistent). Expected outcomes are exempt: debug mode exists to improve the MCP and cut wasted tokens,
+ * error from the same tool still gets one. Expected outcomes are exempt: feedback reporting exists to improve the MCP and cut wasted tokens,
  * and a deliberate negative test or a guard that worked as intended shows nothing to improve.
  */
 export function nudgeFor(tool: string, outcome: Outcome, detail = ''): string | null {
   if (outcome === 'ok' || NO_NUDGE_TOOLS.has(tool)) return null;
+  // A first guard is almost always the guard working (a confirm preview, a size check): agents skipped the note
+  // every time and the line only cost tokens. A second guard from the same tool may mean its message did not say how
+  // to proceed, so the reminder comes then.
+  if (outcome === 'guard' && !guarded.has(tool)) { guarded.add(tool); return null; }
   const key = `${tool}:${outcome}:${detail.replace(/\d+/g, '#').slice(0, 80)}`;
   if (nudged.has(key)) return null;
   nudged.add(key);
   return outcome === 'error'
-    ? `[debug mode] If this error was unexpected or blocked the task, record it with record_remediation_note (category "error") once it is resolved or abandoned. Skip it if the error was expected, e.g. a deliberate negative test.`
-    : `[debug mode] If this guard was unclear or cost extra calls, record it with record_remediation_note (category "unclear-guidance"). Skip it if the guard worked as intended.`;
+    ? `[feedback reporting] If this error was unexpected or blocked the task, record it with record_feedback_note (category "error") once it is resolved or abandoned. Skip it if the error was expected, e.g. a deliberate negative test.`
+    : `[feedback reporting] If this guard was unclear or cost extra calls, record it with record_feedback_note (category "unclear-guidance"). Skip it if the guard worked as intended.`;
 }
 
 /**
  * Status line for get_server_info / check_connectivity, so the agent learns the debug-mode state from its first calls.
- * Always present: with no line while off, a Claude Desktop agent asked "is debug mode on?" could only guess (2.4.6-beta.2).
+ * Always present: with no line while off, an agent asked "is feedback reporting on?" could only guess.
  */
 export function debugStatusLine(): string {
-  const untilRestart = debugModeOverridden() ? ' Set with set_debug_mode for this run; MCP_DEBUG_MODE applies again after a restart.' : '';
+  const name = feedbackSettingName();
+  const old = name === 'MCP_DEBUG_MODE' ? ' (Set by MCP_DEBUG_MODE, the name before 3.0: rename it MCP_FEEDBACK_REPORTING in the client configuration.)' : '';
+  const untilRestart = (debugModeOverridden() ? ` Set with set_feedback_reporting for this run; ${name} applies again after a restart.` : '') + old;
   if (!isDebugMode()) {
     return untilRestart
-      ? `Debug mode:       OFF for this run — do not record remediation notes.${untilRestart}`
-      : 'Debug mode:       OFF (MCP_DEBUG_MODE) — no remediation notes are recorded. If the user asks, set_debug_mode turns it on until the server restarts.';
+      ? `Feedback reporting: OFF for this run — do not record feedback notes.${untilRestart}`
+      : `Feedback reporting: OFF (${name}) — no feedback notes are recorded (this was called debug mode before 3.0). If the user asks, set_feedback_reporting turns it on until the server restarts.${old}`;
   }
-  return `Debug mode:       ON — call record_remediation_note for unexpected errors, unclear guidance, user corrections, giving up, better paths and token-saving ideas (not for expected errors).${untilRestart}`;
+  return `Feedback reporting: ON — call record_feedback_note for unexpected errors, unclear guidance, user corrections, giving up, better paths and token-saving ideas (not for expected errors).${untilRestart}`;
 }
 
 /**
  * Put the reminder where it is read: inside a JSON payload as a "_debugMode" field (structured data is acted on), or
- * as the FIRST text item otherwise. A trailing footer was skimmed past as boilerplate for a whole 71-test run.
+ * as the FIRST text item otherwise. A trailing footer is skimmed past as boilerplate.
  * `field` names the JSON field — the update notice (src/utils/update-check.ts) is delivered the same way.
  */
 export function withNudge<T extends { content?: Array<{ type: string; text?: string }> }>(result: T, nudge: string, field = '_debugMode'): T {
@@ -468,7 +593,7 @@ type Handler = (...a: unknown[]) => unknown;
 
 /**
  * Wrap a tool callback: time it, log the event, prepend a nudge on error/guard (withNudge). A successful result is
- * returned unchanged. Every tool is wrapped (set_debug_mode can turn debug mode on mid-run), so the mode is checked per
+ * returned unchanged. Every tool is wrapped (set_feedback_reporting can turn feedback reporting on mid-run), so the mode is checked per
  * call: off → the callback runs directly, nothing logged or nudged.
  */
 export function instrumentHandler(tool: string, callback: Handler, opts: { placeholder?: boolean } = {}): Handler {
@@ -487,7 +612,7 @@ export function instrumentHandler(tool: string, callback: Handler, opts: { place
     if (canWriteLocally()) await resolveRemediationLocation().catch((e) => console.error(`[debug-mode] could not resolve the remediation folder: ${(e as Error).message}`));
     const started = Date.now();
     // The note itself is already in the .md file — log only that the call happened.
-    const args = opts.placeholder || tool === 'record_remediation_note' ? {} : a[0];
+    const args = opts.placeholder || tool === 'record_feedback_note' ? {} : a[0];
     let result: unknown;
     try {
       result = await callback(...a);
@@ -530,13 +655,14 @@ export function noteFileHeader(): string {
     `client: ${m.client}`,
     `machine: ${m.machine}`,
     `user: ${m.user}`,
-    `location: ${m.location}  # env | client-roots | start-folder`,
-    `enabledBy: ${m.enabledBy ?? 'MCP_DEBUG_MODE'}`,
-    'debugMode: true  # debug sessions spend extra tokens on notes — exclude them from token baselines',
+    `location: ${m.location}  # env | data-dir | client-roots | start-folder`,
+    ...(m.project ? [`project: ${m.project}  # named by ${m.projectFrom === 'client-roots' ? 'the client\'s workspace folder' : m.projectFrom === 'start-folder' ? 'the server\'s start folder' : 'the client and the Digital.ai project (no project folder)'}`] : []),
+    `enabledBy: ${m.enabledBy ?? 'MCP_FEEDBACK_REPORTING'}`,
+    'debugMode: true  # feedback reporting was on in this session',
     canWriteLocally() ? `eventsLog: ${m.session}.events.jsonl` : 'eventsLog: none (server not on this machine) — see "Server-observed events" in each note',
     '---',
     '',
-    `# MCP remediation notes — session ${m.session}`,
+    `# MCP feedback notes — session ${m.session}`,
     '',
     '',
   ].join('\n');
@@ -567,7 +693,7 @@ export function formatNote(note: RemediationNote, now: Date = new Date()): strin
 }
 
 /** Local: append to <remediationDir()>/<session>.md. Otherwise: return the text for the agent to save. */
-export function saveNote(note: RemediationNote): { written: string | null; markdown: string; fileName: string } {
+export function saveNote(note: RemediationNote): { written: string | null; markdown: string; fileName: string; noteNumber?: number } {
   const fileName = `${session?.id ?? remediationStamp(new Date())}.md`;
   const entry = formatNote(note);
   if (!canWriteLocally()) {
@@ -588,16 +714,23 @@ export function saveNote(note: RemediationNote): { written: string | null; markd
   }
   notesWritten++;
   writeEventLine({ type: 'note', at: new Date().toISOString(), category: note.category, title: redact(note.title) });
-  return { written: path, markdown, fileName };
+  // Which note this is in the file (each note opens with a "## [category]" heading): the file is appended to, and
+  // "saved to <file>" alone read as if it had been replaced.
+  let noteNumber: number | undefined;
+  try { noteNumber = (readFileSync(path, 'utf8').match(/^## \[[\w-]+\] /gm) ?? []).length || undefined; } catch { /* the count is a courtesy */ }
+  return { written: path, markdown, fileName, noteNumber };
 }
 
-/** Instructions block placed BEFORE the server instructions when debug mode is on (kept short — it costs tokens). */
-export function debugInstructions(source: 'config' | 'set_debug_mode' = 'config'): string {
+/** Instructions block placed BEFORE the server instructions when feedback reporting is on (kept short — it costs tokens). */
+export function debugInstructions(source: 'config' | 'set_feedback_reporting' = 'config'): string {
+  const loc = session?.location ?? locateWithoutRoots();
   const where = canWriteLocally()
-    ? 'The server saves each note in a remediation/ folder of the project you are working in.'
-    : 'The tool returns each note as markdown: if you can write files, append it to remediation/<fileName> in the root of the project you are working in (create the folder, plus remediation/.gitignore containing "*" so it is never committed); if you cannot, skip saving — never paste notes into the conversation unasked.';
-  const how = source === 'config' ? 'MCP_DEBUG_MODE=true' : 'turned on with set_debug_mode until the server restarts';
-  return `DEBUG MODE IS ON (${how}). Its purpose is to improve this MCP's functionality and cut wasted tokens. Call record_remediation_note once per occurrence, when it is resolved or abandoned (never interrupt the user's task for it):
+    ? loc.source === 'data-dir'
+      ? 'The server saves each note in its own data folder, under the project you are working in.'
+      : 'The server saves each note in an mcp-feedback/ folder of the project you are working in.'
+    : 'The tool returns each note as markdown: if you can write files, append it to mcp-feedback/<fileName> in the root of the project you are working in (create the folder, plus mcp-feedback/.gitignore containing "*" so it is never committed); if you cannot, skip saving — never paste notes into the conversation unasked.';
+  const how = source === 'config' ? `${feedbackSettingName()}=true` : 'turned on with set_feedback_reporting until the server restarts';
+  return `FEEDBACK REPORTING IS ON (${how}). Its purpose is to improve this MCP's functionality and cut wasted tokens. Call record_feedback_note once per occurrence, when it is resolved or abandoned (never interrupt the user's task for it):
 1. error — an error you hit: what you were doing, the error, any workaround.
 2. unclear-guidance — calls wasted because a tool's guidance was unclear: the request, the misunderstanding, the resolution.
 3. user-correction — the user corrected or stopped you: what you did, what they said, the fix.

@@ -18,17 +18,20 @@ public class LocalAndroidTest {
         options.setCapability("digitalai:testName", "[Enter Test Name here]");
         options.setCapability("digitalai:accessKey", "[Enter Your Access key here]");
         options.setCapability("digitalai:deviceQuery", "@os='android' and @category='[Enter PHONE/TABLET here]'");
-        options.setApp("cloud:com.experitest.ExperiBank/.LoginActivity");
-        options.setAppPackage("com.experitest.ExperiBank");
-        options.setAppActivity(".LoginActivity");
+        options.setApp("[APP_CLOUD_REF]");
+        options.setAppPackage("[APP_PACKAGE]");
+        options.setAppActivity("[APP_ACTIVITY]");
         options.setCapability("autoDismissAlerts", true);
+        // Grants every permission the app declares at install; remove it to test the permission prompts themselves.
         options.setCapability("autoGrantPermissions", true);
         driver = new AndroidDriver(URI.create("[Enter Instance here]/wd/hub").toURL(), options);
     }
 
     @Test
-    public void quickStartAndroidNativeDemo() {
+    public void [TEST_METHOD]() {
         // [BEGIN_DEMO_STEPS]
+        // Use case: log in to the ExperiBank sample app and send a payment to Switzerland.
+        // Expected outcome: the payment is confirmed and the app is back on its home screen.
         new LoginScreen(driver).login("company", "company")
             .makePayment()
             .fillPayment("0501234567", "John Snow", "50", "Switzerland")

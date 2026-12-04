@@ -38,6 +38,7 @@ by area.
 - [17. Test Orchestrator](#17-test-orchestrator-known-issues)
 - [32. Robot Framework templates](#32-robot-framework-templates-scope)
 - [34. Two-phone call and SMS tests](#34-no-generated-template-for-two-phone-call-and-sms-tests)
+- [40. Choosing the framework: where the server can ask and read](#40-choosing-the-test-framework-where-the-server-can-ask-and-read)
 
 **Running tests**
 - [1. Which test suites the server can run](#1-appium-test-execution)
@@ -62,7 +63,7 @@ by area.
 **Deployment, setup and platform version**
 - [8. Backup API on SaaS](#8-backup-api-availability-on-saas)
 - [15. File paths under Docker](#15-local-file-io-runs-on-the-mcp-servers-filesystem-not-yours)
-- [20. Debug-mode notes under Docker](#20-debug-mode-notes-need-a-client-that-can-write-files-docker)
+- [20. Feedback notes under Docker](#20-feedback-notes-need-a-client-that-can-write-files-docker)
 - [24. Features that need a newer platform](#24-features-that-depend-on-the-platform-version)
 
 ---
@@ -165,8 +166,8 @@ You do not need to handle this: every tool takes ISO 8601, and the server conver
 ## 12. No Session-Free Screenshot REST API
 
 The platform has no REST endpoint that captures a device screenshot outside a live WebDriver session. Every device
-screenshot path (`/api/v1/devices/{id}/screenshot`, `/api/v2/devices/{id}/screenshot` and variants) returns HTTP 404,
-confirmed against the production API.
+screenshot needs a live session.
+
 
 To see a device screen, hold a live session:
 
@@ -190,8 +191,9 @@ With a Project Admin or Project User profile active, the device serial lookup ca
 numeric device ID instead of the device's real serial or UDID. The generated `start-rdb` script then passes that ID to
 `rdb start-remote-debug --serial-number`, and rdb rejects it ("validation error / Failed to reserve device").
 
-Run `get_remote_debug_command` with a **Cloud Admin** profile: `switch_environment` to it, generate the script, then
-switch back. The tool warns you before you run the script: its answer carries an auth warning (`authWarning` in JSON
+With a project role, pass the device's real serial (Android) or UDID (iOS) yourself as `serialNumber` (read it from
+Mobile Studio or `list_devices`), or ask your Cloud Admin to generate the script. If you also hold a **Cloud Admin**
+profile, `switch_environment` to it, generate the script, then switch back. The tool warns you before you run the script: its answer carries an auth warning (`authWarning` in JSON
 output) when the active role, as reported by the platform, is below Cloud Admin, or when the resolved serial is a purely
 numeric internal ID.
 
@@ -252,7 +254,7 @@ The report-deletion tools (`delete_test_reports`, `delete_test_reports_before_da
 
 The Test Orchestrator wiring that `get_test_boilerplate` generates for Java on Appium Server was validated end to end on
 real devices (Android TestNG with Gradle; Android JUnit 5 and iOS JUnit 5 with Maven): the agent attached, retried
-failed tests in fresh sessions, numbered the attempts and recorded the Build ID in Reporter. Two platform-side issues
+failed tests in fresh sessions, numbered the attempts and recorded the Build ID in Reporter. Two issues
 affect the **Reporter status** the agent sets:
 
 - **Older JDK builds cannot reach Reporter.** The agent reports each test's result over HTTPS using the JDK's own
@@ -261,26 +263,25 @@ affect the **Reporter status** the agent sets:
   `smart-agent/<run-id>/*.log`) and Reporter shows the Appium session's status instead — so a failed assertion can
   appear as **Passed**. Use a current Java 17 or 21 update (Temurin 21.0.12 includes the root; OpenJDK 21.0.2 does not),
   or add the root CA to the truststore the tests run with.
-- **iOS + JUnit 5: a failed test can still show as Passed.** On iOS the agent sent the correct "Failed" status and the
-  platform accepted it, but the record still showed "Passed"; a later identical update was kept, which suggests the
-  platform finalises the iOS report after the agent's update. Android (TestNG and JUnit 5) is not affected. The local
-  result (Gradle or Maven) is always correct; rely on it rather than Reporter for iOS JUnit 5 until this is fixed in the
-  platform.
+- **iOS + JUnit 5: rely on the local result.** On iOS the Reporter status of a failed test may not reflect the agent's
+  update. Android (TestNG and JUnit 5) is not affected. The local result (Gradle or Maven) is always correct; rely on it
+  rather than Reporter for iOS JUnit 5.
 
-The agent is currently a **1.0-SNAPSHOT** build and is not shipped with this server: `install_test_orchestrator_agent`
+
+The agent is not shipped with this server: `install_test_orchestrator_agent`
 downloads it on demand from the Digital.ai sample repository, pinned to a fixed commit and checked by SHA-256. Without
 network access to that location, install it by hand (the tool's error message gives the URL, checksum and target path);
 the generated project builds and runs normally until then.
 
 ## 18. Appium Grid Projects Support Fewer Commands than Appium Server
 
-Projects on the legacy Appium Grid (`isAppiumOss=false`) reject several things Appium Server accepts. `get_server_info`
+Projects on the Appium Grid (`isAppiumOss=false`) reject several things Appium Server accepts. `get_server_info`
 shows which one your project uses.
 
 Not available on the Appium Grid:
 
 - the iOS locators `-ios predicate string` and `-ios class chain` (use accessibility id or XPath);
-- Android Auto / CarPlay projection (the capability is accepted, but every projection command fails);
+- Android Auto / CarPlay projection;
 - pinch/zoom and the alert commands;
 - clipboard and app-state queries on iOS devices;
 - webview contexts (`webview_context` lists NATIVE_APP only);
@@ -293,7 +294,7 @@ Not available on the Appium Grid:
 Other differences:
 
 - Platform commands that take no arguments (geolocation reset, steps-group stop, stopping HAR and device-log capture,
-  webview-cache reset) **do** run on the Grid: the server sends them in the Grid's inline form.
+  webview-cache reset) **do** run on the Grid.
 - The Grid has no launch-by-package command, so `launch_app` on an Android Grid session needs the launch activity
   (`mainActivity` from `get_application_info`).
 - The Grid rejects session requests without legacy `desiredCapabilities`, so the generated WebdriverIO project pins
@@ -305,14 +306,14 @@ To stay inside the MCP client's call timeout (about 60 seconds), `find_elements`
 `maxResults` matches (default 20), within about 35 seconds. Further matches are returned by element ID only. Narrow the
 selector rather than raising `maxResults` — on a busy iOS screen a broad query can otherwise take minutes.
 
-## 20. Debug-Mode Notes Need a Client That Can Write Files (Docker)
+## 20. Feedback Notes Need a Client That Can Write Files (Docker)
 
-With the npm install, `MCP_DEBUG_MODE=true` writes the event log and the notes straight into the project the AI client
+With the npm install, `MCP_FEEDBACK_REPORTING=true` writes the event log and the notes straight into the project the AI client
 is working in (or the folder the server was started in, when that is a project). If it finds no project folder, it keeps
 the event log in memory and returns each note to the AI, as under Docker.
 
 Under Docker the server cannot write to your project. It keeps the event log in memory and returns each note to the AI
-to save in a `remediation/` folder at the root of the project it is working in. A client without file-writing tools
+to save in a `mcp-feedback/` folder at the root of the project it is working in. A client without file-writing tools
 (for example Claude Desktop without a filesystem tool) cannot save them, so those notes are lost.
 
 ## 21. Usage Reports: 2-Year Retention, Large Exports
@@ -353,6 +354,9 @@ test.
 
 **CarPlay** is a beta capability that follows the platform documentation. Two things to know:
 
+
+
+
 - the first CarPlay connection on a phone needs its one-time consent dialog ("Allow CarPlay with 'CarPlay Simulator'") accepted (`take_inspection_screenshot`, then tap
   Allow);
 - the platform allows one projection `start` per session, even after a failed attempt, so retry in a new session.
@@ -377,8 +381,7 @@ foldable scenarios.
 
 The platform API cannot disable or lock a user account. Taking away a user's access means removing them from the
 project or deleting the account. That is why the wind-down workflows delete accounts that belong only to the project
-being closed: `close_project_resources` and `teardown_project` for a project, `close_poc` (with a confirmation for each
-user) for a POC.
+being closed: `close_project_resources` (with a confirmation for each user) and `teardown_project`.
 
 ## 28. Performance Transactions: Prerequisites, Delay and Client-Side Filtering
 
@@ -388,9 +391,9 @@ user) for a POC.
   admin and can differ between deployments.
 - **Reporting delay.** A transaction appears in Reporter about a minute after `endPerformanceTransaction`;
   `list_transactions` returns nothing if you query straight after the run.
-- **No server-side filtering.** The platform returns every transaction record in one response, so each filter on
+- **Filtering happens in this server.** Each filter on
   `list_transactions`, `get_transaction_performance_summary` and `get_performance_trend` is applied by this server after
-  it fetches the full set — slower on tenants with many transactions.
+  it reads the transactions, which is slower when there are many.
 - **Project scope.** Project Admin and Project User keys see only their own project's transactions.
 
 ## 29. iOS Inspection Sessions Differ from Android
@@ -444,21 +447,21 @@ SIM cards, and calls and SMS must be enabled for the project (`set_telephony_sta
 
 ## 35. Reports That Hold a Performance Transaction Cannot Be Deleted
 
-Once a session has recorded a performance transaction, the platform refuses to delete its report (a server-side
-persistence error). `stop_inspection_session` and the delete tools give the reason and the report stays. Delete it from
+Once a session has recorded a performance transaction, the platform does not delete its report.
+`stop_inspection_session` and the delete tools give the reason and the report stays. Delete it from
 the Reporter UI once the transaction is no longer needed.
 
 ## 36. HAR Capture Records Nothing Under NV Tunneling
 
 `session_capture` with `kind: "har"` writes a HAR file into the file repository, but the platform records no HTTP
-entries while NV tunneling is on for the device — which is every device on a tenant whose NV servers tunnel. The result
-is a ZIP of about 290 bytes holding an empty `har.json`, and the tool says so. For network byte counts, use a performance
+entries while NV tunneling is on for the device. The result
+is a small ZIP holding an empty `har.json`, and the tool says so. For network byte counts, use a performance
 transaction instead.
 
 ## 37. Image-Based Locators Are Not Available
 
-The Appium image-comparison plugin is not loaded on the cloud agents, and an element find with the `-image` strategy
-ends the agent's Appium process for the rest of the session (every later command fails with a connection error). The
+The Appium image-comparison plugin is not available on the cloud agents, so the `-image` locator strategy is not supported.
+Use accessibility id, id or XPath instead. The
 inspection tools do not offer the strategy; do not use it in generated tests either.
 
 ## 38. Playwright: Known Issues
@@ -468,9 +471,10 @@ inspection tools do not offer the strategy; do not use it in generated tests eit
 - The platform runs the project in Microsoft's Playwright container image, which needs a **Cross Browser license** on a
   Digital.ai-hosted (SaaS) cloud.
 - A run can show `RUNNING` for several minutes before its first test starts, while the container starts and installs
-  the project's packages; a one-test run took about six minutes end to end.
+  the project's packages.
 - Each test becomes one Reporter record (find them with `test.run.id`), and `get_test_run_status` shows passed and
   failed once the run has finished.
+
 - Without free capacity a run stays `QUEUED` with the reason "Waiting for licenses", which `get_test_run_status` shows.
   Cancel the run with `cancel_test_run` and ask your cloud administrator.
 - `imageVersion` must be a published Playwright version (for example `1.49.0`); an unknown one is rejected straight away.
@@ -479,13 +483,13 @@ inspection tools do not offer the strategy; do not use it in generated tests eit
 platform feature:
 
 - Chrome and Microsoft Edge only. For Firefox or WebKit, use `execute_playwright_run`.
-- The Digital.ai report holds one record per browser session and shows **Passed even when a Playwright test failed**.
+- The Digital.ai report holds one record per browser session; its status is the browser session's, not the result of the Playwright tests.
   The Playwright list or HTML report is the source of truth.
 - Playwright drives the cloud browser over the Chrome DevTools Protocol, so keep `@playwright/test` close to the cloud
-  browser version. The generated project pins 1.65.0, verified against Chrome 158 and Edge 157.
-- The generated configuration connects through `SELENIUM_REMOTE_URL` / `SELENIUM_REMOTE_CAPABILITIES`. A
-  `connectOptions.wsEndpoint` pointing at `/wd/hub` did not connect with Playwright 1.65.0 ("does not look like a
-  Playwright server").
+  browser version. The generated project pins 1.65.0.
+- The generated configuration connects through `SELENIUM_REMOTE_URL` / `SELENIUM_REMOTE_CAPABILITIES`; use that
+  route rather than `connectOptions.wsEndpoint`.
+
 - The generated configuration switches targets by itself: inside the Playwright container that `execute_playwright_run`
   uses, it runs chromium, firefox and webkit and needs no key (it detects the container by `PLAYWRIGHT_BROWSERS_PATH`,
   which Microsoft's image sets). Locally, `DIGITAL_AI_PLAYWRIGHT_TARGET=local` selects the same browsers. The container
@@ -494,9 +498,41 @@ platform feature:
 ## 39. Browser Inspection Sessions: What Differs by Browser
 
 - **Console and network log (`get_browser_log`)** — captured over WebDriver BiDi on desktop Chrome, Edge, Firefox and
-  Opera. Not on Safari (Safari never answers a session request that asks for BiDi, so the server does not ask) and not
+  Opera. Not on Safari (the server does not request log capture there) and not
   on mobile browsers.
 - **Mobile browsers (`mobilePlatform`)** — Chrome on Android and Safari on iOS, in Appium Server and Appium Grid projects.
   Allocating a phone takes about 25–55 seconds. iOS Safari does not honour `acceptInsecureCerts`: a site with a
   self-signed certificate still shows "This Connection Is Not Private" (Android Chrome and the desktop browsers load it).
 - **`acceptInsecureCerts`** is verified on desktop Chrome, Firefox, Edge and Safari, and on Android Chrome; not on Opera.
+
+## 40. Choosing the Test Framework: Where the Server Can Ask and Read
+
+The user chooses the test framework once per project (see
+[Choosing the test framework](../README.md#choosing-the-test-framework)). Two parts of that depend on the AI client:
+
+- **Asking the user directly.** The server puts the question to the user with a choice form only in clients that
+  support MCP elicitation. In other clients the AI is told to ask the user in the conversation; an AI can ignore that
+  instruction and pass a language on its own. If that happens, tell it which framework you want, or set it again.
+- **Reading your project.** The recommendation reflects the build files and test frameworks already in your project only
+  when the server runs on your machine (the npm install) and the client shares its workspace folder with the server
+  (Claude Code, VS Code). Claude Desktop does not share a folder, and a server in Docker cannot read your disk, so there
+  the recommendation comes from the cloud project alone.
+
+## 41. App Exploration (Beta): What It Does Not Do Yet
+
+`start_app_exploration` maps an app's screens in the background. In this beta:
+
+- **Verified on Appium Server and Appium Grid projects, Android and iOS.** On the Grid a crawl takes longer, and an app already on the phone cannot have its version read. iOS apps can reopen on the screen they showed last; the crawler backs up to the start screen before replaying a route, and reports a screen it cannot reach again rather than guessing.
+- **Web content is not crawled.** Screens inside a web view are listed as they appear in the native tree; the crawler does not switch contexts.
+- **Nothing is typed.** Forms are opened (when write paths are allowed) but never filled or submitted, so screens behind a filled form are not reached.
+- **Test logins:** save one with `setup app-login <name>` (password in the OS keychain), or name two environment variables set in the server's entry in your AI client's configuration. AI clients usually pass only the variables in that entry, not your whole system environment, so `setx` alone does not reach the server. A login typed into the chat is not used.
+- **Destructive actions are never tapped**, whatever the session setting: they are listed for you to confirm one by one.
+- **Only the app under test is recorded or tapped (Android).** If the app is not in front (for example the session opens on the home screen, or the app closes after login), it is launched again; if it still does not stay in front, the run stops and names the phone. Try another phone with `deviceQuery`. On iOS the app in front is checked too (on the Grid by the app the page source names).
+- **A running exploration lives in the server process.** Restarting the server or the AI client ends it; a FINISHED one is saved and can be resumed.
+- **Resuming relies on the app returning to the same screens by the same taps.** A route that no longer reaches its screen (the app changed, or another phone draws it differently) is reported and skipped, not guessed.
+- **Generated tests** are written for Appium Server projects (an exploration made on the Grid still proposes flows; its tests need an Appium Server project). Each test runs in a fresh session. If the session opens on the home screen, or the app leaves the front, the tests fail on that phone: choose another phone with the generated device query. A form flow types into entry fields; drop-downs (an Android Spinner, a field with a drop-down arrow, an iOS pop-up button or picker) keep the value they show unless `TEST_DATA_<FIELD>` names one of the options, which on Android the exploration opens and reads without picking one. The exploration never submits a form, so a form test has no outcome check until you add the expected result.
+- **Apps whose screens are live content** (maps, feeds, store listings) change between visits: a stored route to a place or a listing may not exist on the next relaunch. Such routes are named as not reachable again, not guessed.
+- **An app already on the phone (`installedApp`)** must be on the phone the platform picks; a phone without it stops the run with that reason. Its version is read from the phone on Android only.
+- **System permission dialogs** are answered with the most temporary choice ("Only this time" / "Allow Once", else "Don't allow"), so screens that need a lasting permission may look different than for a real user.
+- **Two builds with the same package, release and build version in one project cannot be told apart:** the platform installs one of them, and the manifest says so.
+- **Screens are told apart by structure.** Two visits to one screen in different states (an expanded list, a filled field) can appear as two screens.

@@ -1,8 +1,8 @@
 /**
  * start_inspection_session against a stub Grid: what the response says about the screen that is actually in front.
- * Remediation note 2026-10-14: with noReset (default true) a running Android app resumes on its LAST screen, not on
+ * Remediation note with noReset (default true) a running Android app resumes on its LAST screen, not on
  * the requested appActivity; the agent assumed the login screen and wasted three "No element found" calls.
- * Debug-mode intake 2026-10-16: an iOS simulator start timed out at the 120 s default (simulators boot inside the
+ * Debug-mode intake an iOS simulator start timed out at the 120 s default (simulators boot inside the
  * request), and the platform refuses device queries over 255 characters.
  */
 import { describe, it, beforeAll, afterAll, afterEach } from 'vitest';
@@ -292,7 +292,7 @@ describe('session start limits', () => {
     }
   });
 
-  it("an emulator start the platform refuses points at the template catalog, never at real-device advice (intake 2026-11-14)", async () => {
+  it("an emulator start the platform refuses points at the template catalog, never at real-device advice", async () => {
     setAccessLevelOverrideForTests('cloud-admin');
     const emulator = (marker: string) => `@os='android' and @emulator='true' and @model='pixel_4' and @name='${marker}'`;
 

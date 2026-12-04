@@ -1,8 +1,8 @@
 /**
  * Generated tests read the Digital.ai access key from the environment — never from a literal in the files.
  * No generated file carries the key, not even as a fallback; a missing variable
- * fails fast with a message that says what to set. Closes the "Credential Handling in Generated Boilerplate" backlog item
- * (open since v45). The Test Orchestrator wiring already reads the same variable.
+ * fails fast with a message that says what to set.
+ * The Test Orchestrator wiring reads the same variable.
  */
 
 export const ACCESS_KEY_ENV = 'DIGITAL_AI_ACCESS_KEY';
@@ -44,6 +44,29 @@ export const ENV_EXAMPLE_FILE = {
     '',
   ].join('\n'),
 };
+
+/**
+ * The .env.example of tests written from an exploration: every variable they read, EMPTY, so an agent does not
+ * write its own file with values nobody chose.
+ */
+export function envExampleFor(required: string[], optional: string[] = []): { filename: string; content: string } {
+  return {
+    filename: '.env.example',
+    content: [
+      '# Environment the generated tests need. Never commit real values; the user fills these in, nobody else.',
+      `# Set them in your shell or CI secrets; if you copy this to .env, add .env to .gitignore first.`,
+      `${ACCESS_KEY_ENV}=`,
+      ...required.filter((v) => v !== ACCESS_KEY_ENV).map((v) => `${v}=`),
+      ...(optional.length ? [
+        '',
+        '# Optional. TEST_DATA_* of a drop-down: it keeps the value it shows unless set to the start of one of its options.',
+        '# TEST_EXPECT_*: a text the app shows after that form is submitted successfully; the result is not checked until set.',
+        ...optional.map((v) => `# ${v}=`),
+      ] : []),
+      '',
+    ].join('\n'),
+  };
+}
 
 export interface CredentialSetup {
   envVar: string;

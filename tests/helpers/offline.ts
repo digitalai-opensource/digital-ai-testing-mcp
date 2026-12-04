@@ -150,7 +150,7 @@ export interface GroupedBody { groupBy?: string[]; pivotBy?: string[]; filter?: 
 
 /**
  * What the reporter's grouped endpoint answers for a set of runs (a run with `n` stands for n runs). As on the platform
- * "=" matches one spelling only, "contains" ignores letter case, one row per group with
+ *: "=" matches one spelling only, "contains" ignores letter case, one row per group with
  * `_count_` and, with pivotBy status, `<status>Count` columns; no grouping gives one row, also when nothing matched.
  * Filters on `ignore` (default: the test_id bounds of a time range) are not applied.
  */

@@ -1,5 +1,5 @@
 /**
- * Device keys, app lifecycle and biometric mocking against a stub Grid — behaviour seen on real devices
+ * Device keys, app lifecycle and biometric mocking against a stub Grid — the fixes 
  * (iPhone 13 mini / iOS 17.6, Galaxy S25+ / Android 15, both Appium Server):
  *  - mobile: pressButton has no "power" button ("The device under test only supports the following buttons: home,
  *    volumedown, volumeup") — POWER toggles mobile: lock / unlock instead.
@@ -58,7 +58,7 @@ beforeAll(async () => {
       const args = req.json.args as unknown[];
       executed.push({ script, args });
       if (script === 'mobile: shell') return { value: `ran: ${(args[0] as { command: string }).command}\n` };
-      // Runtime permissions (live 2026-11-12): only declared ones change.
+      // Runtime permissions: only declared ones change.
       if (script === 'mobile: getPermissions') {
         const type = (args[0] as { type: string }).type;
         return { value: type === 'requested' ? DECLARED : type === 'granted' ? [...granted] : DECLARED.filter((p) => !granted.has(p)) };
@@ -229,7 +229,7 @@ describe('iOS session capabilities and element attributes', () => {
       return { desired: body.desiredCapabilities as Record<string, unknown>, always: (body.capabilities as { alwaysMatch: Record<string, unknown> }).alwaysMatch };
     };
     const bare = await capsOf('ios', {});
-    // desiredCapabilities is the half the platform reads in this dual-protocol body (live 2026-11-14).
+    // desiredCapabilities is the half the platform reads in this dual-protocol body.
     assert.deepEqual(bare.desired.additionalWebviewBundleIds, ['*']);
     assert.deepEqual(bare.always['appium:additionalWebviewBundleIds'], ['*']);
     gridProject = true;
@@ -331,7 +331,7 @@ describe('device_control alerts (release 2)', () => {
   });
 });
 
-describe('device_control shell (mobile: shell)', () => {
+describe('device_control shell', () => {
   it('a read-only command runs at once; a changing one returns a guard preview and runs only with confirmChange', async () => {
     const h = await session('android');
     let r = await tools.call('device_control', { handle: h, action: 'shell', command: 'dumpsys battery' });
@@ -459,7 +459,7 @@ describe('release-3 session tools', () => {
   });
 });
 
-describe('device_control diagnostics (release 4)', () => {
+describe('device_control diagnostics', () => {
   it('device_info condenses deviceInfo/battery/screen/bars/density/appearance per platform', async () => {
     const a = await session('android');
     let r = await tools.call('device_control', { handle: a, action: 'device_info' });
@@ -529,7 +529,7 @@ describe('Appium Grid: zero-argument seetest commands run in the inline form', (
   });
 });
 
-describe('set_appearance reminder (intake 2026-10-19)', () => {
+describe('set_appearance reminder', () => {
   it('reminds to restore only while the device differs from where it started', async () => {
     const h = await session('ios');
     let r = await tools.call('device_control', { handle: h, action: 'set_appearance', style: 'dark' });
@@ -622,8 +622,10 @@ describe('second best-practice pass', () => {
     const h = await session('ios');
     const r = await tools.call('launch_app', { handle: h, packageName: 'com.apple.Preferences', launchArguments: ['-AppleLanguages', '(de)'] });
     assert.equal(r.res.isError, undefined, r.text);
-    assert.deepEqual(executed.map((e) => e.script), ['mobile: terminateApp', 'mobile: launchApp']);
-    assert.deepEqual(executed[1].args, [{ bundleId: 'com.apple.Preferences', arguments: ['-AppleLanguages', '(de)'] }]);
+    // (The map recorder asks which app is in front in the background: not a command of launch_app.)
+    const ran = executed.filter((e) => e.script !== 'mobile: activeAppInfo');
+    assert.deepEqual(ran.map((e) => e.script), ['mobile: terminateApp', 'mobile: launchApp']);
+    assert.deepEqual(ran[1].args, [{ bundleId: 'com.apple.Preferences', arguments: ['-AppleLanguages', '(de)'] }]);
     await tools.call('stop_inspection_session', { handle: h });
     const a = await session('android');
     const ra = await tools.call('launch_app', { handle: a, packageName: 'com.x', activity: '.Main', launchArguments: ['-x'] });
@@ -641,7 +643,7 @@ describe('second best-practice pass', () => {
   });
 });
 
-describe('device_info battery ({"level":1,"state":5} must not read as 1 %)', () => {
+describe('device_info battery', () => {
   it('adds percent and a state name, keeping the raw fields', () => {
     assert.deepEqual(describeBattery({ level: 1, state: 5 }, 'android'), { level: 1, state: 5, percent: 100, stateName: 'full' });
     assert.deepEqual(describeBattery({ level: 0.42, state: 3 }, 'android'), { level: 0.42, state: 3, percent: 42, stateName: 'discharging' });

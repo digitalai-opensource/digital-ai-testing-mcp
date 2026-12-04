@@ -21,7 +21,7 @@
  *                      keyring service) or has no entry, that profile is skipped with the reason.
  *   "key": "…"       — plain-file mode: the key is in this file (user-only folder, mode 0600 where the OS honours it — on
  *                      Windows the per-user %APPDATA% ACL is what protects it).
- * On Windows 11: library load 11–161 ms once per process, a key read ~3 ms.
+ * The library loads once per process; a key read takes a few milliseconds.
  *
  * Credential values never leave this module except through profile-loader.ts.
  */
@@ -39,6 +39,8 @@ export interface Keychain {
   get(account: string): string | null;
   set(account: string, secret: string): void;
   delete(account: string): boolean;
+  /** The ACCOUNT names of every entry under this server's service (never the secrets). Absent → cannot be listed. */
+  list?(): string[];
 }
 
 /** Local shape of the optional dependency — no type import, so type-checking never depends on it being installed. */
@@ -48,6 +50,7 @@ interface KeyringModule {
     setPassword(password: string): void;
     deletePassword(): boolean;
   };
+  findCredentials?: (service: string) => Array<{ account: string; password: string }>;
 }
 
 let _keychain: { keychain?: Keychain; error?: string } | undefined;
@@ -66,8 +69,8 @@ export const VC_RUNTIME_URL = 'https://aka.ms/vs/17/release/vc_redist.x64.exe';
 
 /**
  * Why the keychain library did not load, in words that say what to do. On Windows its binary needs the Microsoft Visual
- * C++ runtime (VCRUNTIME140.dll). Most PCs have it; a clean image does not (Windows Sandbox), and the
- * library then says "Cannot find native binding … npm has a bug …", which sent people to reinstall for nothing.
+ * C++ runtime (VCRUNTIME140.dll). Most PCs have it; a clean Windows image may not, and the
+ * library then says "Cannot find native binding … npm has a bug …", which suggests a reinstall that does not help.
  */
 export function keychainLoadError(
   e: unknown,
@@ -90,12 +93,14 @@ export function getKeychain(): { keychain?: Keychain; error?: string } {
   }
   if (!_keychain) {
     try {
-      const { Entry } = createRequire(import.meta.url)('@napi-rs/keyring') as KeyringModule;
+      const { Entry, findCredentials } = createRequire(import.meta.url)('@napi-rs/keyring') as KeyringModule;
       _keychain = {
         keychain: {
           get: (account) => new Entry(KEYCHAIN_SERVICE, account).getPassword(),
           set: (account, secret) => new Entry(KEYCHAIN_SERVICE, account).setPassword(secret),
           delete: (account) => new Entry(KEYCHAIN_SERVICE, account).deletePassword(),
+          // The library returns each secret with its account; only the account names leave this function.
+          ...(findCredentials ? { list: () => findCredentials(KEYCHAIN_SERVICE).map((c) => c.account) } : {}),
         },
       };
     } catch (e) {
@@ -107,8 +112,8 @@ export function getKeychain(): { keychain?: Keychain; error?: string } {
 
 /**
  * The keychain account that holds a profile's key. The OS keychain has ONE list per user, whichever profiles file a
- * profile came from — so with the default store location the account is the profile name (unchanged since the first
- * beta), and with MCP_CREDENTIAL_STORE_DIR pointing elsewhere it is "<profile>@<that folder>". Without this, a second
+ * profile came from — so with the default store location the account is the profile name
+ * and with MCP_CREDENTIAL_STORE_DIR pointing elsewhere it is "<profile>@<that folder>". Without this, a second
  * store (a test, say) with a profile named like a real one overwrote the real key, and its remove/reset deleted it.
  */
 export function keychainAccount(profile: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
@@ -152,6 +157,60 @@ export function saveKeyToKeychain(profile: string, key: string, env: NodeJS.Proc
 }
 
 /** Removes a profile's key from the keychain. `existed` is false when there was no entry. Never throws. */
+/**
+ * Keychain entries of this server that no profiles file accounts for: left behind when a
+ * profiles file was deleted or edited by hand, or a store folder (MCP_CREDENTIAL_STORE_DIR) was removed. An entry belongs
+ * to the store whose folder its account names ("<name>@<folder>"), else to the default store; it is an orphan when that
+ * store's file does not name it with its key in the keychain. Only entries under this server's service are ever listed.
+ */
+export function keychainOrphans(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): { orphans: string[]; error?: string } {
+  const { keychain, error } = getKeychain();
+  if (!keychain) return { orphans: [], error };
+  if (!keychain.list) return { orphans: [], error: 'the OS keychain cannot list its entries here' };
+  let accounts: string[];
+  try { accounts = keychain.list(); } catch (e) { return { orphans: [], error: shortError(e) }; }
+  const defaultDir = normalizeDir(storeDir({ ...env, MCP_CREDENTIAL_STORE_DIR: '' }, platform), platform);
+  const known = new Map<string, Set<string>>();
+  const namesIn = (dir: string): Set<string> => {
+    const cached = known.get(dir);
+    if (cached) return cached;
+    const names = new Set<string>();
+    const raw = readStoreFileRaw({ ...env, MCP_CREDENTIAL_STORE_DIR: dir === defaultDir ? '' : dir });
+    for (const [n, p] of Object.entries(raw.data?.profiles ?? {})) if (p?.keyStore === 'os') names.add(n.trim().toLowerCase());
+    const logins = raw.data?.appLogins;
+    if (logins && typeof logins === 'object' && !Array.isArray(logins)) for (const n of Object.keys(logins)) names.add(`app-login:${n}`);
+    // An unreadable file proves nothing: its entries are not called orphans.
+    if (raw.error) names.add('*');
+    known.set(dir, names);
+    return names;
+  };
+  const orphans = accounts.filter((a) => {
+    const at = a.lastIndexOf('@');
+    const looksLikeFolder = at > 0 && /[\\/]/.test(a.slice(at + 1));
+    const name = (looksLikeFolder ? a.slice(0, at) : a).toLowerCase();
+    const dir = looksLikeFolder ? normalizeDir(a.slice(at + 1), platform) : defaultDir;
+    const names = namesIn(dir);
+    return !names.has('*') && !names.has(name);
+  });
+  return { orphans };
+}
+
+/**
+ * Who wrote an entry of the profiles file and when: "setup" for entries setup saved, with the
+ * first time it saved them, so an audit tells them from entries typed in by hand. A replaced entry keeps its first date.
+ */
+export function setupStamp(previous: Record<string, unknown> | undefined, now = new Date()): { createdBy: 'setup'; createdAt: string } {
+  const was = typeof previous?.createdAt === 'string' && previous.createdBy === 'setup' ? previous.createdAt : undefined;
+  return { createdBy: 'setup', createdAt: was ?? now.toISOString() };
+}
+
+/** Deletes one keychain entry of this server by its exact account name (an orphan from keychainOrphans). */
+export function deleteKeychainAccount(account: string): { ok: boolean; error?: string } {
+  const { keychain, error } = getKeychain();
+  if (!keychain) return { ok: false, error };
+  try { keychain.delete(account); return { ok: true }; } catch (e) { return { ok: false, error: shortError(e) }; }
+}
+
 export function deleteKeyFromKeychain(profile: string, env: NodeJS.ProcessEnv = process.env): { ok: boolean; existed?: boolean; error?: string } {
   const { keychain, error } = getKeychain();
   if (!keychain) return { ok: false, error };
@@ -334,8 +393,7 @@ export function readStore(env: NodeJS.ProcessEnv = process.env): StoreReadResult
 /**
  * Writes the store atomically (temp file + rename) and keeps a copy of what it wrote as profiles.json.bak — the last
  * version setup saved, so `setup repair` can undo a hand edit that broke the file, even after the very first save.
- * (Holding the PREVIOUS version instead meant: after one save there was no backup, and a repair also dropped the
- * latest change.) The folder and file are created user-only where the OS honours POSIX modes.
+ * The folder and file are created user-only where the OS honours POSIX modes.
  */
 export function writeStore(data: StoreFile | RawStoreFile, env: NodeJS.ProcessEnv = process.env): string {
   const dir = storeDir(env);

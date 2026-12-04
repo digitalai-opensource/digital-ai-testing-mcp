@@ -1,67 +1,14 @@
 [
-  {
-    "file": "Dockerfile",
-    "rule": "stage",
-    "text": "Stage 1: Build",
-    "reason": "a Docker multi-stage build, not a development stage"
-  },
-  {
-    "file": "Dockerfile",
-    "rule": "stage",
-    "text": "Stage 2: Runtime",
-    "reason": "a Docker multi-stage build, not a development stage"
-  },
-  {
-    "file": "docs/limitations.md",
-    "rule": "date",
-    "text": "2024-01-15-13-30-00",
-    "reason": "an example of the platform's timestamp format"
-  },
-  {
-    "file": "src/types/digital-ai.ts",
-    "rule": "date",
-    "text": "2024-01-15-13-30-00",
-    "reason": "an example of the platform's timestamp format"
-  },
-  {
-    "file": "src/api/report-recipes.ts",
-    "rule": "date",
-    "text": "date (a day, \"",
-    "reason": "an example value of the date column"
-  },
-  {
-    "file": "src/cli/setup.ts",
-    "rule": "date",
-    "text": "(modified 20",
-    "reason": "an example of the text setup prints"
-  },
-  {
-    "file": "src/utils/report-case.ts",
-    "rule": "date",
-    "text": "have nothing to ignore",
-    "reason": "an example value"
-  },
-  {
-    "file": "src/utils/report-recipes.ts",
-    "rule": "date",
-    "text": "Container report - ",
-    "reason": "an example test name"
-  },
-  {
-    "file": "tests/*",
-    "rule": "date",
-    "reason": "test data and the dates it stands for"
-  },
-  {
-    "file": "src/api/reporting.ts",
-    "rule": "internal",
-    "text": "includes('csrf')",
-    "reason": "matches the platform's refusal text in an error message"
-  },
-  {
-    "file": "tests/debug-tools.test.ts",
-    "rule": "device",
-    "text": "R5CT1234ABC",
-    "reason": "a made-up serial"
-  }
+  { "file": "Dockerfile", "rule": "stage", "text": "Stage 1: Build", "reason": "a Docker multi-stage build, not a development stage" },
+  { "file": "Dockerfile", "rule": "stage", "text": "Stage 2: Runtime", "reason": "a Docker multi-stage build, not a development stage" },
+  { "file": "src/tools/prompt-tools.ts", "rule": "history", "text": "say what was verified live", "reason": "an instruction to the agent: report which steps ran on a real device" },
+  { "file": "docs/limitations.md", "rule": "date", "text": "2024-01-15-13-30-00", "reason": "an example of the platform's timestamp format" },
+  { "file": "src/types/digital-ai.ts", "rule": "date", "text": "2024-01-15-13-30-00", "reason": "an example of the platform's timestamp format" },
+  { "file": "src/api/report-recipes.ts", "rule": "date", "text": "date (a day, \"", "reason": "an example value of the date column" },
+  { "file": "src/cli/setup.ts", "rule": "date", "text": "(modified 20", "reason": "an example of the text setup prints" },
+  { "file": "src/utils/report-case.ts", "rule": "date", "text": "have nothing to ignore", "reason": "an example value" },
+  { "file": "src/utils/report-recipes.ts", "rule": "date", "text": "Container report - ", "reason": "an example test name" },
+  { "file": "tests/*", "rule": "date", "reason": "test data and the dates it stands for" },
+  { "file": "src/api/reporting.ts", "rule": "internal", "text": "includes('csrf')", "reason": "matches the platform's refusal text in an error message" },
+  { "file": "tests/debug-tools.test.ts", "rule": "device", "text": "R5CT1234ABC", "reason": "a made-up serial" }
 ]

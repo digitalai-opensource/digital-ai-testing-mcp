@@ -183,7 +183,7 @@ describe('reading a report spec: a near miss costs a note, not a second call', (
   const read = (b: unknown) => readSpec(wrap(b));
   const at = 'tabs.0.sections.0.blocks.0';
 
-  it('a valid block with one key the spec does not know is drawn, and the key is named (seen in Claude Desktop 2026-11-25)', () => {
+  it('a valid block with one key the spec does not know is drawn, and the key is named', () => {
     const r = read({ type: 'kpis', items: kpi, kpis: 4 });
     assert.equal(r.ok, true);
     if (!r.ok) return;

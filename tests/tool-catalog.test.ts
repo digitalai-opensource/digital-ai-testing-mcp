@@ -24,12 +24,12 @@ describe('get_server_info capability domains', () => {
     assert.ok(!lines.some((l) => l.includes('Test Runs')), 'areas with no registered tools are left out');
   });
 
-  // "Registered tools" printed the static TOOL_COUNT (205) while debug mode had registered 206.
+  // "Registered tools" printed the static TOOL_COUNT (205) while feedback reporting had registered 206.
   it('the registered-tool total counts what was registered, debug-mode tools included', () => {
     setToolCatalog([
       { module: 'reporting', name: 'list_test_reports' },
-      { module: 'remediation', name: 'set_debug_mode' },
-      { module: 'remediation', name: 'record_remediation_note' },
+      { module: 'remediation', name: 'set_feedback_reporting' },
+      { module: 'remediation', name: 'record_feedback_note' },
     ]);
     assert.equal(registeredToolCount(), 3);
   });
@@ -46,7 +46,7 @@ describe('tool names in agent-facing guidance', () => {
 
 describe('doc references in server text', () => {
   // get_server_info pointed at docs/analytics-gap-analysis.md — a name that never existed, and the real gap analyses
-  // are local-only (git-ignored), so users of the package could not open it either way (found 2026-10-17).
+  // are local-only (git-ignored), so users of the package could not open it either way.
   it('every docs/<file>.md the server mentions is a published doc', async () => {
     const { readdirSync, readFileSync } = await import('node:fs');
     const { join } = await import('node:path');

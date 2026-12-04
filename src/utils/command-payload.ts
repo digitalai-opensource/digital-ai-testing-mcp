@@ -2,7 +2,7 @@
  * Structured (JSON) payload for every tool that generates a curl / PowerShell command embedding the access key.
  *
  * The human text always carried a "do not save or share" warning, but the JSON payload — the default output format —
- * did not (first seen on get_test_run_command; the same gap was in every *_command tool). An agent that
+ * did not. An agent that
  * reads only the structured result must still see that the command contains a live credential.
  */
 export const PLAINTEXT_KEY_WARNING =
