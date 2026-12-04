@@ -64,15 +64,19 @@ describe('Speed Index semantics', () => {
     }
   });
 
-  it('get_transaction_performance_summary sorts groups without a Speed Index strictly last', async () => {
+  it('get_transaction_performance_summary sorts groups without a Speed Index strictly last; 0 or less is not recorded', async () => {
     const j = await tools.callJson('get_transaction_performance_summary', { groupBy: 'name' });
-    const order = (j.groups as Array<{ name: string; avgSpeedIndex: number | null }>).map((g) => [g.name, g.avgSpeedIndex] as const);
-    assert.deepEqual(order.at(-1), ['NoSI', null]);
-    assert.ok(order.findIndex(([n]) => n === 'Checkout') < order.length - 1, 'a real 0 sorts before null');
+    const groups = j.groups as Array<{ name: string; avgSpeedIndex: number | null; speedIndexRecorded: number }>;
+    const order = groups.map((g) => [g.name, g.avgSpeedIndex] as const);
+    assert.equal(order[0][0], 'Login', 'the one group with a Speed Index first');
+    // Login: -1 (not recorded), 900, 800 -> 850, from 2 recorded runs. A 0 or -1 would have ranked a group as the best.
+    assert.equal(groups.find((g) => g.name === 'Login')!.avgSpeedIndex, 850);
+    assert.equal(groups.find((g) => g.name === 'Login')!.speedIndexRecorded, 2);
+    assert.equal(groups.find((g) => g.name === 'Checkout')!.avgSpeedIndex, null, 'a Speed Index of 0 is not recorded');
   });
 });
 
-describe('get_transaction_performance_summary size controls (70–90 groups uncapped)', () => {
+describe('get_transaction_performance_summary size controls', () => {
   it('topN caps the groups and reports totalGroups / truncated', async () => {
     const j = await tools.callJson('get_transaction_performance_summary', { groupBy: 'name', topN: 1 });
     assert.equal(j.totalGroups, 3);

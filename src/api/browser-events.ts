@@ -2,10 +2,10 @@
  * Console and network capture for browser inspection sessions over WebDriver BiDi (platform 25.11+).
  *
  * With `webSocketUrl: true` the session capabilities carry
- * `wss://<cloud>/selenium-<n>/bidi/<session>`; `session.subscribe` to log.entryAdded / network.responseCompleted /
- * network.fetchError delivered console.error/info, an uncaught exception and a 404 on Chrome 158, Firefox 160,
- * Edge 157 and Opera 138. Safari with `webSocketUrl: true` never answered the session request (>120 s) — never ask
- * for BiDi there. The socket needs no credential beyond the URL itself.
+ * a BiDi WebSocket URL; `session.subscribe` to log.entryAdded / network.responseCompleted /
+ * network.fetchError delivers console messages, uncaught exceptions and failed requests on Chrome, Firefox,
+ * Edge and Opera. Safari is left out of BIDI_BROWSERS: its session does not start with `webSocketUrl: true`, so do not ask
+ * for BiDi there.
  *
  * Only failures are buffered for network traffic (status >= 400 or a fetch error); successful requests are counted.
  * The buffer keeps the newest MAX_EVENTS entries.
@@ -186,10 +186,8 @@ export async function bidiCommand(handle: string, method: string, params: Record
 }
 
 /**
- * Screenshot of one browsing context (the page viewport, no browser toolbar). Unlike the platform's classic screenshot
- * on a desktop agent — an OS capture of whichever window is in FRONT — it cannot pick up another session's window on a
- * shared agent (with two concurrent sessions, the classic capture can show the other window's
- * about:blank; this call showed the driven page). Returns base64 PNG.
+ * Screenshot of one browsing context (the page viewport, no browser toolbar), independent of which window has focus
+ * on the agent. Returns base64 PNG.
  */
 export async function bidiScreenshot(handle: string, context: string): Promise<string> {
   const result = await bidiCommand(handle, 'browsingContext.captureScreenshot', { context });

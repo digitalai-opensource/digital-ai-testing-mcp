@@ -1,6 +1,6 @@
 /**
  * Test Run API tools (execute_test_run / get_test_run_status / cancel_test_run / get_test_run_command).
- * Wire format (seen on a passing Maestro run, then a cancelled one):
+ * Wire format (passing Maestro run, then a cancelled one):
  *  - multipart; deviceQueries in the QUERY STRING; Maestro bundle in the `tests` FILE field and it must contain flows/
  *  - cloudApp is a numeric id; cancel is POST; status counts are strings that can read "-1" mid-run
  * The local server asserts the exact multipart fields, so a regression to body device queries or a different file field fails.

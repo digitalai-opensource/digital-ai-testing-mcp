@@ -1,6 +1,6 @@
 /**
  * find_unhealthy_devices — the pure analysis (src/utils/device-health.ts) and the handler against a stub API.
- * Source of the idea: dai-continuous-testing/ddm_concept. 622 runs in
+ * Source of the idea: dai-continuous-testing/ddm_concept. the same day: 622 runs in
  * 72 h analysed in ~6 s; the reporter's device.serialNumber equals the device record's udid; tagging applied and removed;
  * the platform rejects tags with characters other than letters, digits and underscores.
  */

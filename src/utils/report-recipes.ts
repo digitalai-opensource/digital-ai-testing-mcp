@@ -68,7 +68,8 @@ const CATEGORY_LABEL: Record<string, string> = {
   assertion: 'Assertion', script: 'Script', application: 'Application', device: 'Device', environment: 'Environment',
   network: 'Network', framework_error: 'Framework', unclassified: 'Unclassified',
 };
-const catLabel = (c: string | null) => CATEGORY_LABEL[(c ?? '').toLowerCase()] ?? (c ? c : 'Not classified');
+// A failure with no category is unclassified too: one row, as the share of unclassified failures counts it.
+const catLabel = (c: string | null) => CATEGORY_LABEL[(c ?? '').toLowerCase()] ?? (c ? c : 'Unclassified');
 
 function countBy<T>(rows: T[], key: (r: T) => string): Array<[string, number]> {
   const m = new Map<string, number>();
@@ -85,18 +86,18 @@ function topN(entries: Array<[string, number]>, n: number): { cats: string[]; va
 /** What the platform's failure classification says, honest about how much of it is unclassified. */
 /**
  * What the platform's classification says about where the failures come from. When most failures are unclassified it
- * gives the split of the rest as numbers and NO verdict: a report with 72% unclassified said "the lab is not the main
- * problem" while its own top cause, two thirds of all failures and unclassified, was a connection error.
+ * gives the split of the rest as numbers and NO verdict: a verdict drawn from a minority of the failures can mislead, because the most
+ * common cause may itself be among the unclassified ones.
  * `topCause` is the most common cause of the same failures, when known.
  */
 export function classificationMeans(failures: number, classified: number, infra: number, groups: Array<[string, number]>,
   topCause?: { n: number; classified: boolean }): string {
-  if (!classified) return 'The platform did not classify these failures, so they cannot be split into lab and test or app problems.';
+  if (!classified) return 'None of these failures is classified, so they cannot be split into lab and test or app problems.';
   const unclassifiedShare = 1 - classified / failures;
   const infraShare = infra / classified;
   if (unclassifiedShare >= 0.5) {
     const lab = Math.round(infraShare * 100);
-    return `The platform left ${Math.round(unclassifiedShare * 100)}% of failures unclassified, so the classification cannot say where the problem is. ` +
+    return `${Math.round(unclassifiedShare * 100)}% of failures are unclassified, so the classification cannot say where the problem is. ` +
       `Of the ${plural(classified, 'classified failure')}, ${lab}% point at the lab (device, environment, network, framework) and ${100 - lab}% at the test or the app. ` +
       (topCause && !topCause.classified
         ? `The most common cause (${plural(topCause.n, 'failure')}) is among the unclassified ones: read the causes before deciding where to look.`
@@ -111,7 +112,7 @@ export function classificationMeans(failures: number, classified: number, infra:
 
 /**
  * A test name without its run-specific parts (hex/UUID ids, dates, times, trailing run numbers), so "Login 0000811-ABC
- * 2397" and "Login 0000811-DEF 2398" count as one test. Live data: 925 of 928 failures had distinct raw names.
+ * 2397" and "Login 0000811-DEF 2398" count as one test.
  */
 export function testFamily(name: string): string {
   const out = name
@@ -119,7 +120,7 @@ export function testFamily(name: string): string {
     .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, ' ')
     .replace(/\b(?=[0-9a-f-]*\d)[0-9a-f]{6,}(?:-[0-9a-f]{3,})*\b/gi, ' ')
     .replace(/\b[A-Z0-9]{10,}\b/g, (m) => (/\d/.test(m) && /[A-Z]/.test(m) ? ' ' : m))
-    // A trailing device serial or short run code (_03R1KL, _98401C): letters AND digits, 6 or more, at the end only.
+    // A trailing device serial or short run code (_A1B2C3, _12345X): letters AND digits, 6 or more, at the end only.
     .replace(/[\s_-]+(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{6,}\s*$/, '')
     .replace(/(?:[\s_#-]+\d+)+\s*$/g, '')
     .replace(/\s+/g, ' ')
@@ -249,7 +250,7 @@ export function buildTestSummary(i: TestSummaryInput): RecipeResult {
   for (const r of i.runs) { const f = famOf(r.name); const t = Date.parse(r.start_time); const p = lastStatus.get(f); if (!p || t > p.t) lastStatus.set(f, { t, s: r.status }); }
   const sparkOf = (name: string) => keys.map((k) => failRuns.filter((r) => famOf(r.name) === name && bucketStart(Date.parse(r.start_time), by) === k).length);
   const topShare = failures ? top.slice(0, 5).reduce((s, [, v]) => s + v, 0) / failures : 0;
-  // "The top five account for 100%" beside a sixth failing test (931 of 933 rounded up), or said of a single failing test:
+  // "The top five account for 100%" beside a sixth failing test (a share just under 100% rounded up), or said of a single failing test:
   // the clause is left out with five or fewer tests, and a share below 100% never rounds up to it.
   const topFive = byTest.length <= 5 ? '' : ` The top five account for ${topShare >= 1 ? '100' : Math.min(99.9, Math.floor(topShare * 1000) / 10)}% of failures.`;
   const failMeans = !failures ? 'No test failed in this range.' :
@@ -265,11 +266,11 @@ export function buildTestSummary(i: TestSummaryInput): RecipeResult {
   const detTop = detCause && detCause[0] ? { n: detCause[1], classified: !!det.find((r) => (r.cause ?? '').replace(/\s+/g, ' ').trim().slice(0, 140) === detCause[0] && r.errorCategory && r.errorCategory.toLowerCase() !== 'unclassified') } : undefined;
   const causeMeans = !det.length ? 'Nothing to classify.' : classificationMeans(det.length, classified, infra, cats2, detTop);
   // No lab-or-test headline from a minority of the failures (see classificationMeans).
-  if (det.length && classified / det.length <= 0.5) highlights.push(`The platform left ${Math.round((1 - classified / det.length) * 100)}% of failures unclassified.`);
+  if (det.length && classified / det.length <= 0.5) highlights.push(`${Math.round((1 - classified / det.length) * 100)}% of failures are unclassified.`);
   else if (classified) highlights.push(`${Math.round((infra / classified) * 100)}% of classified failures point at the lab (device, environment, network, framework).`);
 
   // A scan that stopped at its record limit covers only the newest runs. Said only at the bottom, a report headed
-  // "Last 90 days" held the last four (10,000 runs of a project with ~2,000 a day): say it first.
+  // "Last 90 days" can hold only the last few days of a busy project: say it first.
   const oldest = i.runs.reduce((t, r) => Math.min(t, Date.parse(r.start_time) || t), Infinity);
   const coverage = i.capped && Number.isFinite(oldest) && dayStart(oldest) > dayStart(i.from)
     ? { from: oldest, days: Math.max(1, Math.round((dayStart(i.to) - dayStart(oldest)) / DAY) + 1) } : null;
@@ -351,7 +352,7 @@ export function buildTestInventory(i: { rows: InventoryRow[]; projects: string[]
   const all = i.rows.reduce((c, r) => addCounts(c, r.counts), emptyCounts());
   const rate = passRate(all);
   const share = (v: number) => Math.round((v / Math.max(all.total, 1)) * 1000) / 10;
-  // A whole-number share for a sentence: never 100 unless it is everything (99.5% of 4 million is not "100%").
+  // A whole-number share for a sentence: never 100 unless it is everything (99.5% is not "100%").
   const wholeShare = (v: number) => (v >= all.total ? 100 : Math.min(99, Math.round(share(v))));
   const usersOf = (project: string) => new Set(i.rows.filter((r) => r.project === project && r.user != null && r.counts.total > 0).map((r) => r.user)).size;
   const projectsOf = (user: string) => new Set(i.rows.filter((r) => (r.user ?? NO_USER) === user && r.counts.total > 0).map((r) => r.project)).size;
@@ -511,13 +512,12 @@ const KEY_LABELS: Record<string, string> = {
   errorCategory: 'Failure Classification', user: 'User', name: 'Test', date: 'Day', status: 'Status',
 };
 export const reportKey = (asked: string): string => KEY_ALIASES[asked.trim().toLowerCase()] ?? asked.trim();
-/** The report columns the platform groups and filters by (each works as a group key). */
+/** The report columns the platform groups and filters by. */
 export const KNOWN_REPORT_KEYS = ['device.os', 'test.framework', 'device.name', 'device.model', 'device.version', 'device.manufacture', 'browserName', 'browserVersion',
   'user', 'name', 'errorCategory', 'device.pool.actual', 'date', 'status'];
 /**
  * The same list for tool texts, with the plain word each key also answers to. Without it an agent has no way to know the
- * names: asked for "Appium Server tests only" it tried framework, testFramework and automation_type, then reported that
- * "no field labels the test framework".
+ * names, and guesses keys that do not exist or concludes that a column such as the test framework is missing.
  */
 export const REPORT_KEYS_HELP = 'device.os ("platform"), test.framework ("framework": Appium Server, Selenium, Playwright …), device.name ("device"), ' +
   'device.model ("model"), device.version ("os version"), device.manufacture ("manufacturer"), browserName ("browser"), browserVersion, user, name ("test"), ' +
@@ -530,7 +530,7 @@ const sameSpelling = () => {
 };
 const groupValue = (key: string, v: string | null): string => {
   if (key === 'device.os') return v == null ? 'Web or no device' : /^ios$/i.test(v) ? 'iOS' : /^android$/i.test(v) ? 'Android' : v;
-  if (key === 'errorCategory') return v == null ? 'Not classified' : catLabel(v);
+  if (key === 'errorCategory') return catLabel(v);
   if (key === 'name') return v == null ? '(no name)' : testFamily(v);
   return v ?? '(not recorded)';
 };
@@ -639,7 +639,7 @@ export function buildTestBreakdown(i: { rows: BreakdownRow[]; keys: string[]; fr
 
 /**
  * Runs and pass rate over time from the platform's counts per day: exact for any range, where reading the runs stops at
- * 25,000 (a "last 90 days" summary of a busy project held nine days). `daysRows` are counts by the reporter's own date
+ * 25,000. `daysRows` are counts by the reporter's own date
  * key; `platforms` and `classes` are counts for the whole range.
  */
 export type TrendBy = 'day' | 'week' | 'month';
@@ -662,7 +662,7 @@ export function trendPeriods(from: number, to: number, days: number): number[] {
  * Runs and pass rate per local day, week or month. `periods` are the starts from trendPeriods with the platform's own
  * counts for each (the runs between the first run of the period and the first run of the next, found by run id); the
  * first period is counted from `from` only. Local days: the reporter's own `date` key is a UTC day, which put a run at
- * 20:05 in New York on the next day (so periods are local days).
+ * 20:05 in New York on the next day.
  */
 export function buildTestTrend(i: { periods: Array<{ start: number; counts: StatusCounts }>; platforms: BreakdownRow[] | null; classes: BreakdownRow[] | null; from: number; to: number; days: number;
   projectName?: string; passRateGoal?: number; timeZone?: string }): RecipeResult {
@@ -723,7 +723,7 @@ export function buildTestTrend(i: { periods: Array<{ start: number; counts: Stat
       whatItMeans: platMerged.map(([k, c]) => `${k}: ${pct1(passRate(c))} over ${n(verdicts(c))} verdicts`).join('; ') + '.' }] : []),
     ...(clsMerged.length ? [{ title: 'Failures by Classification', blocks: [{ type: 'bar' as const, orientation: 'horizontal' as const, showShare: true, categories: clsMerged.map(([k]) => k), series: [{ name: 'Failures', values: clsMerged.map(([, v]) => v), tone: 'fail' as const }] }],
       whatItMeans: `${n(clsTotal)} failed or error runs in the range.` + (clsTotal && unclassified / clsTotal >= 0.5
-        ? ` The platform left ${Math.round((unclassified / clsTotal) * 100)}% of them unclassified, so this chart cannot say where the problem is; a failure analysis report reads the causes.`
+        ? ` ${Math.round((unclassified / clsTotal) * 100)}% of them are unclassified, so this chart cannot say where the problem is; a failure analysis report reads the causes.`
         : clsMerged[0] ? ` ${clsMerged[0][0]} is the largest group (${Math.round((clsMerged[0][1] / clsTotal) * 100)}%).` : '') }] : []),
   ];
   return {
@@ -889,7 +889,7 @@ export function buildDeviceHealth(i: { devices: DeviceRow[]; deviceCounts: Group
 
   const shareMeans = `${Math.round((available / Math.max(1, i.devices.length)) * 100)}% of the pool is free right now and ${Math.round((offline / Math.max(1, i.devices.length)) * 100)}% is offline or in error.` +
     (longOffline.length ? ` ${plural(longOffline.length, 'device')} ${longOffline.length === 1 ? 'has' : 'have'} been offline or in error for more than 24 hours and still count toward the pool; a device query can route tests to them.` : '');
-  const ageText = (m: number | null) => m == null || m < 1 ? '' : m >= 1440 ? plural(Math.round(m / 1440), 'day') : m >= 60 ? `${Math.round(m / 60)} hours` : `${m} min`;
+  const ageText = (m: number | null) => m == null || m < 1 ? '' : m >= 1440 ? plural(Math.round(m / 1440), 'day') : m >= 60 ? plural(Math.round(m / 60), 'hour') : `${m} min`;
   const tileStatus = (d: DeviceRow) => flaggedSerials.has(sameSerial(d.serial)) && /^available$/i.test(d.status) ? 'Degraded' : d.status || 'Unknown';
   const attention = i.devices.filter((d) => !/^(available|in use|reserved)$/i.test(d.status) || flaggedSerials.has(sameSerial(d.serial)));
   const tileSet = i.devices.length <= 60 ? i.devices : attention.slice(0, 60);
@@ -952,9 +952,13 @@ export function buildDeviceHealth(i: { devices: DeviceRow[]; deviceCounts: Group
     })) }], whatItMeans: tilesMeans },
   ];
   if (longOffline.length) {
-    sections.push({ title: 'Offline or in Error for More Than a Day', blocks: [{ type: 'table', columns: [
+    // Titled by what the table holds: Unauthorized and Disconnected devices are listed too.
+    const extra = ['Unauthorized', 'Disconnected'].filter((st) => longOffline.some((d) => d.status.toLowerCase() === st.toLowerCase()));
+    const kinds = ['Offline', 'in Error', ...extra];
+    const held = `${kinds.slice(0, -1).join(', ')} or ${kinds[kinds.length - 1]}`;
+    sections.push({ title: `${held} for More Than a Day`, blocks: [{ type: 'table', columns: [
       { key: 'name', label: 'Device' }, { key: 'model', label: 'Model' }, { key: 'status', label: 'Status', format: 'status' }, { key: 'age', label: 'For' }, { key: 'agent', label: 'Agent' }, { key: 'region', label: 'Region' }],
-    // Every one of them: the text and the tiles say how many, and a table that stopped at 25 of 27 contradicted both.
+    // Every one of them: the text and the tiles say how many, so a shorter table would contradict both.
     maxRows: 500, rows: longOffline.map((d) => ({ name: d.name || d.serial, model: d.model, status: d.status, age: ageText(d.statusAgeMin), agent: d.agent, region: d.region })) }],
     whatItMeans: 'These devices have not come back by themselves. Remove them from the device query (for example with a region or tag condition) or ask the lab to check them; until then, tests routed to them fail or wait.' });
   }
@@ -1242,7 +1246,7 @@ export function buildTestReliability(i: { current: BreakdownRow[]; previous: Bre
     return `${d > 0 ? '+' : ''}${d.toFixed(1)} pts`;
   };
   const share = (v: number, of: number) => Math.round((v / Math.max(of, 1)) * 100);
-  /** A share for a sentence: 12 of 9,118 runs is "under 1%", never "0%". */
+  /** A share for a sentence: 12 of 10,000 runs is "under 1%", never "0%". */
   const shareText = (v: number, of: number) => (v > 0 && v / Math.max(of, 1) < 0.01 ? 'under 1%' : v < of && share(v, of) >= 100 ? 'over 99%' : `${share(v, of)}%`);
   const judgedTests = tests.length - few.length;
   const failingRuns = runsOf(always);
@@ -1813,7 +1817,7 @@ export function buildLicenseUsage(i: { sessions: LicenseSession[]; limits: Licen
       whatItMeans: (() => {
         const t0 = types[0]; const peaks = dayPeaks[0]; const top = Math.max(...peaks), low = Math.min(...peaks.filter((_, k) => dayKeys[k] + DAY <= i.to || peaks.length === 1));
         return `${t0.type} peaked at ${n(top)} on its busiest day and ${n(Number.isFinite(low) ? low : 0)} on its quietest full day (UTC days).` +
-          (top >= 2 * Math.max(1, Number.isFinite(low) ? low : 0) ? ' The gap is wide: the load comes in bursts, and spreading scheduled runs would lower the peak without buying licenses.' : ' The load is steady from day to day.');
+          (top >= 2 * Math.max(1, Number.isFinite(low) ? low : 0) ? ' The gap is wide: the load comes in bursts, and spreading scheduled runs would lower the peak.' : ' The load is steady from day to day.');
       })() });
     if (kinds.length > 1) sections.push({ title: 'What the Licenses Are Used For', blocks: [{ type: 'share', unit: 'hrs', decimals: 1, parts: kinds.slice(0, 8).map((k) => ({ label: k.kind, value: Math.round(k.hours * 10) / 10 })) },
       { type: 'table', columns: [{ key: 'kind', label: 'Session type' }, { key: 'sessions', label: 'Sessions', format: 'number' }, { key: 'hours', label: 'Hours', format: 'number', decimals: 1 }, { key: 'avg', label: 'Minutes per session', format: 'number', decimals: 1 }],

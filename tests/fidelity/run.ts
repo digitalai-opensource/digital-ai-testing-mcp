@@ -1,7 +1,7 @@
 /**
  * Fidelity eval runner — does an agent use this MCP CORRECTLY from a plain user goal, and does that hold up when
- * MCP_TOOLSETS trims the tool list? Complements the scripted acceptance test suite (kept in a separate project,
- * not in this repository), which names every tool and therefore tests tool behaviour, not tool choice.
+ * MCP_TOOLSETS trims the tool list? Complements the scripted acceptance tests (kept outside this repository),
+ * which name every tool and therefore test tool behaviour, not tool choice.
  *
  * Each scenario × toolset mode runs in a FRESH headless Claude Code session (`claude -p`):
  *  - empty temp working directory (no project CLAUDE.md, no auto-memory for that path)
@@ -73,8 +73,8 @@ function runOne(bin: string, scenario: Scenario, mode: string, run: number, env:
   const work = mkdtempSync(join(tmpdir(), 'dai-fidelity-'));
   const cwd = join(work, 'cwd');
   mkdirSync(cwd);
-  // Debug mode adds server instructions and nudges — it would change what is being measured, so always off here.
-  const serverEnv: Record<string, string> = { ...env, MCP_DEPLOYMENT_MODE: 'local', MCP_DEBUG_MODE: 'false' };
+  // Feedback reporting adds server instructions and nudges — it would change what is being measured, so always off here.
+  const serverEnv: Record<string, string> = { ...env, MCP_DEPLOYMENT_MODE: 'local', MCP_FEEDBACK_REPORTING: 'false' };
   if (mode !== 'all') serverEnv.MCP_TOOLSETS = mode;
   const mcpConfig = join(work, 'mcp.json');
   writeFileSync(mcpConfig, JSON.stringify({ mcpServers: { dai: { command: process.execPath, args: [join(ROOT, 'dist', 'index.js')], env: serverEnv } } }));

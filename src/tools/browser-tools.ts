@@ -26,8 +26,7 @@ export function registerBrowserTools(server: McpServer): void {
       try {
         const browsers = await getAllBrowsers();
         const paged = applyMaxResults(browsers, maxResults);
-        // withPaging adds total/returned/truncated: without them a list cut at maxResults looked complete
-        // (exactly 50 rows, no Edge or Windows Chrome, no sign of truncation).
+        // withPaging adds total/returned/truncated so a list cut at maxResults never looks complete.
         const structured = {
           browsers: paged.items.map(b => ({
             browserName: b.browserName,

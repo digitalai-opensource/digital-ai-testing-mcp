@@ -13,6 +13,18 @@ updates:
       # support TS 7.0"), so `npm run lint` fails. Remove once it ships TS 7 support.
       - dependency-name: "typescript"
         update-types: ["version-update:semver-major"]
+      # @modelcontextprotocol/ext-apps 2.x needs the MCP SDK's version 2; it moves together with the SDK.
+      - dependency-name: "@modelcontextprotocol/ext-apps"
+        update-types: ["version-update:semver-major"]
+    # Minor and patch releases come as ONE pull request a week (runtime and development packages each), instead of one
+    # per package; a major release still gets its own, since it may need code changes.
+    groups:
+      runtime-minor-and-patch:
+        dependency-type: "production"
+        update-types: ["minor", "patch"]
+      development-minor-and-patch:
+        dependency-type: "development"
+        update-types: ["minor", "patch"]
     labels: []                 # no labels — nothing filters or automates on them
 
   # Docker — watches FROM lines in the Dockerfile

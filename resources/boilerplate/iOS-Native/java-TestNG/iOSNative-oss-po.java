@@ -18,14 +18,16 @@ public class LocaliOSTest {
         options.setCapability("digitalai:testName", "[Enter Test Name here]");
         options.setCapability("digitalai:accessKey", "[Enter Your Access key here]");
         options.setCapability("digitalai:deviceQuery", "@os='ios' and @category='[Enter PHONE/TABLET here]'");
-        options.setApp("cloud:com.experitest.ExperiBank");
-        options.setBundleId("com.experitest.ExperiBank");
+        options.setApp("[APP_CLOUD_REF]");
+        options.setBundleId("[BUNDLE_ID]");
         driver = new IOSDriver(URI.create("[Enter Instance here]/wd/hub").toURL(), options);
     }
 
     @Test
-    public void quickStartiOSNativeDemo() {
+    public void [TEST_METHOD]() {
         // [BEGIN_DEMO_STEPS]
+        // Use case: log in to the ExperiBank sample app and send a payment to Switzerland.
+        // Expected outcome: the payment is confirmed and the app is back on its home screen.
         new LoginScreen(driver).login("company", "company")
             .makePayment()
             .fillPayment("0501234567", "John Snow", "50", "Switzerland")

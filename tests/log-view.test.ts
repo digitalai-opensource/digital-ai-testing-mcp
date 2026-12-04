@@ -1,5 +1,5 @@
 /**
- * get_test_log line selection (src/utils/log-view.ts). Regression target: debug-mode intake 2026-10-16 —
+ * get_test_log line selection (src/utils/log-view.ts). Regression target: debug-mode intake —
  * get_test_log averaged ~66k characters per call (maxLines 400 → ~80k, 2000 → ~119k) because Appium log lines
  * are long; contains + maxChars bound the response.
  */
@@ -57,6 +57,13 @@ describe('selectLogLines', () => {
     assert.ok(v.text.endsWith('END'));
     assert.equal(v.charCapped, true, 'a sliced line is a cut and must be reported as one');
     assert.equal(v.truncated, true);
+  });
+
+  it('a log ending with a newline has no extra empty line in its counts', () => {
+    const v = selectLogLines('a\nb\nc\n', { maxLines: 2 });
+    assert.equal(v.totalLines, 3);
+    assert.equal(v.shownLines, 2);
+    assert.equal(v.text, 'b\nc');
   });
 
   it('a filter with no matches returns nothing, not the whole log', () => {

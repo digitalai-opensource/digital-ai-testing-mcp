@@ -5,10 +5,10 @@ import { summarizeRows, pickSection } from '../src/utils/usage-report-summary.js
 
 const LICENSE_USAGE_SAMPLE =
   'Session Start Timestamp,Session End Timestamp,Session Duration (in hours),Username,Project\n' +
-  '1,2,0.5,jane@company.com,Project B\n' +
-  '3,4,1.5,jane@company.com,Project B\n' +
-  '5,6,0.25,bob@company.com,Project A\n' +
-  '7,8,2.0,jane@company.com,Project A\n';
+  '1,2,0.5,jane@company.com,Project A\n' +
+  '3,4,1.5,jane@company.com,Project A\n' +
+  '5,6,0.25,bob@company.com,Project B\n' +
+  '7,8,2.0,jane@company.com,Project B\n';
 
 describe('summarizeRows', () => {
   it('groups by a column and counts occurrences, sorted descending', () => {
@@ -21,6 +21,14 @@ describe('summarizeRows', () => {
       { value: 'bob@company.com', count: 1 },
     ]);
     assert.equal(summary.truncated, false);
+  });
+
+  it('one row per group (a per-project section): says the counts rank nothing and names the hours column to sum', () => {
+    const parsed = parseCsv('Project,Total Duration (in hours)\nProject A,12.5\nProject B,3\nProject C,40\n');
+    const summary = summarizeRows(parsed, { groupBy: 'Project' });
+    assert.match(summary.note ?? '', /exactly one row, so the counts rank nothing.*sumColumn.*Total Duration \(in hours\)/);
+    assert.equal(summarizeRows(parsed, { groupBy: 'Project', sumColumn: 'Total Duration (in hours)' }).note, undefined);
+    assert.equal(summarizeRows(parseCsv(LICENSE_USAGE_SAMPLE), { groupBy: 'Username' }).note, undefined);
   });
 
   it('is case-insensitive when matching the groupBy column name', () => {
@@ -85,13 +93,13 @@ describe('summarizeRows', () => {
 describe('multi-section usage reports (Users Usage, platform 26.2 User Tag column)', () => {
   const USERS_USAGE =
     'Project,Start Date,End Date,Total Reservation Time (hours),Tokens\n' +
-    'Project B,2026-10-01 00:00,2026-10-07 23:59,58.22,no tokens\n' +
-    'Project C,2026-10-01 00:00,2026-10-07 23:59,1.5,no tokens\n' +
+    'Project A,2026-10-01 00:00,2026-10-07 23:59,58.22,no tokens\n' +
+    'Acme POC,2026-10-01 00:00,2026-10-07 23:59,1.5,no tokens\n' +
     '\n' +
     "User ID,Username,User's first name,User's last name,User's email,Project,Total Duration (in hours),Tokens,User Tag\n" +
-    '1,alice,Alice,A,alice@x.com,Project B,2.0,0,france\n' +
-    '2,bob,Bob,B,bob@x.com,Project C,0.5,0,"team-a, team-b"\n' +
-    '3,carol,Carol,C,carol@x.com,Project C,1.0,0,\n';
+    '1,alice,Alice,A,alice@x.com,Project A,2.0,0,france\n' +
+    '2,bob,Bob,B,bob@x.com,Project B,0.5,0,"team-a, team-b"\n' +
+    '3,carol,Carol,C,carol@x.com,Acme POC,1.0,0,\n';
 
   it('picks the section that has the groupBy column; Project stays on the summary table', () => {
     const sections = parseCsvSections(USERS_USAGE);

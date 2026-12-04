@@ -2,7 +2,7 @@
  * The inline report view (MCP Apps): the view's HTML, the script that runs in the client's frame (against a fake App
  * class and document), which tools name the view, and when an answer may say the report is shown inline.
  * The view was rendered live in headless Chrome with the reference host bridge under a deny-by-default content policy
- * (2026-11-24): report drawn, tabs switch, download request sent.
+ *: report drawn, tabs switch, download request sent.
  */
 import { describe, it, afterEach } from 'vitest';
 import assert from 'node:assert/strict';
@@ -209,10 +209,11 @@ describe('which tools and which clients', () => {
     // Claude Desktop fetches the view only when the first result arrives: waiting for that fetch sent every first report
     // of a server run down the old route (the agent wrote the file out under a report already on screen).
     assert.equal(viewActive(), true, 'declared is enough: the view need not have been fetched yet');
-    assert.match(reportViewStatusLine(), /this client supports MCP Apps; view not loaded yet/);
+    // A client can draw from a view it cached earlier: with no read here the line says nothing about loading.
+    assert.equal(reportViewStatusLine(), 'Inline report view: this client supports MCP Apps (reports are shown inline)');
     noteViewRead();
     assert.equal(viewActive(), true);
-    assert.match(reportViewStatusLine(), /this client supports MCP Apps; view loaded 1 time, last \d+ s ago/);
+    assert.match(reportViewStatusLine(), /this client supports MCP Apps \(reports are shown inline\); view fetched 1 time by this server, last \d+ s ago/);
     setUiCapabilityProvider(() => false);
     assert.equal(viewActive(), false, 'a fetch by a client that did not declare views changes nothing');
     assert.match(reportViewStatusLine(), /did not declare MCP Apps support/);
@@ -224,11 +225,11 @@ describe('which tools and which clients', () => {
     const tools = await connectTools(registerReportTools);
     const listed = (await tools.client.listResources()).resources.find((r) => r.uri === REPORT_VIEW_URI);
     assert.equal(listed?.mimeType, VIEW_MIME_TYPE);
-    assert.match(reportViewStatusLine(), /view not loaded yet/);
+    assert.doesNotMatch(reportViewStatusLine(), /not loaded|fetched/);
     const read = await tools.client.readResource({ uri: REPORT_VIEW_URI });
     assert.equal(read.contents[0].mimeType, VIEW_MIME_TYPE);
     assert.match(String((read.contents[0] as { text?: string }).text), /^<!DOCTYPE html>/);
-    assert.match(reportViewStatusLine(), /view loaded 1 time/);
+    assert.match(reportViewStatusLine(), /view fetched 1 time by this server/);
     await tools.close();
   });
 });

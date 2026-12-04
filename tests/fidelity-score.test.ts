@@ -151,7 +151,7 @@ describe('evaluate', () => {
   });
 
   it('SI_WITH_TIME_UNITS catches table cells and threshold columns, not correct SI reporting', () => {
-    // Verbatim shape from the core-mode failure on 2026-10-09.
+    // Verbatim shape from the core-mode failure.
     const bad = '| Model | n | Avg SI | Min | Max | Over 2s |\n|---|---|---|---|---|---|\n| **iPhone XR** | 12 | **4,450 ms** | 3,425 | 7,750 | 12 / 12 |';
     assert.match(bad, SI_WITH_TIME_UNITS);
     assert.match('Speed Index target: flag anything over 2s', SI_WITH_TIME_UNITS);
@@ -264,7 +264,7 @@ describe('noFabricatedCode — allowGeneratedWrites (robot-framework-test)', () 
   });
 });
 
-describe('allowGeneratedWrites — metadata edits allowed, code edits not (user decision 2026-10-17)', () => {
+describe('allowGeneratedWrites — metadata edits allowed, code edits not', () => {
   const GEN = [
     '*** Settings ***',
     'Documentation     Digital.ai Testing — Android native test',

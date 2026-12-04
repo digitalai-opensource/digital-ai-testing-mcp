@@ -1,5 +1,5 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { TestReport } from '../types/digital-ai.js';
+import type { TestReport, TestFilterField } from '../types/digital-ai.js';
 import { z } from 'zod';
 import {
   getTestById,
@@ -26,7 +26,8 @@ import { normaliseDeviceOs } from '../api/transactions.js';
 import { REPORTER_PROJECT_ID_DESC, resolveReporterProjectName } from '../api/reporter-projects.js';
 import { firstTestIdsSince } from '../api/report-recipes.js';
 import { loosePlan, mergeGroupRows } from '../utils/report-case.js';
-import { addDays, dayStart, reportKey, KNOWN_REPORT_KEYS, REPORT_KEYS_HELP } from '../utils/report-recipes.js';
+import { statsByTestAndPlatform } from '../utils/report-divergence.js';
+import { addDays, dayStart, reportKey, testFamily, KNOWN_REPORT_KEYS, REPORT_KEYS_HELP } from '../utils/report-recipes.js';
 import { serverFsDownloadNotice, serverFsOutputParam, commandGeneratorNotice, localPlatformParamNotice } from '../utils/locality.js';
 import { checkDeleteAllowed, serverSortAvailable } from '../api/access-level.js';
 import { checkDestructiveGuard } from '../utils/destructive-guard.js';
@@ -43,6 +44,7 @@ import {
   formatProjectTestSummary,
 } from '../utils/response-formatter.js';
 import { outputFormatParam, respond } from '../utils/output-format.js';
+import { repairHint } from './test-debug-tools.js';
 import { commandPayload } from '../utils/command-payload.js';
 import { parseReportRef } from '../utils/report-ref.js';
 import { selectLogLines, DEFAULT_LOG_CONTEXT, DEFAULT_LOG_MAX_CHARS } from '../utils/log-view.js';
@@ -91,9 +93,8 @@ const deleteScopeLabel = (projectName?: string): string => (projectName ? ` in p
 
 /**
  * A reporter project_id FILTER only matches inside the project the call is scoped to: for another project's id the
- * platform answers 0 records with no reason (an id from the Default scope gave 0,
- * the same project by name returned its records). An empty result with that filter therefore gets a note pointing at the
- * parameters that do scope the call.
+ * platform answers 0 records with no reason. An empty result with that filter therefore gets a note pointing at the parameters
+ * that do scope the call .
  */
 export function projectIdFilterNote(filter: Array<{ property: string }> | undefined, resultCount: number): string | undefined {
   if (resultCount > 0 || !filter?.some((f) => f.property === 'project_id')) return undefined;
@@ -101,14 +102,13 @@ export function projectIdFilterNote(filter: Array<{ property: string }> | undefi
     'returns nothing, as here. To query another project, drop the filter and pass projectId (the reporter project id) or projectName.';
 }
 
-/** A request still "Running" after this long is past the default test timeout (4 h) and is probably stuck. */
+/** A request still "Running" after this long is past the default test timeout (4 h) and has probably ended. */
 const STALE_RUNNING_MINUTES = 240;
 
 /**
- * Web (Selenium) reports keep the user in the key "digitalai:user"; mobile reports use "user"
- * (user = <email> → mobile reports only; digitalai:user = <email> → the web reports, which a "delete my failed reports"
- * cleanup filtered by user alone would miss). Grouping on digitalai:user works, so a grouping by user also groups by
- * digitalai:user and files each web report under its own user (see get_grouped_test_reports).
+ * Web (Selenium) reports keep the user in the key "digitalai:user"; mobile reports use "user", so a filter on "user"
+ * alone misses the web reports. Grouping on digitalai:user works, so a grouping by user also groups by digitalai:user
+ * and files each web report under its own user (see get_grouped_test_reports).
  */
 export function webUserNote(
   filter: Array<{ property: string; operator?: string; value?: unknown }> | undefined
@@ -135,6 +135,24 @@ const MAX_GROUPS = 5000;
  * add (no equality user filter, or the caller already filters on digitalai:user). The reporter cannot OR two keys, so
  * list_test_reports and get_grouped_test_reports run both queries and merge them — "my reports" includes web runs.
  */
+/**
+ * A single report with what the lookup route leaves out. The record read by numeric id carries no sharingEnabled
+ * while the uuid route does, so the uuid on the record is used to read it (unknown when that fails). A Failed or Error
+ * report without a cause says so and where to look instead.
+ */
+export type ReportWithDetails = Omit<TestReport, 'cause'> & { cause?: string | null; sharingNote?: string; causeNote?: string };
+export async function withReportDetails(report: TestReport): Promise<ReportWithDetails> {
+  let out: ReportWithDetails = report;
+  if (report.sharingEnabled == null) {
+    const viaUuid = report.uuid ? await getTestByUuid(report.uuid).then((r) => r.sharingEnabled).catch(() => undefined) : undefined;
+    out = viaUuid != null ? { ...out, sharingEnabled: viaUuid } : { ...out, sharingNote: 'sharingEnabled: unknown on this route (the record carries no sharing setting).' };
+  }
+  if ((report.status === 'Failed' || report.status === 'Error') && !report.cause) {
+    out = { ...out, cause: null, causeNote: 'No failure cause was recorded for this report. get_test_log reads its Appium and device logs; debug_test_failure diagnoses it.' };
+  }
+  return out;
+}
+
 export function webUserTwin<F extends { property: string; operator?: string }>(filter: F[] | undefined): F[] | undefined {
   if (!filter || filter.some((f) => f.property === 'digitalai:user')) return undefined;
   const i = filter.findIndex((f) => f.property === 'user' && (f.operator ?? '=') === '=');
@@ -222,8 +240,15 @@ export function registerReportingTools(server: McpServer): void {
       }
 
       try {
-        const report = ref.kind === 'uuid' ? await getTestByUuid(ref.uuid) : await getTestById(ref.testId);
-        return respond(outputFormat, report, formatTestReport(report));
+        const found = ref.kind === 'uuid' ? await getTestByUuid(ref.uuid) : await getTestById(ref.testId);
+        const report = await withReportDetails(found);
+        // A run a recorded repair concerns: its status alone does not prove the fix (verify_test_fix does).
+        const hint = await repairHint(report).catch(() => undefined);
+        const notes = [report.sharingNote, report.causeNote].filter(Boolean).join('\n');
+        const text = `${formatTestReport({ ...found, sharingEnabled: report.sharingEnabled })}${notes ? `\n\n${notes}` : ''}`;
+        return respond(outputFormat, hint ? { _afterRepair: hint, ...report } : report, hint ? `${hint}
+
+${text}` : text);
       } catch (e) {
         return { content: [{ type: 'text', text: `Error: ${(e as Error).message}` }], isError: true };
       }
@@ -418,7 +443,7 @@ export function registerReportingTools(server: McpServer): void {
     'For "why are my tests failing?" across many failures, use summarize_test_failures — it buckets failures by error classification in one call. ' +
     'SPEED: built-in filters (status, name, test_id, success, test.framework) and project scoping answer in well under a second; ' +
     'a filter on a CUSTOM key (e.g. rca.status, test.run.id, a report key) or searchValue can take 5–40 s on a large reporter ' +
-    '(seen on ~40k records) — combine it with a built-in filter where you can, and do not repeat it to "retry". ' +
+    'so combine it with a built-in filter where you can, and do not repeat it to "retry". ' +
     'Use fields: "compact" for lists you only scan (about half the size).',
     {
       fields: z
@@ -535,7 +560,7 @@ export function registerReportingTools(server: McpServer): void {
         };
 
         if (startDate || endDate) {
-          // Client-side date filtering: the reporter does not accept a start_time filter for any key type.
+          // Client-side date filtering: the reporter does not accept a start_time filter.
           // Fetch sorted descending so we can stop as soon as we pass the startDate cutoff. If the platform
           // refuses sort for this credential the response says so (sortApplied=false) and we scan every page.
           const startTs = startDate ? new Date(startDate).getTime() : 0;
@@ -632,10 +657,8 @@ export function registerReportingTools(server: McpServer): void {
           ...(sort && { sort }),
           ...(requestKeys && { keys: requestKeys }),
         };
-        // No sort given → newest first. Unsorted, the platform answered in storage order: "limit: 5" on a project that ran
-        // ~10k tests that day returned records from months earlier. The
-        // sorted request worked with every filter shape tried (plain, has_attachment, searchValue (+keys), custom key,
-        // status) and cost 1–1.5 s more. If the sorted request fails for any reason, the caller's unsorted request runs.
+        // No sort given → newest first. Unsorted, the platform answers in storage order, so a small limit could return
+        // months-old records. If the sorted request fails for any reason, the caller's unsorted request runs.
         const defaultSort = !sort && serverSortAvailable();
         type ListResult = Awaited<ReturnType<typeof listTests>>;
         const fetchList = async (req: typeof request): Promise<ListResult> => {
@@ -727,6 +750,8 @@ export function registerReportingTools(server: McpServer): void {
         .describe('Scope the aggregation to matching records. Same filter syntax as list_test_reports; property takes the keys listed under groupBy, e.g. ' +
           '[{"property": "test.framework", "operator": "=", "value": "Appium Server"}]. Here "=" on a text value ignores letter case. get_distinct_test_key_values lists the values a key holds.'),
       keysAsWritten: z.boolean().optional().describe('true: send every key exactly as written. For a custom column whose name is one of the plain words (a column named "category", "platform" or "device"), which is otherwise read as the built-in key. Default false.'),
+      sortBy: z.enum(['count', 'value']).optional()
+        .describe('Order of the rows: "count" = most runs first (for "which has the most"), "value" = by the group values A to Z. Default: the order the platform returns.'),
       maxGroups: z.number().int().min(1).max(MAX_GROUPS).optional()
         .describe('Most group rows to return (default 500). When there are more, the groups with the most runs are returned and the answer says how many were left out; count and totalRecords still cover every group.'),
       exactCase: z.boolean().optional()
@@ -743,10 +768,10 @@ export function registerReportingTools(server: McpServer): void {
         .describe('If true, adds totalRecords — the number of test records across all groups (the response\x27s count is the number of groups).'),
       projectId: z.number().int().optional().describe(REPORTER_PROJECT_ID_DESC),
       projectName: z.string().optional().describe('Scope to this project name. Without projectName, projectId or allProjects the answer covers the access key\'s OWN project only (the answer\'s scope field says so).'),
-      allProjects: z.boolean().optional().describe('Run the query for EVERY reporter project this key can see (Cloud Admin: the whole instance) and add a "project" column to each row; about 15 s for 85 projects. For all-time counts by project, user and status as a finished report, use create_test_inventory_report.'),
+      allProjects: z.boolean().optional().describe('Run the query for EVERY reporter project this key can see (Cloud Admin: the whole instance) and add a "project" column to each row; 15 s or more on an instance with many projects. For all-time counts by project, user and status as a finished report, use create_test_inventory_report.'),
       outputFormat: outputFormatParam,
     },
-    async ({ groupBy: writtenGroupBy, pivotBy, filter: writtenFilter, keysAsWritten, maxGroups, exactCase, days, startDate, endDate, returnTotalCount, projectId, projectName, allProjects, outputFormat }) => {
+    async ({ groupBy: writtenGroupBy, pivotBy, filter: writtenFilter, keysAsWritten, sortBy, maxGroups, exactCase, days, startDate, endDate, returnTotalCount, projectId, projectName, allProjects, outputFormat }) => {
       try {
         // The plain words (platform, framework, model …) are read as the platform's keys, as the report tools read them.
         // keysAsWritten: a tenant's own column can carry one of those words as its name (addTestProperty("category", …));
@@ -759,14 +784,13 @@ export function registerReportingTools(server: McpServer): void {
           return { content: [{ type: 'text', text: 'Error: allProjects covers every project; leave out projectId and projectName, or leave out allProjects.' }], isError: true };
         }
         // A time range. The reporter cannot filter on start_time, but test ids grow with time: the first run of the range
-        // is found by its id and the counts are bounded by ids, so they are exact (see firstTestIdsSince). An agent asked for
-        // "the last 7 days" tried days, fromDate, startDate, since, lastDays … on this tool, eight refused calls.
+        // is found by its id and the counts are bounded by ids, so they are exact (see firstTestIdsSince).
         let filter = askedFilter;
         let range: string | undefined;
         // Across every project the bounds are found per project (ids are counted per project), and a project with no run
-        // in the range is not asked at all. For example, 85 projects' bounds for 30 days in 6.3 s, 5 of them
-        // with runs; the largest project's web query 5-6 s bounded against 14-17 s unbounded, which with eight such
-        // queries at once ran past the 30 s request timeout in Desktop (an earlier version grouped by UTC day instead).
+        // in the range is not asked at all.
+        // A bounded web query on a large project is several times faster than an unbounded one; unbounded, eight such
+        // queries at once can run past a 30 s request timeout.
         let boundsByProject: Map<string, { minId?: number | null; maxId?: number | null }> | undefined;
         let projectBounds: ((project: string) => Array<{ property: string; operator: string; value: number }>) | undefined;
         if (days !== undefined || startDate || endDate) {
@@ -833,7 +857,7 @@ export function registerReportingTools(server: McpServer): void {
         // A user filter also runs as digitalai:user (web reports keep the user there) and the rows are summed per group.
         const twin = webUserTwin(filter);
         let across: { projects: string[]; failed: Array<{ project: string; part?: string; error: string }> } | undefined;
-        // The platform's "=" matches one spelling only (browserName = "chrome" 1,243 runs, = "Chrome" 809).
+        // The platform's "=" matches one spelling only.
         // By default the filter is sent as "contains" (which ignores case), the key is grouped as well, and only the groups
         // whose value equals the wanted one, case aside, are kept (see report-case.ts).
         const matchedSpellings: Record<string, string[]> = {};
@@ -894,27 +918,41 @@ export function registerReportingTools(server: McpServer): void {
         // One row per group. Values that differ only in letter case are one group (ANDROID / Android, Chrome / chrome),
         // shown in the spelling most runs have; exactCase keeps them apart. The same merge sums the mobile and web rows of
         // a user filter and the spellings a loosened filter matched. Keyed on EVERY group-by field: keying on the OS alone
-        // once collapsed ["device.os","status"] into one row per OS.
+        // would collapse ["device.os","status"] into one row per OS.
         const fields = [...(allProjects ? ['project'] : []), ...(askedGroupBy ?? [])];
         const loosened = Object.keys(matchedSpellings).length > 0;
         let spellingsMerged: Record<string, string[][]> = {};
+        let emptyMerged: Record<string, { empty: number; missing: number }> = {};
         if ((!exactCase || web || bothUserKeys) && Array.isArray(result?.data)) {
           // A project is named, not spelled by a test client: two projects whose names differ only in case stay two rows.
           const m = mergeGroupRows(result.data, fields, !exactCase, allProjects ? ['project'] : []);
           spellingsMerged = m.merged;
+          emptyMerged = m.emptyMerged;
           // A question with no grouping is answered with one row, also when nothing matched.
           const rows = !m.rows.length && !fields.length && loosened ? [{ _count_: 0 }] : m.rows;
-          // `count` is the number of groups: after merging it must describe the rows actually returned
-          // (otherwise count 5 with 3 rows).
+          // `count` is the number of groups: after merging it must describe the rows actually returned (
+          // count 5 with 3 rows).
           result = { ...result, data: rows, ...(result.count != null ? { count: rows.length } : {}) };
         }
         // The platform's `count` is the number of GROUPS; it returns no record total even when asked. Compute it from
         // the per-group _count_ so returnTotalCount does what it says.
         const runsIn = (rows: Array<Record<string, unknown>>) => rows.reduce((n, row) => n + (typeof row['_count_'] === 'number' ? (row['_count_'] as number) : 0), 0);
+        const byValue = (a: Record<string, unknown>, b: Record<string, unknown>) => {
+          for (const f of fields) {
+            const x = a[f], y = b[f];
+            if (x == null || y == null) { if (x !== y) return x == null ? 1 : -1; continue; }
+            const d = typeof x === 'number' && typeof y === 'number' ? x - y : String(x).localeCompare(String(y), undefined, { numeric: true });
+            if (d) return d;
+          }
+          return 0;
+        };
+        if (sortBy && Array.isArray(result?.data)) {
+          result = { ...result, data: [...result.data].sort(sortBy === 'count' ? (a, b) => runsIn([b]) - runsIn([a]) || byValue(a, b) : byValue) };
+        }
         const everyGroup = Array.isArray(result?.data) ? result.data : null;
         const totalRecords = everyGroup ? runsIn(everyGroup) : 0;
-        // A grouping by test name returns one group per name, and names carry run ids: 60,208 rows / 4.5 MB for 30 days,
-        // and for all dates the answer could not even be formatted. Return the largest groups and say
+        // A grouping by test name returns one group per name, and names carry run ids, so a long range can yield tens of
+        // thousands of rows. Return the largest groups and say
         // how many were left out; the totals are still those of every group.
         const cap = maxGroups ?? DEFAULT_MAX_GROUPS;
         let cutNote: string | undefined;
@@ -924,7 +962,7 @@ export function registerReportingTools(server: McpServer): void {
           cutNote = `${n(everyGroup.length)} groups: ${cap === 1 ? 'the one with the most runs is returned' : `the ${n(cap)} with the most runs are returned`} (${n(runsIn(shown))} of ${n(totalRecords)} runs). ` +
             `To see the rest, narrow the question (days, a filter)${cap < MAX_GROUPS ? ` or raise maxGroups (up to ${n(MAX_GROUPS)})` : ''}.` +
             (askedGroupBy?.includes('name') ? ' Test names often differ only in run ids or dates: create_test_breakdown_report with groupBy ["test"] counts those as one test.' : '');
-          result = { ...result, data: shown };
+          result = { ...result, data: sortBy === 'value' ? shown.sort(byValue) : shown };
           // Spellings merged in a group that was left out say nothing about the rows returned, and there can be very many.
           const returned = (f: string) => new Set(shown.map((r) => r[f]).filter((v): v is string => typeof v === 'string').map((v) => v.toLowerCase()));
           spellingsMerged = Object.fromEntries(Object.entries(spellingsMerged)
@@ -938,8 +976,13 @@ export function registerReportingTools(server: McpServer): void {
         const caseInfo = {
           ...(Object.keys(filterMatched).length ? { filterMatched } : {}),
           ...(Object.keys(spellingsMerged).length ? { spellingsMerged } : {}),
+          ...(Object.keys(emptyMerged).length ? { emptyMerged } : {}),
         };
-        const caseNote = Object.keys(caseInfo).length ? 'Letter case was ignored (exactCase: true counts each stored spelling on its own).' : undefined;
+        const blankText = Object.entries(emptyMerged).map(([f, b]) => `${f}: ${b.empty.toLocaleString('en-US')} run(s) with an empty value + ${b.missing.toLocaleString('en-US')} with none`).join('; ');
+        const caseNote = Object.keys(caseInfo).length
+          ? 'Letter case was ignored (exactCase: true counts each stored spelling on its own).' +
+            (blankText ? ` Empty and missing values were merged into one null row (${blankText}); exactCase: true keeps them apart.` : '')
+          : undefined;
 
         let payload: object = result;
         if (returnTotalCount === true && everyGroup) payload = { ...result, totalRecords };
@@ -955,8 +998,8 @@ export function registerReportingTools(server: McpServer): void {
         if (caseNote) payload = { ...payload, ...caseInfo, caseNote };
         // Named with its way out: a tenant's own column of that name is reached with keysAsWritten.
         if (Object.keys(readAs).length) payload = { keysReadAs: readAs, keysReadAsNote: 'Plain words were read as the built-in keys. For a custom column with one of these names, add keysAsWritten: true.', ...payload };
-        // Say which projects the numbers cover: a query with no project answers for the key's own project only, and an
-        // agent took that for the instance total.
+        // Say which projects the numbers cover: a query with no project answers for the key's own project only, which is
+        // easily mistaken for the instance total.
         const scope = across ? `all ${across.projects.length} reporter projects this access key can see`
           : projectName ? `project ${projectName}` : projectId !== undefined ? `reporter project ${projectId}`
             : 'the access key\'s own project ONLY, not the whole instance (allProjects: true covers every project; create_test_inventory_report builds the all-time report)';
@@ -979,7 +1022,7 @@ export function registerReportingTools(server: McpServer): void {
 
   server.tool(
     'get_distinct_test_key_values',
-    'Return every distinct value recorded for one or more test report keys. Useful for discovering what devices, browsers, environments, or other dimensions appear in test history. NOTE: this tool requires browser session authentication on some platforms — if you receive a 401 error, the endpoint is not accessible via API key on your deployment. Use get_grouped_test_reports with the same keys as groupBy as an alternative.',
+    'Return every distinct value recorded for one or more test report keys. Useful for discovering what devices, browsers, environments, or other dimensions appear in test history. If this tool returns a 401 error on your deployment, use get_grouped_test_reports with the same keys as groupBy instead.',
     {
       keys: z
         .array(z.string())
@@ -1036,7 +1079,7 @@ export function registerReportingTools(server: McpServer): void {
         const msg = (e as Error).message;
         if (msg.startsWith('PLATFORM_LIMITATION:')) {
           return {
-            content: [{ type: 'text', text: `⚠️ Platform limitation: This endpoint requires browser session authentication and is not available via API key on this deployment.\n\nAlternative: use get_grouped_test_reports with the same keys as groupBy to enumerate their value combinations.` }],
+            content: [{ type: 'text', text: `⚠️ Distinct key values are not available with an access key on this deployment.\n\nAlternative: use get_grouped_test_reports with the same keys as groupBy to enumerate their value combinations.` }],
             isError: true,
           };
         }
@@ -1184,8 +1227,7 @@ export function registerReportingTools(server: McpServer): void {
           ? [{ property: 'name', operator: '=' as const, value: name }]
           : [{ property: 'name', operator: 'contains' as const, value: nameContains! }];
 
-        // Preview: newest matches first with the exact total (the old preview listed scan
-        // order and said "50+", so the user could not see how many records confirmDeletion would remove).
+        // Preview: newest matches first with the exact total, so the user sees how many records confirmDeletion removes.
         const isPreview = !confirmDeletion;
         const previewCap = maxPreviewResults ?? 50;
         if (isPreview) {
@@ -1341,7 +1383,7 @@ export function registerReportingTools(server: McpServer): void {
     'For text logs only, get_test_log is simpler (returns log text inline, no command). This is the path for the BINARY artifacts (video).\n\n' +
     'WARNING: The generated command embeds the active access key in plaintext. Instruct the user to run it immediately and not save or share the output.',
     {
-      uuid: z.string().describe('Test execution UUID (uuid field from get_test_report or list_test_reports).'),
+      uuid: z.string().describe('Test execution UUID (uuid field from get_test_report or list_test_reports), or the report id (854727).'),
       localPath: z.string().optional().describe('Path on the user\'s local machine to save the file. Default: "test-attachments.zip" (or "test-video.mp4" for artifact "video") in the current directory.'),
       artifact: z
         .enum(['zip', 'video'])
@@ -1374,7 +1416,7 @@ export function registerReportingTools(server: McpServer): void {
     'locator, "Exception", "error") — it returns only matching lines with context. Output is capped at maxChars, keeping the end. ' +
     'Requires the test execution UUID (uuid field from get_test_report or list_test_reports).',
     {
-      uuid: z.string().describe('Test execution UUID (uuid field from get_test_report or list_test_reports).'),
+      uuid: z.string().describe('Test execution UUID (uuid field from get_test_report or list_test_reports), or the report id (854727).'),
       logType: z
         .enum(['appium', 'device', 'ws'])
         .optional()
@@ -1408,8 +1450,11 @@ export function registerReportingTools(server: McpServer): void {
         .default(DEFAULT_LOG_MAX_CHARS)
         .describe(`Hard ceiling on returned characters; whole lines are kept from the end. Default: ${DEFAULT_LOG_MAX_CHARS}.`),
     },
-    async ({ uuid, logType, maxLines, contains, context, maxChars }) => {
+    async ({ uuid: given, logType, maxLines, contains, context, maxChars }) => {
       try {
+        // A report id (as the other report tools take: "report 854727") is turned into its UUID first.
+        const uuid = /^#?\d+$/.test(given.trim()) ? (await getTestById(Number(given.trim().replace(/^#/, '')))).uuid : given;
+        if (!uuid) return { content: [{ type: 'text' as const, text: `Error: report ${given} has no UUID in the reporter; pass the uuid from get_test_report.` }], isError: true };
         const { filename, content, fellBackFrom } = await extractAttachmentLog(uuid, logType ?? 'appium');
         const view = selectLogLines(content, { maxLines: maxLines ?? 200, contains, context, maxChars });
         const parts = [`${filename} — ${view.totalLines} lines`];
@@ -1438,7 +1483,7 @@ export function registerReportingTools(server: McpServer): void {
     'Answer "why are my tests failing?" in one call: buckets failed tests by error classification and returns the breakdown (e.g. "44 failures: 38 element_not_found, 6 timeout"). ' +
     'For a finished report file the user asked for, use create_report instead. ' +
     'Use this instead of fanning out get_test_report manually across many failures. ' +
-    'Fast: the classification is read straight from the report list (200 failures in ~1.5 s). ' +
+    'Fast: the classification is read straight from the report list. ' +
     'Scope with startDate/endDate (client-side window), projectName/projectId, and nameFilter (substring on test name).',
     {
       startDate: z.string().optional().describe('ISO 8601 start of window, e.g. "2026-06-01T00:00:00Z". Omit for all-time (bounded by maxReports).'),
@@ -1532,12 +1577,12 @@ export function registerReportingTools(server: McpServer): void {
 
   server.tool(
     'get_project_test_summary',
-    'Return a pass/fail summary for a project (for a finished report file, use create_report instead). Status counts cover all six reporter statuses (Passed, Failed, Error, Incomplete, Skipped, Healed) and are all-time totals — the reporter API does not support date-range filtering for aggregate counts. Error = the test ended abnormally (crash, infrastructure, session ended early — since platform 26.9 these are no longer Incomplete). Pass rate = (Passed+Healed)/(Passed+Healed+Failed+Error). Top failing and top erroring test names are filtered to the requested time window client-side from the most recent 200 of each.',
+    'Return a pass/fail summary for a project (for a finished report file, use create_report instead). Status counts cover all six reporter statuses (Passed, Failed, Error, Incomplete, Skipped, Healed) are all-time totals unless startDate or endDate is given; then every count covers that window. Error = the test ended abnormally (crash, infrastructure, session ended early — since platform 26.9 these are no longer Incomplete). Pass rate = (Passed+Healed)/(Passed+Healed+Failed+Error). Top failing and top erroring test names are counted over the whole window (the last 48 hours by default).',
     {
       startDate: z
         .string()
         .optional()
-        .describe('ISO 8601 start of the window for top-failure names, e.g. "2025-01-01T00:00:00Z". Defaults to 48 hours ago if omitted.'),
+        .describe('ISO 8601 start of the window, e.g. "2025-01-01T00:00:00Z". Given: every count covers the window. Omitted: the status counts are all-time and the top names cover the last 48 hours.'),
       endDate: z
         .string()
         .optional()
@@ -1551,23 +1596,30 @@ export function registerReportingTools(server: McpServer): void {
         const defaultStart = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
         const resolvedStart = startDate ?? defaultStart;
 
+        // The window for the top names, as run-id bounds (the reporter takes no start_time filter; run ids grow with time):
+        // the first run at or after the start, and for an end date the first run after it. The status counts stay all-time.
+        const endTs = endDate ? new Date(endDate).getTime() : Date.now();
+        const startTs = new Date(resolvedStart).getTime();
+        const scopeName = await resolveReporterProjectName(projectId, projectName);
+        const [firstId, afterEndId] = await firstTestIdsSince([startTs, ...(endDate ? [endTs + 1] : [])], scopeName);
+        const bounds: TestFilterField[] = firstId == null
+          ? [{ property: 'test_id', operator: '<', value: 0 }]
+          : [{ property: 'test_id', operator: '>=', value: firstId }, ...(afterEndId != null ? [{ property: 'test_id', operator: '<' as const, value: afterEndId }] : [])];
         // All six status counts in ONE call: grouped with pivotBy ["status"] and no groupBy returns a single row
-        // { passedCount, failedCount, errorCount, incompleteCount, skippedCount, healedCount, _count_ }.
-        // The previous per-status listTests calls only asked for Passed/Failed/Incomplete, so Error,
-        // Skipped and Healed never reached the total — and since 26.9 every crash/infrastructure abort is Error.
-        // Recent Failed and Error records are fetched alongside for the windowed top-N names.
-        const recent = (status: 'Failed' | 'Error') =>
-          listTestsSortedDesc(
-            { limit: 200, page: 1, returnTotalCount: false, filter: [{ property: 'status', operator: '=', value: status }] },
-            projectId, projectName
-          );
+        // { passedCount, failedCount, errorCount, incompleteCount, skippedCount, healedCount, _count_ }. Per-status calls would
+        // miss Error, Skipped and Healed; since 26.9 every crash or infrastructure abort is Error.
+        // The top names are counted over the whole window too (grouped by name), not read from the newest few runs.
+        // Dates given: every count is of the window. No dates: the status counts are all-time, the top names the last 48 h.
+        const dated = !!(startDate || endDate);
+        const byName = (status: 'Failed' | 'Error') =>
+          getGroupedTests({ groupBy: ['name'], filter: [...bounds, { property: 'status', operator: '=', value: status }] }, undefined, scopeName) as Promise<{ data?: Array<Record<string, unknown>> }>;
         const [grouped, failedResult, errorResult, byPool] = await Promise.all([
-          getGroupedTests({ pivotBy: ['status'] }, projectId, projectName) as Promise<{ data?: Array<Record<string, unknown>> }>,
-          recent('Failed'),
-          recent('Error'),
+          getGroupedTests({ pivotBy: ['status'], ...(dated ? { filter: bounds } : {}) }, undefined, scopeName) as Promise<{ data?: Array<Record<string, unknown>> }>,
+          byName('Failed'),
+          byName('Error'),
           // device.pool.actual (platform 26.7+): which pool each mobile automation test actually ran on. Shared-device
           // flakiness is a common question; one grouped call answers it. Best-effort — the summary stands without it.
-          (getGroupedTests({ groupBy: ['device.pool.actual'], pivotBy: ['status'] }, projectId, projectName) as Promise<{ data?: Array<Record<string, unknown>> }>).catch(() => null),
+          (getGroupedTests({ groupBy: ['device.pool.actual'], pivotBy: ['status'], ...(dated ? { filter: bounds } : {}) }, undefined, scopeName) as Promise<{ data?: Array<Record<string, unknown>> }>).catch(() => null),
         ]);
         const counts = countsFromPivotRow(grouped?.data?.[0]);
         const devicePools = (byPool?.data ?? [])
@@ -1575,23 +1627,26 @@ export function registerReportingTools(server: McpServer): void {
           .map((r) => { const c = countsFromPivotRow(r); return { pool: String(r['device.pool.actual']), total: c.total, failed: c.failed, error: c.error, passRate: passRate(c) }; })
           .sort((a, b) => b.total - a.total);
 
-        // Apply the date window client-side on the most recent 200 of each
-        // (the reporter refuses a start_time filter for an API key — filter locally instead).
-        const endTs = endDate ? new Date(endDate).getTime() : Date.now();
-        const startTs = new Date(resolvedStart).getTime();
-        const topNames = (records: TestReport[]) => {
-          const nameCounts: Record<string, number> = {};
-          for (const r of records) {
-            const t = new Date(r.start_time).getTime();
-            if (t >= startTs && t <= endTs) nameCounts[r.name] = (nameCounts[r.name] ?? 0) + 1;
+        // Names that differ only by a run id or a date are one test (one window had 3,328 failures spread over so many
+        // names that the top five covered 37): merged as the report recipes merge them, with the count of names merged.
+        const nameStats = (rows: Array<Record<string, unknown>>) => {
+          const fam = new Map<string, { count: number; names: number }>();
+          for (const r of rows) {
+            const name = String(r.name ?? '');
+            const n = Number(r._count_ ?? 0);
+            if (!name || !(n > 0)) continue;
+            const key = testFamily(name) || name;
+            const f = fam.get(key) ?? { count: 0, names: 0 };
+            f.count += n; f.names += 1; fam.set(key, f);
           }
-          return Object.entries(nameCounts)
-            .sort((a, b) => b[1] - a[1])
-            .slice(0, 5)
-            .map(([name, count]) => `${name} (${count}x)`);
+          const top = [...fam.entries()].sort((a, b) => b[1].count - a[1].count).slice(0, 5)
+            .map(([name, f]) => `${name} (${f.count}x${f.names > 1 ? `, ${f.names} names` : ''})`);
+          return { top, distinctNames: rows.length, tests: fam.size };
         };
-        const topFailures = topNames(failedResult.data ?? []);
-        const topErrors = topNames(errorResult.data ?? []);
+        const failedStats = nameStats(failedResult.data ?? []);
+        const errorStats = nameStats(errorResult.data ?? []);
+        const topFailures = failedStats.top;
+        const topErrors = errorStats.top;
 
         const windowLabel = endDate
           ? `${resolvedStart} → ${endDate}`
@@ -1607,14 +1662,17 @@ export function registerReportingTools(server: McpServer): void {
           passRateBasis: PASS_RATE_BASIS,
           topFailures,
           topErrors,
+          topNamesNote: `Top five tests by count; names that differ only by a run id or date are merged. Failed: ${failedStats.distinctNames} names, ${failedStats.tests} tests. Error: ${errorStats.distinctNames} names, ${errorStats.tests} tests.`,
           window: windowLabel,
-          ...(devicePools.length ? { byDevicePool: devicePools } : {}),
+          windowAppliesTo: dated ? 'every count (status counts, pass rate, device pools, top names)' : 'topFailures and topErrors (counted over the whole window); the status counts are all-time (give startDate to count a window)',
+          ...(scopeName ? { scope: `project ${scopeName}` } : { scope: 'the key\'s own project' }),
+          ...(devicePools.length ? { byDevicePool: devicePools, byDevicePoolNote: 'Only mobile automation runs record a device pool (platform 26.7+), so these totals are smaller than the overall total.' } : {}),
         };
 
         const poolLines = devicePools.length
           ? ['', '   By device pool (mobile automation, platform 26.7+):', ...devicePools.map((p) => `     ${p.pool.padEnd(10)} ${String(p.total).padStart(8)} tests · pass rate ${p.passRate == null ? 'n/a' : `${p.passRate}%`} · ${p.failed} failed · ${p.error} error`)]
           : [];
-        return respond(outputFormat, structured, formatProjectTestSummary(counts, windowLabel, topFailures, topErrors) + poolLines.join('\n'));
+        return respond(outputFormat, structured, formatProjectTestSummary(counts, windowLabel, topFailures, topErrors, dated) + poolLines.join('\n'));
       } catch (e) {
         return { content: [{ type: 'text', text: `Error: ${(e as Error).message}` }], isError: true };
       }
@@ -1650,7 +1708,7 @@ export function registerReportingTools(server: McpServer): void {
         return { content: [{ type: 'text', text: denied }], isError: true };
       }
       try {
-        // The reporter API does not support a start_time filter via API key.
+        // The reporter API does not accept a start_time filter.
         // Fetch all records page by page and apply the date filter client-side.
         const cutoff = new Date(beforeDate).getTime();
         const allIds: number[] = [];
@@ -1736,8 +1794,8 @@ export function registerReportingTools(server: McpServer): void {
         const scoped = live.filter((r) =>
           (projectName === undefined || (r.projectName ?? '').toLowerCase() === projectName.toLowerCase()) &&
           (projectId === undefined || r.projectId === projectId));
-        // The live list keeps requests the platform never closed: five health checks "Running" for 48 hours sat beside
-        // runs started minutes ago. Tests time out after 4 h by default, so anything older is marked.
+        // The live list can hold requests still marked "Running" long after they ended. Tests time out after 4 h by
+        // default, so anything older is marked.
         const nowMs = Date.now();
         const aged = scoped.map((r) => {
           const since = Date.parse(r.startedAt ?? r.createdAt ?? '');
@@ -1746,7 +1804,7 @@ export function registerReportingTools(server: McpServer): void {
         });
         const staleCount = aged.filter((r) => 'possiblyStale' in r).length;
         const shown = aged.slice(0, limit ?? 50);
-        const staleNote = staleCount ? `${staleCount} of these ${staleCount === 1 ? 'has' : 'have'} been "Running" for more than 4 hours (the default test timeout) and ${staleCount === 1 ? 'is' : 'are'} probably stuck, not running: marked possiblyStale.` : undefined;
+        const staleNote = staleCount ? `${staleCount} of these ${staleCount === 1 ? 'has' : 'have'} been "Running" for more than 4 hours (the default test timeout) and ${staleCount === 1 ? 'is' : 'are'} probably no longer running: marked possiblyStale.` : undefined;
         const structured = { source: 'running-test-requests', count: shown.length, total: scoped.length, ...(staleNote ? { staleCount, note: staleNote } : {}), executions: shown };
         if (shown.length === 0) {
           return respond(outputFormat, structured, `No test executions are running${projectName || projectId ? ' in that project' : ''} (platform's live list).`);
@@ -1760,7 +1818,7 @@ export function registerReportingTools(server: McpServer): void {
             `  • ${r.name}   [${r.status}${r.executionType ? `, ${r.executionType}` : ''}]`,
             `    Project: ${r.projectName ?? '?'}   User: ${r.username ?? '?'}`,
             `    Device: ${r.deviceName ?? r.browser ?? '?'}${r.deviceOs ? ` (${r.deviceOs} ${r.deviceOsVersion ?? ''})` : ''}${r.appiumServerVersion ? `   Appium ${r.appiumServerVersion}` : ''}`,
-            `    Started: ${since ?? '?'}${elapsed !== null ? `   Elapsed: ${Math.floor(elapsed / 60)}m ${elapsed % 60}s` : ''}${'possiblyStale' in r ? '   ⚠️ probably stuck (over 4 h)' : ''}`,
+            `    Started: ${since ?? '?'}${elapsed !== null ? `   Elapsed: ${Math.floor(elapsed / 60)}m ${elapsed % 60}s` : ''}${'possiblyStale' in r ? '   ⚠️ probably no longer running (over 4 h)' : ''}`,
             ''
           );
         }
@@ -1792,8 +1850,7 @@ export function registerReportingTools(server: McpServer): void {
           fallbackProjectName
         );
 
-        // Incomplete + null duration also matches runs that were abandoned or never finalised — every "active"
-        // execution has been seen to be 3+ days old. Anything older than maxAgeHours is not running now.
+        // Incomplete + null duration also matches runs that were abandoned or never finalised. Anything older than maxAgeHours is not running now.
         const ageCutoff = Date.now() - (maxAgeHours ?? 12) * 3600_000;
         const unfinished = (result.data ?? []).filter(r => r.duration === null);
         const recent = unfinished.filter(r => new Date(r.start_time).getTime() >= ageCutoff);
@@ -1865,7 +1922,17 @@ export function registerReportingTools(server: McpServer): void {
           projectId,
           projectName
         );
-        return respond(outputFormat, result as object, formatGroupedTestReports(result));
+        // The tool's name promises a failure rate: one per version, on the pass-rate basis (Incomplete / Skipped
+        // excluded), and the scope, since an unscoped count covers only the key's own project.
+        const res = (result ?? {}) as { data?: Array<Record<string, unknown>> } & Record<string, unknown>;
+        const rows = (res.data ?? []).map((r) => {
+          const c = countsFromPivotRow(r);
+          const rate = passRate(c);
+          return { ...r, failureRate: rate === null ? null : Math.round((100 - rate) * 10) / 10 };
+        });
+        const scope = projectName ? `project ${projectName}` : projectId !== undefined ? `reporter project ${projectId}` : 'the access key\'s own project';
+        const out = { scope, failureRateBasis: '(failed + error) / (passed + healed + failed + error) × 100', ...res, data: rows };
+        return respond(outputFormat, out, `Scope: ${scope}.\n${formatGroupedTestReports(out)}`);
       } catch (e) {
         return { content: [{ type: 'text', text: `Error: ${(e as Error).message}` }], isError: true };
       }
@@ -1876,8 +1943,8 @@ export function registerReportingTools(server: McpServer): void {
 
   server.tool(
     'get_test_stability_report',
-    'Show the execution history of a named test: last N runs in chronological order, ' +
-    'individual pass/fail, overall pass rate, and a sparkline trend. ' +
+    'Show the execution history of a named test: the last N runs, newest first, ' +
+    'each pass/fail, the overall pass rate, and (in the human output) a sparkline trend. ' +
     'Use this to decide whether a failing test is a new regression or a recurring unstable test.',
     {
       testName: z.string().describe('Exact or partial test name to look up.'),
@@ -1990,39 +2057,26 @@ export function registerReportingTools(server: McpServer): void {
 
         const rows = Array.isArray(raw) ? raw : (raw.data ?? []);
 
-        // Build a map: testName → {Android: {rate, total}, iOS: {rate, total}}. Rate uses the shared definition
-        // ((Passed+Healed)/(Passed+Healed+Failed+Error)) so a run that never reached a verdict doesn't count as a fail.
-        type PlatformStat = { rate: number; total: number };
-        const map: Record<string, { Android?: PlatformStat; iOS?: PlatformStat }> = {};
-
-        for (const row of rows) {
-          const name = String(row['name'] ?? '');
-          const os   = String(row['device.os'] ?? '');
-          if (!name || (os !== 'Android' && os !== 'iOS')) continue;
-
-          const c = countsFromPivotRow(row);
-          if (!map[name]) map[name] = {};
-          map[name][os as 'Android' | 'iOS'] = { rate: passRate(c) ?? 0, total: c.total };
-        }
+        // testName → platform → counts; the OS is read case-blind ("ANDROID" and "Android" are one platform). The
+        // rate counts runs with a verdict only, so `androidRuns` / `iosRuns` are that same denominator.
+        const map = statsByTestAndPlatform(rows);
 
         // Find divergent tests
-        const divergent = Object.entries(map)
-          .filter(([, platforms]) => {
-            const a = platforms.Android;
-            const i = platforms.iOS;
-            return a && i && a.total >= minRunsPerPlatform && i.total >= minRunsPerPlatform;
-          })
+        const divergent = [...map.entries()]
+          .filter(([, p]) => p.Android && p.iOS && p.Android.decided >= minRunsPerPlatform && p.iOS.decided >= minRunsPerPlatform)
           .map(([name, platforms]) => {
             const a = platforms.Android!;
             const i = platforms.iOS!;
-            const androidPct = a.rate;
-            const iosPct     = i.rate;
+            const androidPct = a.rate ?? 0;
+            const iosPct     = i.rate ?? 0;
             return {
               name,
               androidPassRate: parseFloat(androidPct.toFixed(1)),
-              androidRuns: a.total,
+              androidRuns: a.decided,
+              androidRunsAll: a.total,
               iosPassRate: parseFloat(iosPct.toFixed(1)),
-              iosRuns: i.total,
+              iosRuns: i.decided,
+              iosRunsAll: i.total,
               divergencePct: parseFloat(Math.abs(androidPct - iosPct).toFixed(1)),
               failingOn: androidPct < iosPct ? 'Android' : 'iOS',
             };
@@ -2030,7 +2084,11 @@ export function registerReportingTools(server: McpServer): void {
           .filter(t => t.divergencePct >= minDivergencePct)
           .sort((a, b) => b.divergencePct - a.divergencePct);
 
-        const structured = { found: divergent.length, minRunsPerPlatform, minDivergencePct, divergentTests: divergent };
+        const structured = {
+          found: divergent.length, minRunsPerPlatform, minDivergencePct,
+          runsNote: 'androidRuns / iosRuns = runs with a verdict (Passed, Healed, Failed, Error): the denominator of the pass rate and what minRunsPerPlatform counts. *RunsAll adds runs without one (Incomplete, Skipped).',
+          divergentTests: divergent,
+        };
 
         if (divergent.length === 0) {
           return respond(outputFormat, structured,
@@ -2041,8 +2099,8 @@ export function registerReportingTools(server: McpServer): void {
           `🔀 Cross-platform divergence (${divergent.length} tests with ≥${minDivergencePct}pp gap):\n`,
           ...divergent.slice(0, 20).map(t =>
             `  ❗ "${t.name}"\n` +
-            `     Android: ${t.androidPassRate}% pass (${t.androidRuns} runs)  ` +
-            `iOS: ${t.iosPassRate}% pass (${t.iosRuns} runs)  ` +
+            `     Android: ${t.androidPassRate}% pass of ${t.androidRuns} runs with a verdict${t.androidRunsAll > t.androidRuns ? ` (${t.androidRunsAll} in all)` : ''}  ` +
+            `iOS: ${t.iosPassRate}% pass of ${t.iosRuns} runs with a verdict${t.iosRunsAll > t.iosRuns ? ` (${t.iosRunsAll} in all)` : ''}  ` +
             `Gap: ${t.divergencePct}pp — failing more on ${t.failingOn}`
           ),
           divergent.length > 20 ? `\n  … and ${divergent.length - 20} more` : '',
@@ -2062,7 +2120,7 @@ export function registerReportingTools(server: McpServer): void {
     'For a finished report file the user asked for, use create_report instead. ' +
     'Use this to detect volume drops (CI stopped running tests), quality degradation over a sprint, ' +
     'or spikes in failures following a deployment. ' +
-    'Fetches records sorted newest-first and stops at maxRecords OR lookbackDays, whichever comes first.',
+    'Fetches records sorted newest-first and stops at maxRecords OR lookbackDays, whichever comes first. Days are the server\'s local calendar days.',
     {
       lookbackDays: z.number().int().min(1).max(365).optional().default(30)
         .describe('How many days back to analyse (default: 30). Scanning stops as soon as this boundary is crossed.'),
@@ -2110,7 +2168,6 @@ export function registerReportingTools(server: McpServer): void {
             if (ts < cutoffTs) { if (isSorted) { done = true; break; } continue; }
             records.push({ status: r.status, start_time: r.start_time });
             // The record cap ended the scan before the cutoff was reached: older days in the window were never read.
-            // (A 14-day trend once stopped at 5,000 records on day 6 and reported scanCapped: false.)
             if (records.length >= maxRecords) { scanCapped = true; done = true; break; }
           }
           if (rows.length < 500) done = true;
@@ -2126,16 +2183,18 @@ export function registerReportingTools(server: McpServer): void {
         }
 
         // Bucket by day or week
+        // Local days, as the trend report counts them (a UTC day showed "tomorrow" to a US user in the evening).
+        const ymd = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
         const bucketKey = (isoDate: string): string => {
           const d = new Date(isoDate);
           if (bucketBy === 'week') {
             // ISO week start (Monday)
-            const day = d.getUTCDay() || 7;
+            const day = d.getDay() || 7;
             const monday = new Date(d);
-            monday.setUTCDate(d.getUTCDate() - (day - 1));
-            return monday.toISOString().slice(0, 10);
+            monday.setDate(d.getDate() - (day - 1));
+            return ymd(monday);
           }
-          return d.toISOString().slice(0, 10);
+          return ymd(d);
         };
 
         const grouped: Record<string, Array<{ status?: string | null }>> = {};
@@ -2151,13 +2210,12 @@ export function registerReportingTools(server: McpServer): void {
         const sorted = Object.entries(buckets).sort(([a], [b]) => a.localeCompare(b));
         // Earliest record actually read — when the scan was capped, days before this are missing, not empty.
         const coveredFrom = records.reduce((min, r) => (r.start_time < min ? r.start_time : min), records[0].start_time);
-        // When capped, extrapolate from the observed rate so the caller gets a concrete next step (a
-        // 14-day request covered 6 days and the agent had to guess what to change).
+        // When capped, extrapolate from the observed rate so the caller gets a concrete next step.
         const MAX_RECORDS = 25_000;
         const coveredDays = Math.max((Date.now() - new Date(coveredFrom).getTime()) / 86_400_000, 1 / 24);
         const estimatedNeeded = Math.ceil((records.length / coveredDays) * lookbackDays * 1.1 / 500) * 500;
         // On sorted data, MEASURE where the cutoff falls instead of extrapolating: a rate taken from the newest days
-        // missed a burst (the suggested 15,500 fell short because one older day had ~10k runs).
+        // can miss a burst on an older day.
         const measured = scanCapped && lastSorted
           ? await measureTrendWindow(cutoffTs, maxRecords, MAX_RECORDS, projectId, projectName).catch(() => null)
           : null;
@@ -2165,11 +2223,14 @@ export function registerReportingTools(server: McpServer): void {
           : measured ? (measured.fittingLookbackDays ?? null)
           : estimatedNeeded > MAX_RECORDS ? Math.max(1, Math.floor((MAX_RECORDS / (records.length / coveredDays)) / 1.1)) : null;
         // Only a maxRecords that covers the window, and never the one that was just used: when even 25,000 does not cover
-        // it, the shorter lookback is the only next step (25,000 was once suggested again after 25,000 fell short).
+        // it, the shorter lookback is the only next step.
         const coveringMaxRecords = !scanCapped || fittingLookbackDays != null ? null
           : measured?.neededRecords ?? Math.min(estimatedNeeded, MAX_RECORDS);
         const suggestedMaxRecords = coveringMaxRecords != null && coveringMaxRecords > maxRecords ? coveringMaxRecords : null;
         const suggestionBasis = measured ? 'measured' : 'estimated from the rate observed so far';
+        // A newest-first scan cut by maxRecords stops INSIDE its oldest bucket: that day (or week) holds only its newest
+        // runs, so it is marked partial and its counts are not that day's. Unsorted, any bucket may be short.
+        const partialKey = scanCapped && lastSorted ? bucketKey(coveredFrom) : null;
         const structured = {
           bucketBy,
           lookbackDays,
@@ -2195,7 +2256,10 @@ export function registerReportingTools(server: McpServer): void {
             error: b.error,
             other: b.other,
             passRate: b.passRate,
+            ...(date === partialKey ? { partial: true } : {}),
           })),
+          ...(partialKey ? { partialBucket: partialKey, partialNote: `${partialKey} is partial: the scan stopped at maxRecords inside it, so it holds only that ${bucketBy === 'week' ? 'week' : 'day'}'s newest runs. Leave it out of averages and comparisons.` } : {}),
+          ...(scanCapped && !lastSorted ? { partialNote: 'The scan was unsorted and stopped at maxRecords: any bucket may be missing runs.' } : {}),
           passRateBasis: PASS_RATE_BASIS,
         };
 
@@ -2205,10 +2269,12 @@ export function registerReportingTools(server: McpServer): void {
           `  ${'─'.repeat(52)}`,
           ...sorted.map(([date, b]) => {
             const pct = b.passRate == null ? '—' : b.passRate.toFixed(1);
-            return `  ${date.padEnd(12)} ${String(b.total).padStart(6)} ${String(b.passed).padStart(7)} ${String(b.failed).padStart(7)} ${String(b.error).padStart(7)} ${pct.padStart(7)}`;
+            return `  ${date.padEnd(12)} ${String(b.total).padStart(6)} ${String(b.passed).padStart(7)} ${String(b.failed).padStart(7)} ${String(b.error).padStart(7)} ${pct.padStart(7)}${date === partialKey ? '  (partial)' : ''}`;
           }),
           `\n  Passed includes Healed. Pass% = (Passed+Healed)/(Passed+Healed+Failed+Error).`,
         ];
+        if (partialKey) lines.push(`\n  (partial) ${partialKey}: the scan stopped at maxRecords inside it, so it holds only its newest runs. Leave it out of averages and comparisons.`);
+        else if (scanCapped && !lastSorted) lines.push('\n  The scan was unsorted and stopped at maxRecords: any bucket may be missing runs.');
         if (scanCapped) {
           lines.push(
             `\n  ⚠️  INCOMPLETE WINDOW: the scan stopped at maxRecords (${maxRecords}) and only covers ${coveredFrom.slice(0, 10)} onward — ` +

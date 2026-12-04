@@ -594,9 +594,9 @@ function stamp(d: Date, timeZone?: string): string {
 
 /**
  * Only the CSS rules this report uses. The agent saves the file by writing it out, so every byte costs output tokens
- * and time (a 25-35 KB report took about 1.5 min to save in Claude Desktop); the full sheet is 11 KB and a
+ * and time; the full sheet is 11 KB and a
  * report uses about half. A rule stays when every class in one of its selectors appears in the document; rules
- * without classes (elements, attributes) always stay. Measured on the four recipes: files 14-20% smaller.
+ * without classes (elements, attributes) always stay.
  */
 export function usedCss(css: string, html: string): string {
   const used = new Set<string>();

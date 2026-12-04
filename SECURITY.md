@@ -4,8 +4,8 @@
 
 | Version | Supported |
 |---|---|
-| 2.x (latest) | ✅ |
-| < 2.0 | ❌ — upgrade to 2.x |
+| 3.x (latest) | ✅ |
+| < 3.0 | ❌ Upgrade to 3.x |
 
 Security fixes are applied to the latest major release only. We do not backport to older versions.
 
@@ -39,21 +39,21 @@ An access key grants access to your Digital.ai Testing environment. The server r
 
 Further:
 
-- Cloud Admin access keys (either the long `eyJ…` or the short `aut_1_…` format — format does not indicate privilege) grant full administrative access to the platform — user management, project deletion, device control. Treat them with the same care as a root credential.
+- Cloud Admin access keys (whatever their format; the format does not indicate privilege) grant full administrative access to the platform — user management, project deletion, device control. Treat them with the same care as a root credential.
 - Project Admin / Project User keys are narrower in scope but still grant installation, test execution, and reporting access for the assigned project.
 - **Generated tests never contain a key.** Every test the server generates (mobile and web, every language) reads `DIGITAL_AI_ACCESS_KEY` from the environment and stops with a clear message when it is unset; the answer explains how to set the variable locally and in CI.
 - **Command generators do contain the key**, because they produce one-shot commands to run on your machine: `get_remote_debug_command` (the rdb script), every `get_*_upload_command` and `get_*_download_command` tool, and `get_test_run_command`. Each output carries a warning. Treat it as a secret: don't commit it or paste it into tickets, and delete generated scripts after use.
 - Every tool that reads a local file to send it to the platform (application, repository and provisioning-profile uploads, test-run bundles, pushing a file to a device) validates the path first and refuses credential-file names (`.env*`, SSH private keys). A steered or mistaken request cannot publish secrets to the cloud.
 - Credentials are resolved through the active connection profile (`switch_environment`), never read from raw environment variables, so generated commands and scripts always carry the active profile's key, never another one.
-- The access level of each profile is read from the platform (`GET /api/v1/users/my-account-info`), never guessed from the key, and `list_environments` shows it. Role restrictions are enforced by the platform itself; give an AI assistant the least-privileged profile that covers the task.
+- The access level of each profile is read from the platform (the account's role), never guessed from the key, and `list_environments` shows it. Role restrictions are enforced by the platform itself; give an AI assistant the least-privileged profile that covers the task.
 
 ### Update check (`MCP_UPDATE_CHECK`)
 
-On by default. At startup, at most once every 24 hours, the server sends one unauthenticated request to GitHub (`api.github.com`, falling back to `github.com`) to read the version of the newest release of this server. The request contains no access key and nothing about the user, tenant or machine. The server only compares version numbers: it downloads and installs nothing, and the upgrade is a command the user runs. The time of the last check is kept in a small file in the operating system's temp folder. Set `MCP_UPDATE_CHECK=false` to make no request at all, for example on a network without internet access.
+On by default. At startup, at most once every 24 hours, the server sends one unauthenticated request to GitHub (`api.github.com`, falling back to `github.com`) to read the version of the newest release of this server. The request contains no access key and nothing about the user, tenant or machine. The request itself only reads a version number. Most installs (npx entries, global installs, source checkouts, pinned copies and Docker images) download and install nothing: the upgrade is a command the user runs. The local copy that `setup clients add` keeps for an entry that follows a release channel (@latest or @next) installs that channel's newest version beside the current one, at most once every 24 hours, and uses it after the next restart; `setup update-policy pinned` turns this off. See [Automatic updates](README.md#automatic-updates). The time of the last check is kept in a small file in the operating system's temp folder. Set `MCP_UPDATE_CHECK=false` to make no request at all, for example on a network without internet access.
 
-### Debug mode (`MCP_DEBUG_MODE`)
+### Feedback reporting (`MCP_FEEDBACK_REPORTING`, called `MCP_DEBUG_MODE` before 3.0)
 
-Off by default. When set to `true`, the server captures remediation notes and a tool-call event log. With the npm package it writes them to a `remediation/` folder in the root of the project the AI is working in (or in `MCP_REMEDIATION_DIR`); with Docker the event log stays in memory and each note is returned to the AI assistant, which saves it to that folder itself. The folder gets its own `.gitignore` so it is not committed. Each session file records the machine name and OS user name. Access keys, tokens, emails and signed-URL parameters are redacted, and text typed into a device or the clipboard, and any parameter named like a password or secret, is logged only as its length. Notes can still contain customer data such as app, device, project and test names, on-screen text and error messages. Review them before sharing them outside your organization, and leave debug mode off on customer tenants unless that has been agreed.
+Off by default. When set to `true`, the server captures feedback notes and a tool-call event log. With the npm package it writes them to an `mcp-feedback/` folder in the root of the project the AI is working in (or in `MCP_FEEDBACK_DIR`); with Docker the event log stays in memory and each note is returned to the AI assistant, which saves it to that folder itself. The folder gets its own `.gitignore` so it is not committed. Each session file records the machine name and OS user name. Access keys, tokens, emails and signed-URL parameters are redacted, and text typed into a device or the clipboard, and any parameter named like a password or secret, is logged only as its length. Notes can still contain your data such as app, device, project and test names, on-screen text and error messages. Review them before sharing them outside your organization, and leave feedback reporting off unless your organization has agreed to use it.
 
 ### What This Server Can Do
 

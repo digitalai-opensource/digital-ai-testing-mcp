@@ -54,6 +54,8 @@ export function registerReservationTools(server: McpServer): void {
             return sortOrder === 'desc' ? bv.localeCompare(av) : av.localeCompare(bv);
           });
         }
+        // The platform sends a reservation without notes as the text "null" (or ""): that is no note.
+        reservations = reservations.map((r) => (realNote(r.reservationNotes) === undefined ? { ...r, reservationNotes: undefined } : r));
         const paged = applyMaxResults(reservations, maxResults);
         const structured = {
           reservations: paged.items.map(r => ({
@@ -63,7 +65,7 @@ export function registerReservationTools(server: McpServer): void {
             project: r.project,
             start: r.reservationStart,
             end: r.reservationEnd,
-            notes: r.reservationNotes ?? null,
+            ...(r.reservationNotes ? { notes: r.reservationNotes } : {}),
           })),
         };
         const humanText = appendTruncationNotice(
@@ -128,7 +130,7 @@ export function registerReservationTools(server: McpServer): void {
     'reserve_device_for_duration',
     'Reserves a single device starting now for a specified number of hours. Convenience wrapper that handles timestamp formatting automatically. Accepts numeric device ID, serial number, UDID, or device name — MCP resolves the identifier automatically.',
     {
-      deviceId: z.string().describe('Numeric device ID, serial number, UDID, or device name (e.g. "39031FDJH00B3U", "iPhone 15 Pro", or "12345").'),
+      deviceId: z.string().describe('Numeric device ID, serial number, UDID, or device name (e.g. "ABC123DEF456", "iPhone 15 Pro", or "12345").'),
       durationHours: z
         .number()
         .min(0.25)
@@ -258,4 +260,11 @@ export function registerReservationTools(server: McpServer): void {
       }
     }
   );
+}
+
+/** A reservation note as the user wrote it; undefined for none (null, "", whitespace, or the text "null"). */
+export function realNote(note: unknown): string | undefined {
+  if (typeof note !== 'string') return undefined;
+  const t = note.trim();
+  return t === '' || t.toLowerCase() === 'null' ? undefined : note;
 }

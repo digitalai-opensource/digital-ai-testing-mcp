@@ -1,7 +1,7 @@
 /**
  * Browser names exactly as the Selenium grid expects them. Matching is case-sensitive: "microsoftedge" → 400 "No
  * browser found matching the desired capabilities". Names follow list_available_browsers
- * (chrome, firefox, MicrosoftEdge, safari, opera — Opera 136 works). Unknown names pass through unchanged.
+ * (chrome, firefox, MicrosoftEdge, safari, opera). Unknown names pass through unchanged.
  */
 const KNOWN: Record<string, string> = {
   chrome: 'chrome',

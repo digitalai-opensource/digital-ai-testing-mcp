@@ -89,7 +89,7 @@ Runs and pass rate over time, for ranges up to a year.
 - Results by platform
 - Failures by classification
 
-It uses the platform's own counts, so it is exact for any range and any number of runs. A year of half a million runs takes about ten seconds.
+It uses the platform's own counts, so it is exact for any range and any number of runs. Even a year of runs takes only seconds.
 
 Options: days, project, pass-rate goal, [scope](#scope-to-one-build-platform-or-column).
 
@@ -172,7 +172,7 @@ Every test report on the instance, whatever its date.
 - Storage per project against its quota, and projects over quota
 - Projects that exist only in the reporter
 
-It uses the platform's own counts, so millions of reports are covered in well under a minute with nothing sampled.
+It uses the platform's own counts, so every report is covered quickly with nothing sampled.
 
 Options: project (to limit it to one).
 
@@ -416,19 +416,21 @@ This mostly applies to a usage summary of one busy project over many months, and
 
 ## Where reports appear and are saved
 
-**In Claude Desktop the report appears inside the conversation.** It is drawn under the AI's tool call, with **Download** and **Full screen** buttons. You need no folder, and the AI does not copy or rewrite the file. Download asks you where to save it. If a report folder is set, a copy is saved there as well.
+**In Claude Desktop the report appears inside the conversation.** It is drawn under the AI's tool call, with **Download** and **Full screen** buttons. You need no folder, and the AI does not copy or rewrite the file. Download asks you where to save it. If the data folder keeps reports, a copy is saved in its `reports/` folder as well; add that folder to a conversation and the AI gives you a link to each report saved there.
 
 **In AI clients that do not show such views** (Claude Code and other coding agents), the report is a file:
 
 | You have | What happens |
 |---|---|
-| **A report folder**, set once with [`setup reports <folder>`](../README.md#the-setup-command) or `MCP_REPORT_DIR` | Saved there in seconds; the AI tells you the path |
+| **A report folder**: the `reports/` folder of the server's data folder, set with [`setup options data-dir "<folder>"` and `setup options reports-in-data-dir on`](../README.md#the-setup-command) (or `MCP_DATA_DIR` with `MCP_REPORTS_IN_DATA_DIR=true`) | Saved there in seconds; the AI tells you the path |
 | **A project folder the client works in** | Saved in its `digital-ai-reports/` folder, which carries its own `.gitignore` so a report is never committed |
 | Neither | A temporary file that the AI copies to where it keeps your files. An AI that cannot reach it asks whether to add a folder or to write the report out in the chat (about a minute, and the tokens of the whole file; see [Optimizing Token Consumption](../README.md#ask-for-finished-work-not-raw-data)) |
 
 A path you name in the request always works, in every client.
 
-No browser or other app is opened, and nothing is written into your personal folders unless you choose a folder for reports. Files in the temporary folder (`digital-ai-testing-reports` in your system's temp folder) are removed after a day. Under Docker the container's disk is not yours: reports come back to the AI to save, unless `MCP_REPORT_DIR` points at a mounted folder.
+A report folder from before 3.0 (`MCP_REPORT_DIR`, or one set with `setup reports <folder>`) is still read. `setup doctor --migrate` replaces it: it makes that folder the data folder (or moves its reports into the data folder you choose) and turns `reports-in-data-dir` on. See [Moving your settings](upgrading-to-3.0.md#moving-your-settings).
+
+No browser or other app is opened, and nothing is written into your personal folders unless you choose a folder for reports. Files in the temporary folder (`digital-ai-testing-reports` in your system's temp folder) are removed after a day. Under Docker the container's disk is not yours: reports come back to the AI to save, unless the data folder is mounted and `MCP_REPORTS_IN_DATA_DIR` is on.
 
 ---
 
@@ -469,9 +471,9 @@ The ready-made reports follow the same rules, so a number means the same thing i
 
 | Setting | What it does | Set it with |
 |---|---|---|
-| Report folder | Where finished reports are saved | `setup reports <folder>`, or `MCP_REPORT_DIR` in the client configuration |
+| Report folder | Where finished reports are saved: the `reports/` folder of the data folder | `setup options data-dir "<folder>"` and `setup options reports-in-data-dir on`, or `MCP_DATA_DIR` with `MCP_REPORTS_IN_DATA_DIR=true`. A report folder from before 3.0 (`MCP_REPORT_DIR`, `setup reports <folder>`) is still read; `setup doctor --migrate` replaces it |
 | Report pointer | The line on a large result telling the AI the data can be presented as a report. On by default | `setup options report-pointer off`, or `MCP_REPORT_POINTER=false` |
-| Wait limit | How long a report may take before it is offered as a background report. 45 seconds by default | `MCP_REPORT_SYNC_LIMIT_MS` in the client configuration |
+| Wait limit | How long a report may take before it is offered as a background report. 45 seconds by default | `setup options report-wait <time>`, or `MCP_REPORT_SYNC_LIMIT_MS` |
 | Toolsets | With a reduced tool list, `create_report` and `render_report` are always loaded, and each ready-made report still runs on its first call | `setup options toolsets <names>`, or `MCP_TOOLSETS` |
 
 See [the setup command](../README.md#the-setup-command) and [Configuration](../README.md#configuration) in the README.

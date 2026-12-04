@@ -1,6 +1,7 @@
 import { describe, it } from 'vitest';
 import assert from 'node:assert/strict';
-import { quitAllSessions, handOffToWorker } from '../src/api/shutdown.js';
+import { EventEmitter } from 'node:events';
+import { quitAllSessions, handOffToWorker, installShutdownHandlers, onShutdown } from '../src/api/shutdown.js';
 import type { InspectionSession } from '../src/types/digital-ai.js';
 
 describe('graceful shutdown — detached cleanup worker', () => {
@@ -67,5 +68,20 @@ describe('graceful shutdown — quitAllSessions', () => {
     assert.equal(r.timedOut, true);
     assert.equal(r.quit, 1);
     assert.ok(r.ms >= 90 && r.ms < 1_000);
+  });
+});
+
+describe('graceful shutdown — hooks run first (a running exploration saves its map)', () => {
+  it('calls every hook with the reason when stdin closes, before exiting; a throwing hook does not stop the rest', async () => {
+    const seen: string[] = [];
+    onShutdown(() => { throw new Error('boom'); });
+    onShutdown((reason) => { seen.push(reason); });
+    const stdin = new EventEmitter();
+    let code: number | undefined;
+    installShutdownHandlers('test', { stdin: stdin as never, exit: (c) => { code = c; } });
+    stdin.emit('end');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(seen, ['stdin closed']);
+    assert.equal(code, 0);
   });
 });

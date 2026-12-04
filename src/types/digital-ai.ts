@@ -136,7 +136,7 @@ export interface ReservationFilters {
   projectId?: number;
   deviceId?: number;
   serialNumber?: string;
-  // Client-side filters (server silently ignores these):
+  // Client-side filters (the server does not apply these):
   project?: string;       // project name — filter client-side
   deviceUid?: string[];   // UDID array — filter client-side
   start?: string;         // ISO 8601 start — filter client-side
@@ -390,7 +390,7 @@ export interface TestReport {
   uuid: string;
   test_id: number;
   name: string;
-  /** Six statuses (see src/utils/test-status.ts) — including Error and Healed. */
+  /** Six statuses (see src/utils/test-status.ts). */
   status: 'Passed' | 'Failed' | 'Error' | 'Incomplete' | 'Skipped' | 'Healed';
   /** List records only — the single-record GET has no status code. */
   status_code?: number;
@@ -460,7 +460,7 @@ export interface TestListRequest {
 export interface TestGroupRequest {
   returnTotalCount?: boolean;
   pivotBy?: Array<'success' | 'status'>;
-  groupBy?: string[];   // API field name — NOT "keys" (keys is silently ignored by the server)
+  groupBy?: string[];   // API field name, NOT "keys" (keys does not group)
   filter?: TestFilterField[];
 }
 
@@ -651,7 +651,7 @@ export interface ActiveSession {
   sessionID: string;
   id: number;
   name: string;
-  ip: string;         // Contains agent info string (e.g. "US-SelWin, WIN10, chrome 142"), not an IP
+  ip: string;         // Contains an agent info string (e.g. "<agent name>, <OS>, <browser> <version>"), not an IP
   hostname: string;
   username: string;
   usernameAndHostname: string;

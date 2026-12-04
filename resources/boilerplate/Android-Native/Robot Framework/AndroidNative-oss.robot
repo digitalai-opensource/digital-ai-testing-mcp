@@ -11,30 +11,44 @@ ${REMOTE_URL}       [Enter Instance here]/wd/hub
 # The access key comes from the DIGITAL_AI_ACCESS_KEY environment variable (Robot stops if it is not set).
 ${ACCESS_KEY}       %{DIGITAL_AI_ACCESS_KEY=[Enter Your Access key here]}
 ${TEST_NAME}        [Enter Test Name here]
+# appium:autoGrantPermissions grants every permission the app declares at install; remove it to test the permission prompts themselves.
 &{CAPABILITIES}     platformName=Android
 ...                 appium:automationName=UiAutomator2
 ...                 digitalai:accessKey=${ACCESS_KEY}
 ...                 digitalai:testName=${TEST_NAME}
 ...                 digitalai:deviceQuery=@os='android' and @category='[Enter PHONE/TABLET here]'
-...                 appium:app=cloud:com.experitest.ExperiBank/.LoginActivity
-...                 appium:appPackage=com.experitest.ExperiBank
-...                 appium:appActivity=.LoginActivity
+...                 appium:app=[APP_CLOUD_REF]
+...                 appium:appPackage=[APP_PACKAGE]
+...                 appium:appActivity=[APP_ACTIVITY]
 ...                 appium:autoGrantPermissions=${True}
 
 *** Test Cases ***
-Quick Start Android Native Demo
+[TEST_METHOD]
     Start Steps Group    Test steps
     # [BEGIN_DEMO_STEPS]
+    # Use case: log in to the ExperiBank sample app and send a payment to Switzerland.
+    # Expected outcome: the payment is confirmed and the app is back on its home screen.
+    # Enter the user name -> expect: the field holds it
     Wait And Input    id=com.experitest.ExperiBank:id/usernameTextField    company
+    # Enter the password (the report records typed text: use a test-only account) -> expect: the field holds it
     Wait And Input    id=com.experitest.ExperiBank:id/passwordTextField    company
+    # Log in -> expect: the home screen with Make Payment
     Wait And Click    id=com.experitest.ExperiBank:id/loginButton
+    # Open Make Payment -> expect: the payment form
     Wait And Click    id=com.experitest.ExperiBank:id/makePaymentButton
+    # Enter the phone number -> expect: the field holds it
     Wait And Input    id=com.experitest.ExperiBank:id/phoneTextField    0501234567
+    # Enter the payee name -> expect: the field holds it
     Wait And Input    id=com.experitest.ExperiBank:id/nameTextField    John Snow
+    # Enter the amount -> expect: the field holds it
     Wait And Input    id=com.experitest.ExperiBank:id/amountTextField    50
+    # Open the country list -> expect: the list of countries
     Wait And Click    id=com.experitest.ExperiBank:id/countryButton
+    # Pick Switzerland -> expect: the form shows Switzerland
     Wait And Click    xpath=//*[@text='Switzerland']
+    # Send the payment -> expect: a confirmation dialog
     Wait And Click    id=com.experitest.ExperiBank:id/sendPaymentButton
+    # Confirm the payment -> expect: back on the home screen
     Wait And Click    id=android:id/button1
     # [END_DEMO_STEPS]
     Stop Steps Group

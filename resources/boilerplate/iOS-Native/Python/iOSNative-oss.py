@@ -17,8 +17,8 @@ class LocalIosTest(unittest.TestCase):
         options = XCUITestOptions()
         options.set_capability('digitalai:testName', self.testName)
         options.set_capability('digitalai:accessKey', self.accessKey)
-        options.set_capability('app', 'cloud:com.experitest.ExperiBank')
-        options.set_capability('bundleId', 'com.experitest.ExperiBank')
+        options.set_capability('app', '[APP_CLOUD_REF]')
+        options.set_capability('bundleId', '[BUNDLE_ID]')
         options.set_capability('platformName', 'ios')
         options.set_capability('digitalai:deviceQuery', "@os='ios' and @category='[Enter PHONE/TABLET here]'")
         self.driver = webdriver.Remote("[Enter Instance here]/wd/hub", options=options)
@@ -28,19 +28,21 @@ class LocalIosTest(unittest.TestCase):
         # mix the two (every miss then waits implicit + explicit, and the real timeout becomes unpredictable).
         return WebDriverWait(self.driver, timeout).until(EC.visibility_of_element_located((by, locator)))
 
-    def testQuickStartIosNativeDemo(self):
+    def [TEST_METHOD](self):
         # [BEGIN_DEMO_STEPS]
-        self.find(AppiumBy.ACCESSIBILITY_ID, 'usernameTextField').send_keys('company')
-        self.find(AppiumBy.ACCESSIBILITY_ID, 'passwordTextField').send_keys('company')
-        self.find(AppiumBy.ACCESSIBILITY_ID, 'loginButton').click()
-        self.find(AppiumBy.ACCESSIBILITY_ID, 'makePaymentButton').click()
-        self.find(AppiumBy.ACCESSIBILITY_ID, 'phoneTextField').send_keys('1234567')
-        self.find(AppiumBy.ACCESSIBILITY_ID, 'nameTextField').send_keys('Jon Snow')
-        self.find(AppiumBy.ACCESSIBILITY_ID, 'amountTextField').send_keys('50')
-        self.find(AppiumBy.ACCESSIBILITY_ID, 'countryButton').click()
-        self.find(AppiumBy.ACCESSIBILITY_ID, 'Switzerland').click()
-        self.find(AppiumBy.ACCESSIBILITY_ID, 'sendPaymentButton').click()
-        self.find(AppiumBy.ACCESSIBILITY_ID, 'Yes').click()
+        # Use case: log in to the ExperiBank sample app and send a payment to Switzerland.
+        # Expected outcome: the payment is confirmed and the app is back on its home screen.
+        self.find(AppiumBy.ACCESSIBILITY_ID, 'usernameTextField').send_keys('company')  # Enter the user name -> expect: the field holds it
+        self.find(AppiumBy.ACCESSIBILITY_ID, 'passwordTextField').send_keys('company')  # Enter the password (the report records typed text: use a test-only account) -> expect: the field holds it
+        self.find(AppiumBy.ACCESSIBILITY_ID, 'loginButton').click()  # Log in -> expect: the home screen with Make Payment
+        self.find(AppiumBy.ACCESSIBILITY_ID, 'makePaymentButton').click()  # Open Make Payment -> expect: the payment form
+        self.find(AppiumBy.ACCESSIBILITY_ID, 'phoneTextField').send_keys('1234567')  # Enter the phone number -> expect: the field holds it
+        self.find(AppiumBy.ACCESSIBILITY_ID, 'nameTextField').send_keys('Jon Snow')  # Enter the payee name -> expect: the field holds it
+        self.find(AppiumBy.ACCESSIBILITY_ID, 'amountTextField').send_keys('50')  # Enter the amount -> expect: the field holds it
+        self.find(AppiumBy.ACCESSIBILITY_ID, 'countryButton').click()  # Open the country list -> expect: the list of countries
+        self.find(AppiumBy.ACCESSIBILITY_ID, 'Switzerland').click()  # Pick Switzerland -> expect: the form shows Switzerland
+        self.find(AppiumBy.ACCESSIBILITY_ID, 'sendPaymentButton').click()  # Send the payment -> expect: a confirmation dialog
+        self.find(AppiumBy.ACCESSIBILITY_ID, 'Yes').click()  # Confirm the payment -> expect: back on the home screen
         # [END_DEMO_STEPS]
 
     def tearDown(self):

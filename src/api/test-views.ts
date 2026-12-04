@@ -22,8 +22,8 @@ export async function getAllTestViews(): Promise<TestView[]> {
 export async function getTestViewById(id: number): Promise<TestView> {
   try {
     const result = await apiGet<unknown>(`/reporter/api/testView/${id}`);
-    // Guard against SPA HTML redirect — the reporter returns Angular app HTML (not JSON)
-    // for missing resources instead of a proper 404. Detect by checking for the id field.
+    // Guard against a non-JSON answer: a missing resource can come back as an HTML page
+    // rather than a 404. Detect by checking for the id field.
     if (typeof result !== 'object' || result === null || typeof (result as Record<string, unknown>).id !== 'number') {
       throw new Error(`Test view with id ${id} not found (may have been deleted)`);
     }
@@ -51,9 +51,8 @@ export async function getTestViewSummary(
   filter?: Record<string, string>
 ): Promise<TestViewSummary> {
   try {
-    // Path is /{id}/summary. The `{id}:summary` form this used before is parsed by the server as the id itself and
-    // ALWAYS 400s ("For input string: \"52:summary\""). The filter must be a JSON MAP
-    // ({"device.os":"Android"}); the array filter form used by tests/list 500s here. The view's own saved filter is
+    // Path is /{id}/summary. The `{id}:summary` form is not accepted. The filter must be a JSON MAP
+    // ({"device.os":"Android"}); the array filter form used by tests/list is not accepted here. The view's own saved filter is
     // applied server-side on top of it.
     const params: Record<string, unknown> = {};
     if (filter) params['filter'] = JSON.stringify(filter);

@@ -1,6 +1,6 @@
 /**
- * Failure message → likely cause → first action. Every row is a message seen live on this platform (dates in
- * CLAUDE.md); used by the investigate_test_failures prompt and docs/tools.md. Add a row only for a message you have
+ * Failure message → likely cause → first action. Every row is a message seen on this platform;
+ * used by the investigate_test_failures prompt and docs/tools.md. Add a row only for a message you have
  * actually observed — a guessed mapping sends the agent down the wrong path with confidence.
  */
 export interface TriageRow {
@@ -23,7 +23,7 @@ export const FAILURE_TRIAGE: TriageRow[] = [
   },
   {
     message: 'Could not forward request POST /wd/hub/session / The Appium server failed to respond (at session start)',
-    cause: 'the driver failed while starting the app and the platform hid its reason — a wrong appWaitActivity or appActivity did this live',
+    cause: 'the driver failed while starting the app and the message does not say why; a wrong appWaitActivity or appActivity is a known cause',
     action: 'check the launch capabilities first (appPackage/appActivity/appWaitActivity, bundleId), then the device.',
   },
   {
@@ -43,7 +43,7 @@ export const FAILURE_TRIAGE: TriageRow[] = [
   },
   {
     message: 'invalid session id / session … not found / terminated',
-    cause: 'the session ended under the test (idle timeout, device or WebDriverAgent crash)',
+    cause: 'the session ended under the test (idle timeout, or the device or WebDriverAgent stopped responding)',
     action: 'do not raise waits; check the device (get_device_health_summary) and the report video.',
   },
   {

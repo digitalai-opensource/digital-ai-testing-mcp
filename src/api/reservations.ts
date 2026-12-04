@@ -12,7 +12,7 @@ export async function getCurrentAndFutureReservations(
 ): Promise<DeviceReservation[]> {
   try {
     // Only pass confirmed-working server-side params. Others (project name, deviceUid array,
-    // start/end date) are silently ignored or cause 400 errors when passed to the API.
+    // start/end date) are not supported server-side and are applied client-side below.
     const params: Record<string, unknown> = {};
     if (filters?.username) params['username'] = filters.username;
     if (filters?.projectId !== undefined) params['projectId'] = filters.projectId;
@@ -62,10 +62,10 @@ export async function addReservation(
   params: AddReservationParams
 ): Promise<Array<{ message: string; reservationId: number; deviceUid: string }>> {
   try {
-    // Spring MVC binds deviceUid as @RequestParam String[] — must be repeated query
+    // The endpoint reads deviceUid as a list — it must be repeated query
     // string params (deviceUid=v1&deviceUid=v2), not a JSON body array. URLSearchParams
     // handles the repeated-key encoding; the remaining scalar fields are also in the
-    // query string so the server picks them up via @RequestParam regardless of body.
+    // query string so the server reads them regardless of body.
     const qs = new URLSearchParams();
     params.deviceUid.forEach(uid => qs.append('deviceUid', uid));
     qs.set('reservationStart', params.reservationStart);

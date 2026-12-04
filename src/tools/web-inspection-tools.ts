@@ -107,12 +107,12 @@ export function registerWebInspectionTools(server: McpServer): void {
         .describe(
           'Open the browser on a cloud phone instead of a desktop: "android" = Chrome, "ios" = Safari (inspectionBrowser ' +
           'is then not needed). Allocating a phone takes about 25–55 s. Works on Appium Server and Appium Grid projects. ' +
-          'iOS Safari ignores acceptInsecureCerts (verified on real iPhones and a simulator).'
+          'acceptInsecureCerts has no effect on iOS Safari.'
         ),
       deviceQuery: z
         .string()
         .optional()
-        .describe('mobilePlatform only: XPath device query, e.g. "@os=\'android\' and @model=\'Pixel 7\'". Default: any phone of that platform, picked by the platform: it does NOT skip phones another team marked do-not-use (DoNotTake, OCCUPIED and the like), as find_available_device does. To stay off those, call find_available_device first and pin its phone here, e.g. "@os=\'android\' and @name=\'<device name>\'".'),
+        .describe('mobilePlatform only: XPath device query, e.g. "@os=\'android\' and @model=\'Pixel 7\'". Default: any phone of that platform, picked by the platform: it does NOT skip phones another team marked do-not-use (tags or names such as Do Not Use or Reserved), as find_available_device does. To stay off those, call find_available_device first and pin its phone here, e.g. "@os=\'android\' and @name=\'<device name>\'".'),
       region: z
         .string()
         .optional()
@@ -169,7 +169,7 @@ export function registerWebInspectionTools(server: McpServer): void {
         const structured: Record<string, unknown> = {
           handle: session.handle,
           browserName: session.browserName ?? args.inspectionBrowser,
-          // On a phone deviceVersion is the OS version (it showed Chrome "12" on Android 12).
+          // On a phone deviceVersion is the OS version, not the browser version.
           browserVersion: (session.mobileOs ? session.browserVersion : session.deviceVersion) || null,
           reportUrl: session.reportUrl || null,
           browserLog: session.browserEvents ?? 'off',
@@ -375,7 +375,8 @@ export function registerWebInspectionTools(server: McpServer): void {
         ];
 
         if (result.elements && result.elements.length > 0) {
-          lines.push(`Interactive elements (${result.elements.length} found):`);
+          // Text elements (paragraphs, headings) are listed too, so not every entry is interactive.
+          lines.push(`Elements (${result.elements.length} found; text and controls):`);
           for (const el of result.elements) {
             const attrs: string[] = [`<${el.tag}`];
             if (el.id) attrs.push(`id="${el.id}"`);
@@ -404,7 +405,7 @@ export function registerWebInspectionTools(server: McpServer): void {
           }
         }
 
-        // This tool defaults to 'human' (unlike outputFormatParam) — the acceptance suite and existing callers rely on it.
+        // This tool defaults to 'human' (unlike outputFormatParam) — existing callers rely on it.
         return respond(args.outputFormat ?? 'human', structured, lines.join('\n'));
       } catch (e) {
         return {

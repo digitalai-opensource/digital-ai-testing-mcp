@@ -14,11 +14,12 @@ exports.config = {
         'appium:automationName': 'UiAutomator2',
         'digitalai:testName': '[Enter Test Name here]',
         'digitalai:accessKey': '[Enter Your Access key here]',
-        'appium:app': 'cloud:com.experitest.ExperiBank/.LoginActivity',
-        'appium:appPackage': 'com.experitest.ExperiBank',
-        'appium:appActivity': '.LoginActivity',
+        'appium:app': '[APP_CLOUD_REF]',
+        'appium:appPackage': '[APP_PACKAGE]',
+        'appium:appActivity': '[APP_ACTIVITY]',
         'digitalai:deviceQuery': "@os='android' and @category='[Enter PHONE/TABLET here]'",
         'appium:autoDismissAlerts': true,
+        // Grants every permission the app declares at install; remove it to test the permission prompts themselves.
         'appium:autoGrantPermissions': true,
         // System-level overlays (charging dialog, USB prompt) are NOT caught by autoDismissAlerts.
         // To clear them, run in an afterTest hook (the object is the ONE execute argument — not wrapped in an array):

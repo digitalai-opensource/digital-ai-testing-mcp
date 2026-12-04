@@ -3,9 +3,8 @@
  *
  * Why it exists. render_report lays out ANY data as a branded report, and create_report builds whole reports, but nothing
  * at the moment of use told an agent so: the only prompts were those two tools' own descriptions and one sentence in the
- * server instructions, which Claude Desktop does not deliver. An agent holding 200 device records wrote a
- * long table, or HTML by hand; one built a usage report from six summarize_usage_report calls in six minutes.
- * A tool RESULT reaches every client, so the pointer rides there.
+ * server instructions, which some clients do not deliver. Without it, agents wrote long tables or HTML
+ * by hand, or assembled a report from many data calls. A tool RESULT reaches every client, so the pointer rides there.
  *
  * Rules:
  *  - only tools that return records or aggregates (REPORT_POINTER_TOOLS), never a detail view, a log, a command or a session;

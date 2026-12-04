@@ -4,7 +4,7 @@
  *
  * Design constraint (the fidelity concern): many past misuse fixes live in tool descriptions, and descriptions
  * cross-reference each other densely ("install_application first", "then start_inspection_session", prompts that walk
- * five tools). A transitive closure over those references pulls 69–79% of all tools into ANY
+ * five tools). A transitive closure over those references pulls most tools into ANY
  * single toolset, so "load only these tools" either saves nothing or leaves guidance pointing at tools that do not exist.
  *
  * So nothing is ever removed. Every tool stays registered under its real name:
@@ -40,7 +40,7 @@ const asJson = (v: unknown) => {
 /**
  * A parameter declared as a number, a boolean, a list or an object also accepts the same value written as text ("1",
  * "true", '["platform"]'). A client that never reloads its tool list keeps a placeholder's definition, which has no
- * parameters and so no types: Claude Desktop then sent days as "1" and the call was refused with "expected number,
+ * parameters and so no types: a client may then send days as "1", which would be refused with "expected number,
  * received string". Only an exact number, true/false or JSON text is read; anything else fails as before,
  * and a parameter declared as text is never touched. The published schema is unchanged (the wrapper is a preprocess).
  */
@@ -54,7 +54,7 @@ function lenient(node: unknown): unknown {
 function strictShape(shape: Record<string, unknown>) {
   // An unknown parameter is answered with the parameters the tool does take. An agent whose client kept a placeholder's
   // definition has no schema to read: it guessed days, fromDate, startDate, since … on one tool, and each refusal said
-  // only "Unrecognized key" (Claude Desktop).
+  // only "Unrecognized key".
   const takes = () => Object.entries(shape).map(([key, node]) => {
     const optional = typeof (node as { isOptional?: () => boolean })?.isOptional === 'function' && (node as { isOptional: () => boolean }).isOptional();
     return `${key}${optional ? '' : '*'}: ${zodTypeLabel(node)}`;
@@ -99,12 +99,12 @@ export function captureRegistrations(modules: Array<[string, RegisterFn]>): Capt
 export const TOOLSETS: Record<string, { modules: string[]; description: string }> = {
   devices: { modules: ['devices', 'device-groups', 'reservations', 'health', 'agents', 'regions'], description: 'devices, device groups, reservations, health, agents, regions, device health and coverage reports' },
   apps: { modules: ['applications', 'repository', 'provisioning-profiles'], description: 'application repository, file repository, provisioning profiles' },
-  reporting: { modules: ['reporting', 'test-views', 'coverage'], description: 'test reports, analytics, root-cause analysis, test views, coverage, the test report recipes' },
+  reporting: { modules: ['reporting', 'test-views', 'coverage', 'test-debug'], description: 'test reports, analytics, root-cause analysis, failed-test debugging, test views, coverage, the test report recipes' },
   performance: { modules: ['transactions', 'performance', 'nv-servers'], description: 'performance transactions and comparisons, NV servers, performance overview report' },
-  inspection: { modules: ['inspection', 'web-inspection', 'debug'], description: 'live device and browser inspection sessions, Android Auto/CarPlay, remote debug' },
+  inspection: { modules: ['inspection', 'web-inspection', 'debug', 'exploration'], description: 'live device and browser inspection sessions, app exploration, Android Auto/CarPlay, remote debug' },
   authoring: { modules: ['boilerplate', 'test-runs'], description: 'test boilerplate, Espresso/XCUITest/Maestro test runs' },
   browsers: { modules: ['browsers'], description: 'browser listing and Selenium sessions' },
-  admin: { modules: ['users', 'projects', 'backup', 'usage-reports', 'workflows'], description: 'users, projects, backups, usage reports, usage, utilization and license reports, POC/project workflows' },
+  admin: { modules: ['users', 'projects', 'backup', 'usage-reports', 'workflows'], description: 'users, projects, backups, usage reports, usage, utilization and license reports, project setup workflows' },
 };
 
 /** Always loaded in full: connection/environment basics, toolset control, and the test-delivery backstop. */
@@ -138,20 +138,30 @@ export function toolsetOfTool(tool: { name: string; module: string }): string | 
   return TOOL_TOOLSETS[tool.name] ?? toolsetOfModule(tool.module);
 }
 
-export interface Selection { all: boolean; toolsets: Set<string>; unknown: string[] }
+export interface Selection { all: boolean; toolsets: Set<string>; unknown: string[]; internal?: boolean }
+
+/**
+ * Digital.ai's own tools: the evaluation (POC) project workflow. A customer never
+ * runs them, so they are not listed, not even as placeholders, and "all" does not include
+ * them: they load only when MCP_TOOLSETS names "internal" (e.g. "all,internal").
+ */
+export const INTERNAL_TOOLS = ['create_poc', 'close_poc', 'delete_poc'];
+export const INTERNAL_PROMPTS = ['create_poc'];
 
 export function parseToolsetSelection(raw: string | undefined): Selection {
   const tokens = (raw ?? '').split(',').map((t) => t.trim().toLowerCase()).filter(Boolean);
-  if (tokens.length === 0 || tokens.includes('all')) return { all: true, toolsets: new Set(Object.keys(TOOLSETS)), unknown: [] };
+  const internal = tokens.includes('internal');
+  const rest = tokens.filter((t) => t !== 'internal');
+  if (rest.length === 0 || rest.includes('all')) return { all: true, toolsets: new Set(Object.keys(TOOLSETS)), unknown: [], internal };
   const toolsets = new Set<string>();
   const unknown: string[] = [];
   // "core" = only the always-loaded core in full (every other tool is a placeholder) — the maximum-savings setting.
-  for (const t of tokens) {
+  for (const t of rest) {
     if (t === 'core') continue;
     if (TOOLSETS[t]) toolsets.add(t);
     else unknown.push(t);
   }
-  return { all: false, toolsets, unknown };
+  return { all: false, toolsets, unknown, internal };
 }
 
 /** "name (required): description" lines for a zod raw shape — the parameter guidance a placeholder hands back. */
@@ -171,7 +181,7 @@ export function describeShape(shape: Record<string, unknown>): string[] {
 /**
  * `name(required*, optional, …)` — one line per tool. enable_toolset returns these for every tool it just loaded
  * because a client that does not honour tools/list_changed keeps the placeholder schema (no parameters) and the agent
- * then INVENTS parameter names (in a fidelity eval execute_test_run was called with framework/testBundlePath/
+ * then INVENTS parameter names (e.g. execute_test_run called with framework/testBundlePath/
  * applicationId instead of executionType/testsPath/cloudAppId).
  */
 export function signatureOf(name: string, shape: Record<string, unknown>): string {
@@ -230,12 +240,18 @@ export function placeholderDescription(tool: CapturedTool, toolset: string): str
  * The per-recipe report tools run on their FIRST call when its arguments are valid, instead of answering with guidance
  * and waiting for a second call. They are picked by name, their parameters are few and listed in the placeholder's own
  * text, they change nothing on the platform, and the guidance a placeholder exists to deliver (gates, ordering, destructive
- * steps) does not apply to them. In Claude Desktop under MCP_TOOLSETS=core a test summary took three calls: guidance, a
+ * steps) does not apply to them. Otherwise a client that keeps placeholder definitions needs three calls for one report: guidance, a
  * refused retry, then create_report. Every other placeholder keeps "the first call runs nothing".
  */
 export function runsOnFirstCall(toolName: string): boolean {
-  return toolName in TOOL_TOOLSETS;
+  return toolName in TOOL_TOOLSETS || RUNS_ON_FIRST_CALL.has(toolName);
 }
+
+/**
+ * Other tools that run on their first placeholder call, for the same reasons: read-only, picked by name, few parameters.
+ * debug_test_failure runs on the first call under a trimmed list, like the report tools.
+ */
+export const RUNS_ON_FIRST_CALL = new Set(['debug_test_failure', 'verify_test_fix']);
 
 export interface ToolsetController {
   /** Toolsets currently loaded in full (all toolsets when selection.all). */
@@ -248,7 +264,7 @@ export interface ToolsetController {
   signatures(names: string[]): string[];
 }
 
-/** Optional callback wrapper (debug mode instruments every tool and placeholder through this). */
+/** Optional callback wrapper (feedback reporting instruments every tool and placeholder through this). */
 export type ToolWrapper = (name: string, callback: (...a: unknown[]) => unknown, placeholder: boolean) => (...a: unknown[]) => unknown;
 
 /**
@@ -267,7 +283,7 @@ export function registerWithToolsets(server: McpServer, captured: Captured, sele
     loaded: () => [...loaded].sort(),
     enable(toolsets) {
       const changed: string[] = [];
-      // RegisteredTool.update() notifies the client once PER TOOL (44 notifications for one toolset, observed live).
+      // RegisteredTool.update() notifies the client once PER TOOL (one notification per tool in the toolset).
       // Silence it for the batch and send a single tools/list_changed at the end.
       const srv = server as unknown as { sendToolListChanged: () => void };
       const notify = srv.sendToolListChanged;
@@ -299,14 +315,15 @@ export function registerWithToolsets(server: McpServer, captured: Captured, sele
         toolset,
         description: t.description,
         loaded: loaded.has(toolset),
-        tools: captured.tools.filter((x) => toolsetOfTool(x) === toolset).length,
+        tools: captured.tools.filter((x) => toolsetOfTool(x) === toolset && (selection.internal || !INTERNAL_TOOLS.includes(x.name))).length,
       }));
     },
   };
 
   for (const tool of captured.tools) {
+    if (INTERNAL_TOOLS.includes(tool.name) && !selection.internal) continue;
     const toolset = toolsetOfTool(tool);
-    if (isFull(tool, toolset)) {
+    if (isFull(tool, toolset) || INTERNAL_TOOLS.includes(tool.name)) {
       const callback = wrap ? wrap(tool.name, tool.callback, false) : tool.callback;
       // Strict input: an unknown parameter is an error, never silently dropped. With the SDK's default (strip)
       // behaviour `list_applications({ search: "ExperiBank" })` returned the whole catalogue and the agent spent turns
@@ -342,7 +359,7 @@ export function registerWithToolsets(server: McpServer, captured: Captured, sele
     };
     // A placeholder accepts ANY arguments (an agent may send the real parameters on its first call) and runs nothing.
     // A report tool's placeholder names the inline report view as the full tool does: a client that never reloads its
-    // tool list (Claude Desktop) keeps this definition, and the real call that follows must still be drawn.
+    // tool list (such as Claude Desktop) keeps this definition, and the real call that follows must still be drawn.
     // The guidance answer holds no report, and the view asks the client to take its empty frame away.
     const placeholderUi = toolUiMeta(tool.name);
     const handle = server.registerTool(
@@ -352,7 +369,10 @@ export function registerWithToolsets(server: McpServer, captured: Captured, sele
     );
     handles.set(tool.name, { tool, handle, toolset });
   }
-  for (const p of captured.prompts) s.prompt(...p.args);
+  for (const p of captured.prompts) {
+    if (INTERNAL_PROMPTS.includes(String(p.args[0])) && !selection.internal) continue;
+    s.prompt(...p.args);
+  }
   for (const r of captured.resources) s.resource(...r.args);
   return controller;
 }

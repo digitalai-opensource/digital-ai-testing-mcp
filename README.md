@@ -8,7 +8,7 @@
 
 Talk to your Digital.ai Testing device farm from your AI assistant. This MCP (Model Context Protocol) server connects AI clients such as Claude, GitHub Copilot and Cursor to Digital.ai Testing, so you can ask in plain language to find devices, install apps, explore an app on a real device, generate tests, run test suites, investigate failures and compare performance.
 
-It provides **230 tools**, **2 resources** and **7 prompts** across 28 capability areas: device management, test execution (including Espresso, XCUITest, Maestro and Playwright test runs), app lifecycle, reporting and root-cause analysis, analytics, performance, project administration, interactive mobile inspection, interactive browser inspection, and more.
+It provides **235 tools**, **3 resources** and **6 prompts** across 28 capability areas: device management, test execution (including Espresso, XCUITest, Maestro and Playwright test runs), app lifecycle, reporting and root-cause analysis, analytics, performance, project administration, interactive mobile inspection, interactive browser inspection, and more.
 
 ---
 
@@ -36,7 +36,7 @@ It asks for your Digital.ai Testing URL and your [access key](#access-keys) (the
 
 **3. Restart your AI client and ask:** *"Show me the overall health of the device farm."*
 
-There is nothing else to install. The first start downloads the server (about 20 seconds), and every start after a new release runs it. To stay on one version instead, see [Automatic updates](#automatic-updates).
+There is nothing else to install. Setup keeps a local copy of the server, so your AI clients start it in about a second, and it updates itself after a release (you are told to restart the client). To stay on one version instead, see [Automatic updates](#automatic-updates).
 
 > Prefer to edit your AI client's configuration yourself? See [Connecting AI Clients](#connecting-ai-clients).
 > Prefer a container? See [Option B — Pull from GitHub Container Registry](#option-b--pull-from-github-container-registry).
@@ -51,16 +51,16 @@ There is nothing else to install. The first start downloads the server (about 20
 - [Connecting AI Clients](#connecting-ai-clients) — [Claude Desktop](#claude-desktop) · [Claude Code (VS Code)](#claude-code-vs-code) · [Claude Code (JetBrains)](#claude-code-jetbrains--android-studio) · [GitHub Copilot](#github-copilot-vs-code) · [Cursor](#cursor) · [Docker configs](#docker-client-configuration)
 - [The setup command](#the-setup-command) — profiles in the OS keychain · [AI clients](#adding-the-server-to-ai-clients) · [diagnosing problems](#if-something-goes-wrong)
 - [Access Keys](#access-keys) — access levels, finding your key, multiple profiles
-- [Configuration](#configuration) — [Debug mode](#debug-mode-remediation-notes)
+- [Configuration](#configuration) — [Feedback reporting](#feedback-reporting-feedback-notes)
 - [Optimizing Token Consumption](#optimizing-token-consumption) — [toolsets](#toolsets-reducing-context-size) · [finished work, not raw data](#ask-for-finished-work-not-raw-data) · [short lists](#keep-lists-and-inspection-results-short) · [switching things off](#switch-off-what-you-dont-need)
 
 **Use it**
 - [What You Can Do](#what-you-can-do) — [example prompts](#example-prompts) · [tasks at a glance](#tasks-at-a-glance) · [all capability areas](#all-capability-areas)
 - [Explore Apps and Browsers Live](#explore-apps-and-browsers-live) — mobile and browser inspection, remote debug
-- [Creating Tests](#creating-tests) — [mobile](#mobile-app-tests-get_test_boilerplate) · [Test Orchestrator](#test-orchestrator-default-for-java-on-appium-server) · [web](#web-tests-get_web_test_boilerplate) · [validating a test](#check-a-test-before-you-deliver-it-validate_test_script)
+- [Creating Tests](#creating-tests) — [choosing the framework](#choosing-the-test-framework) · [mobile](#mobile-app-tests-get_test_boilerplate) · [Test Orchestrator](#test-orchestrator-default-for-java-on-appium-server) · [web](#web-tests-get_web_test_boilerplate) · [validating a test](#check-a-test-before-you-deliver-it-validate_test_script)
 - [Running Tests](#running-tests) — Espresso, XCUITest, Maestro, Playwright
 - [Results, Reports and Analysis](#results-reports-and-analysis) — [ready-made reports](#ready-made-reports) · [investigating failures](#investigating-failures) · [performance comparison](#performance-comparison) · [usage reports](#usage-reports)
-- [Managing Projects](#managing-projects) — [project lifecycle](#project-lifecycle) · [POC variant](#poc-variant)
+- [Managing Projects](#managing-projects) — [project lifecycle](#project-lifecycle)
 - [Safety Guards](#safety-guards)
 
 **Help and reference**
@@ -140,6 +140,8 @@ Use `digital-ai-testing-mcp:latest` as the image name in your [Docker client con
 
 ### Upgrading
 
+**From 2.x to 3.0:** see [Upgrading to 3.0](docs/upgrading-to-3.0.md) for what is new and what changes for you.
+
 With the client configurations in this README there is no upgrade command: the client starts the newest release each time it starts the server (see [Automatic updates](#automatic-updates)). Restart your AI client, or reconnect the MCP server from its settings panel, to pick up a release — a server that is already running keeps its version.
 
 If you chose a fixed install, upgrade it yourself:
@@ -156,6 +158,7 @@ To confirm the upgrade, ask your AI to call `get_server_info`, which reports the
 
 When the server starts, it asks GitHub whether a newer release exists — at most once every 24 hours. If there is one, your AI assistant tells you, with the upgrade command for your install (npm, npx, a source checkout or Docker). You are told at most once a day, and `get_server_info` shows the pending update until you upgrade.
 
+- A local copy that follows releases or betas (see [Automatic updates](#automatic-updates)) installs the update itself; the notice then only asks you to restart the AI client.
 - The request carries no access key and nothing about you, your tenant or your machine.
 - Startup never waits for it, and nothing happens if GitHub cannot be reached.
 - Set `MCP_UPDATE_CHECK=false` to turn it off.
@@ -163,18 +166,30 @@ When the server starts, it asks GitHub whether a newer release exists — at mos
 
 #### Automatic updates
 
-The client configurations in this README start the newest release every time, so you get each release without running a command:
+**With `setup clients add` (recommended).** Setup puts a local copy of the server in your profile folder (`%APPDATA%\digital-ai-testing\server` on Windows, `~/.config/digital-ai-testing/server` on macOS and Linux) and points your AI clients at it. The server then starts in about a second, with no download and no registry check at start. Starting through npx can take much longer after an idle period, close to the 30-second limit some clients allow.
+
+How the copy updates depends on the command you ran setup with:
+
+| You ran | The copy |
+|---|---|
+| `npx -y digital-ai-testing-mcp@latest setup …` (or no version) | follows releases |
+| `npx -y digital-ai-testing-mcp@next setup …` | follows betas |
+| `npx -y digital-ai-testing-mcp@2.6.0 setup …` (an exact version), or `--pin` | stays on that version |
+
+A copy that follows releases or betas checks npm after the server has started, at most once a day. When there is a newer version, it installs it next to the current one, and your AI assistant tells you to restart the client to use it. Nothing changes while the server runs, and the previous version is kept. A copy that stays on a version never changes by itself; the [update notice](#update-notices) tells you when a newer release exists.
+
+`setup update-policy` shows how your copy updates, and `setup update-policy latest|next|pinned` changes it. If you later run setup with a different kind of version, setup asks before changing the policy.
+
+**Entries that start npx or Docker directly** still work as before:
 
 | Install | How |
 |---|---|
-| npm (Option A) | `npx -y digital-ai-testing-mcp@latest` — npx downloads a new release the first time the server starts after it is published. |
+| npm without setup | `npx -y digital-ai-testing-mcp@latest` — npx downloads a new release the first time the server starts after it is published. |
 | GHCR image (Option B) | `docker run --pull=always …` — Docker checks the registry at every start and pulls `latest` when it has changed. |
-
-The server does not replace itself: a release takes effect the next time your AI client starts the server.
 
 What this means for you:
 
-- The server starts only when the npm registry or GHCR can be reached, and the first start after a release takes longer.
+- These entries start only when the npm registry or GHCR can be reached, and the first start after a release takes longer.
 - You run each release as soon as it is published.
 
 **To stay on a version you choose** — for example when your organization reviews versions before use:
@@ -334,6 +349,7 @@ For [Option B](#option-b--pull-from-github-container-registry) or [Option C](#op
       "args": [
         "run", "--pull=always", "--rm", "-i",
         "--env-file", "/ABSOLUTE/PATH/TO/.env",
+        "-v", "/ABSOLUTE/PATH/TO/data:/data", "-e", "MCP_DATA_DIR=/data",
         "ghcr.io/digitalai-opensource/digital-ai-testing-mcp:latest"
       ]
     }
@@ -349,6 +365,7 @@ For [Option B](#option-b--pull-from-github-container-registry) or [Option C](#op
   "args": [
     "run", "--pull=always", "--rm", "-i",
     "--env-file", "/ABSOLUTE/PATH/TO/.env",
+    "-v", "/ABSOLUTE/PATH/TO/data:/data", "-e", "MCP_DATA_DIR=/data",
     "ghcr.io/digitalai-opensource/digital-ai-testing-mcp:latest"
   ]
 }
@@ -358,11 +375,13 @@ For [Option B](#option-b--pull-from-github-container-registry) or [Option C](#op
 
 ```bash
 # macOS / Linux (bash, zsh)
-claude mcp add-json digital-ai-testing '{"type":"stdio","command":"docker","args":["run","--pull=always","--rm","-i","--env-file","/absolute/path/to/.env","ghcr.io/digitalai-opensource/digital-ai-testing-mcp:latest"]}'
+claude mcp add-json digital-ai-testing '{"type":"stdio","command":"docker","args":["run","--pull=always","--rm","-i","--env-file","/absolute/path/to/.env","-v","/absolute/path/to/data:/data","-e","MCP_DATA_DIR=/data","ghcr.io/digitalai-opensource/digital-ai-testing-mcp:latest"]}'
 
 # Windows, PowerShell 7 (use forward slashes — backslashes are stripped by Claude Code)
-claude mcp add-json digital-ai-testing '{"type":"stdio","command":"docker","args":["run","--pull=always","--rm","-i","--env-file","C:/projects/digital-ai-testing-mcp/.env","ghcr.io/digitalai-opensource/digital-ai-testing-mcp:latest"]}'
+claude mcp add-json digital-ai-testing '{"type":"stdio","command":"docker","args":["run","--pull=always","--rm","-i","--env-file","C:/projects/digital-ai-testing-mcp/.env","-v","C:/Users/<you>/.digital-ai-testing/data:/data","-e","MCP_DATA_DIR=/data","ghcr.io/digitalai-opensource/digital-ai-testing-mcp:latest"]}'
 ```
+
+**Keep the server's files across restarts:** the `-v …:/data` mount and `MCP_DATA_DIR=/data` keep the server's own files in a folder on your machine: the maps made by app explorations and guided sessions, the test framework each project chose, and the once-a-day state of the update check. Without them they last only until the container stops (every client restart and every upgrade); setting `MCP_DATA_DIR` without mounting a folder does not keep them either. Create the folder first (any folder you like; `~/.digital-ai-testing/data` is a good default). An entry that mounts a maps folder with `MCP_EXPLORATION_DIR=/data/maps`, a setting from before 3.0, is still read: that setting wins for maps.
 
 `claude mcp add … -- docker run --pull=always …` does not work: Claude Code refuses the `docker run` options even after `--`, so the entry is given as JSON. In Windows PowerShell 5.1 or Command Prompt, the quotes inside the JSON are lost; use PowerShell 7 or add the entry in the Claude Code panel.
 
@@ -386,8 +405,10 @@ npx -y digital-ai-testing-mcp@latest setup test           # check every profile 
 npx -y digital-ai-testing-mcp@latest setup clients        # which AI clients are installed and set up
 npx -y digital-ai-testing-mcp@latest setup clients add    # add the server to every AI client found
 npx -y digital-ai-testing-mcp@latest setup doctor         # a report for support (never contains a key)
-npx -y digital-ai-testing-mcp@latest setup reports <folder>  # where finished reports are saved
-npx -y digital-ai-testing-mcp@latest setup options          # server options: a smaller tool list, the report pointer, debug mode
+npx -y digital-ai-testing-mcp@latest setup options data-dir <folder>  # one folder for the server's files (maps, notes, reports)
+npx -y digital-ai-testing-mcp@latest setup options reports-in-data-dir on  # save finished reports in its reports/ folder
+npx -y digital-ai-testing-mcp@latest setup options          # every server option and its value
+npx -y digital-ai-testing-mcp@latest setup doctor --migrate  # replace settings from before 3.0
 
 # Windows (PowerShell or Command Prompt)
 npx.cmd -y digital-ai-testing-mcp@latest setup
@@ -396,28 +417,34 @@ npx.cmd -y digital-ai-testing-mcp@latest setup test
 npx.cmd -y digital-ai-testing-mcp@latest setup clients
 npx.cmd -y digital-ai-testing-mcp@latest setup clients add
 npx.cmd -y digital-ai-testing-mcp@latest setup doctor
-npx.cmd -y digital-ai-testing-mcp@latest setup reports <folder>
+npx.cmd -y digital-ai-testing-mcp@latest setup options data-dir <folder>
+npx.cmd -y digital-ai-testing-mcp@latest setup options reports-in-data-dir on
 npx.cmd -y digital-ai-testing-mcp@latest setup options
+npx.cmd -y digital-ai-testing-mcp@latest setup doctor --migrate
 ```
 
 **All commands.** The table and the rest of this section write only the part after `setup`. Always type the whole command: `setup list` means `npx -y digital-ai-testing-mcp@latest setup list` (`npx.cmd` on Windows). With a global npm install, the command starts with `digital-ai-testing-mcp setup`; from a source checkout, `node dist/index.js setup`.
 
 | Command | What it does |
 |---|---|
-| `setup` | Guided: asks for the URL and the access key, checks them, saves them, and offers to set up your AI clients |
+| `setup` | Guided: asks for the URL and the access key, checks them, saves them, and offers to set up your AI clients. It also asks for an optional data folder; one you give is saved as `data-dir` with `reports-in-data-dir` on, and its `reports/` folder is created |
 | `setup add [name]` | Adds a connection profile, or replaces one with the same name |
-| `setup reports [folder\|off]` | Shows, sets or removes the folder finished reports are saved to. The guided `setup` offers it too, and `setup clients add` keeps an `MCP_REPORT_DIR` from an entry it replaces. See [Where reports are saved](docs/reports.md#where-reports-appear-and-are-saved) |
-| `setup options [name [value\|default]]` | Shows, sets or removes a server option without editing an AI client's configuration file: `toolsets` (`MCP_TOOLSETS`), `report-pointer` (`MCP_REPORT_POINTER`), `update-check` (`MCP_UPDATE_CHECK`), `debug` (`MCP_DEBUG_MODE`), `idle-timeout` (`MCP_SESSION_IDLE_TIMEOUT_SECONDS`). For example `setup options toolsets core`, `setup options report-pointer off`, `setup options toolsets default`. Every value is checked. The options are kept in the profiles file and apply to every AI client that starts the server from your profiles; the same variable in a client's configuration wins. Restart the client afterwards. `get_server_info` and `setup doctor` show which are in effect |
+| `setup reports [off]` | Shows where finished reports go. Reports are saved in the `reports/` folder of the data folder: `setup reports <folder>` changes nothing and answers with the two commands that do it, `setup options data-dir "<folder>"` and `setup options reports-in-data-dir on`. `setup reports off` removes a report folder from before 3.0. See [Where reports are saved](docs/reports.md#where-reports-appear-and-are-saved) |
+| `setup options [name [value\|default]]` | Shows, sets or removes a server option without editing an AI client's configuration file. Every active server setting can be kept this way: `toolsets` (`MCP_TOOLSETS`), `report-pointer` (`MCP_REPORT_POINTER`), `update-check` (`MCP_UPDATE_CHECK`), `data-dir` (`MCP_DATA_DIR`, a full path to a folder, not a drive root), `reports-in-data-dir` (`MCP_REPORTS_IN_DATA_DIR`), `feedback-reporting` (`MCP_FEEDBACK_REPORTING`), `inspection-maps` (`MCP_INSPECTION_MAP`), `framework-choice` (`MCP_FRAMEWORK_CHOICE`: `ask` or `trust-caller`), `idle-timeout` (`MCP_SESSION_IDLE_TIMEOUT_SECONDS`), `request-timeout` (`REQUEST_TIMEOUT_MS`), `upload-timeout` (`UPLOAD_TIMEOUT_MS`), `usage-report-timeout` (`USAGE_REPORT_TIMEOUT_MS`), `session-start-timeout` (`INSPECTION_SESSION_TIMEOUT_MS`), `access-check-timeout` (`ACCESS_PROBE_TIMEOUT_MS`), `report-wait` (`MCP_REPORT_SYNC_LIMIT_MS`), `shutdown-timeout` (`MCP_SHUTDOWN_TIMEOUT_MS`), `form-timeout` (`MCP_FORM_TIMEOUT_MS`), `orchestrator-jar-url` (`TEST_ORCHESTRATOR_JAR_URL`, https only) and `orchestrator-jar-sha256` (`TEST_ORCHESTRATOR_JAR_SHA256`). For example `setup options toolsets core`, `setup options report-pointer off`, `setup options request-timeout 90s`, `setup options toolsets default`. Times take milliseconds, or a value with `s` or `m`. Every value is checked. The options are kept in the profiles file and apply to every AI client that starts the server from your profiles; the same variable in a client's configuration wins. Settings from before 3.0 are not offered: `setup options` names the replacement. Restart the client afterwards. `get_server_info` and `setup doctor` show which are in effect |
+| `setup app-login [name [remove]]` | Saves a test login for App Exploration: asks for the user name and a hidden password; the password goes to the OS keychain. The AI then names the login ("explore my app with the test login my-app-login") and never sees the password. With no name, lists the saved logins (names and user names only) |
 | `setup list` | Lists your profiles, where each key is kept, and which one the server starts on |
 | `setup default <name>` | Makes `<name>` the profile the server starts on |
 | `setup remove <name>` | Deletes a profile and its key |
 | `setup test [name]` | Checks one profile, or all of them, with Digital.ai Testing |
 | `setup clients` | Shows which AI clients are installed and whether they are set up |
 | `setup clients add [client…]` / `setup clients remove [client…]` | Adds the server to your AI clients, or removes it |
-| `setup doctor` | A report to send to support: install, profiles, keychain and AI clients. It never contains a key |
+| `setup doctor` | A report to send to support: install, profiles, keychain and AI clients. It never contains a key. It also lists every setting from before 3.0 it finds (in the terminal, in the server's entry of each AI client, or in the profiles file) with its replacement |
+| `setup doctor --migrate` (also `setup migrate`) | Replaces the settings from before 3.0: shows the plan and asks first, stores the values as options, sets the data folder, moves the server's own files into it without overwriting anything, and removes the old variables from the server's entry in each AI client (keeping a backup). See [Moving your settings](docs/upgrading-to-3.0.md#moving-your-settings) |
 | `setup path` · `setup repair` · `setup reset` | Where the profiles file is · restore it from its backup · delete every profile and its keys |
+| `setup update-policy [latest\|next\|pinned]` | Shows or sets how the local copy your AI clients start updates: follow releases, follow betas, or stay on the installed version. See [Automatic updates](#automatic-updates) |
+| `setup cleanup` | Removes OS keychain entries of this server that no profiles file names (left behind when a profiles file was deleted or a store folder moved). Asks for each one; `setup doctor` lists them |
 
-Options: `--url <url>` and `--key-stdin` (pipe the key in, for scripts) · `--plain-file` · `--default` · `--skip-check` · `--yes` (answer yes to confirmations) · `--config <file>` (with `clients add`) · `--offline` (with `doctor`). `setup help` lists them all.
+Options: `--url <url>` and `--key-stdin` (pipe the key in, for scripts) · `--plain-file` · `--default` · `--skip-check` · `--yes` (answer yes to confirmations) · `--config <file>` and `--pin` (with `clients add`: `--pin` keeps the local copy on exactly this version, the same as running setup with an exact version) · `--offline` (with `doctor`) · `--migrate`, `--data-dir <folder>` and `--yes` (with `doctor`). `setup help` lists them all.
 
 ### Where your key is kept
 
@@ -429,7 +456,7 @@ Options: `--url <url>` and `--key-stdin` (pipe the key in, for scripts) · `--pl
 
 ### How the server picks a connection
 
-- `DIGITAL_AI_BASE_URL` / `DIGITAL_AI_ACCESS_KEY` and `DAI_PROFILE_*` variables — in the AI client's configuration or a `.env` file — **always take precedence**. The profiles you saved with `setup` are added alongside them; for a name both define, the variable wins.
+- `DIGITAL_AI_BASE_URL` / `DIGITAL_AI_ACCESS_KEY` and `DAI_PROFILE_*` variables — in the AI client's configuration or a `.env` file — **always take precedence**. The profiles you saved with `setup` are added alongside them; for a name both define, the variable wins. `DIGITAL_AI_ACCESS_KEY` on its own (no `DIGITAL_AI_BASE_URL`), which is what generated tests read, does not replace your saved profile: the server starts on the saved profile and `get_server_info` says it left the variable out.
 - The server starts on your default saved profile only when neither `DIGITAL_AI_BASE_URL` nor `DIGITAL_AI_ACCESS_KEY` is set.
 - `list_environments` shows every profile and where it comes from, and `switch_environment` switches between all of them.
 - A Docker container cannot reach your computer's keychain, so with Docker keep using the `.env` file.
@@ -444,7 +471,7 @@ Options: `--url <url>` and `--key-stdin` (pipe the key in, for scripts) · `--pl
 - A file that contains comments is not rewritten. `setup` prints the entry for you to paste instead.
 - If the client already has a `digital-ai-testing` entry, `setup` asks before replacing it and tells you when that entry holds its own key.
 - If that entry defines profiles of its own (`DIGITAL_AI_BASE_URL` / `DIGITAL_AI_ACCESS_KEY`, `DAI_PROFILE_*`) that your saved profiles don't include, `setup` offers to import them first. It checks each key, keeps it in the OS keychain and never shows it. A profile it cannot import is listed with the command to add it yourself.
-- Replacing an entry keeps that client's own options (for example `disabled`, `timeout`, VS Code's `envFile`) and any variable that isn't a credential (for example `MCP_DEBUG_MODE`, `MCP_TOOLSETS`). Only the launch command, `PATH` and the URL/key variables change.
+- Replacing an entry keeps that client's own options (for example `disabled`, `timeout`, VS Code's `envFile`) and any variable that isn't a credential (for example `MCP_FEEDBACK_REPORTING`, `MCP_TOOLSETS`). Only the launch command, `PATH` and the URL/key variables change.
 - The entry starts Node.js and npx by their full paths and sets its own PATH, so it also works in clients that don't pass your terminal's PATH to the server, such as macOS apps and Xcode. If you switch Node.js versions with nvm or volta, run this again:
 
   ```bash
@@ -485,10 +512,10 @@ Your Digital.ai access key decides what the MCP server can do on your behalf. Th
 | Access level | What it can do |
 |---|---|
 | **Cloud Admin** | All tools: device management, user provisioning, project administration, infrastructure, performance data |
-| **Project Admin** | Scoped to one project. Everything a Project User can do, plus: manage device tags, create reservations, set project notes, view project admin settings, list its own project's users. v2 API tools (agents, regions, license data, usage reports) return 403. |
+| **Project Admin** | Scoped to one project. Everything a Project User can do, plus: manage device tags, create reservations, set project notes, view project admin settings, list its own project's users. Cloud Admin tools (agents, regions, license data, usage reports) are refused by the platform (403). |
 | **Project User** | Scoped to one project. Day-to-day testing: devices, app upload/install, reserving devices for itself, test runs, reports, test views, performance data, and inspection sessions. Cannot manage tags or access admin settings; deleting reports requires the project's `allowUsersDeleteTests` setting. |
 
-> **You can't tell the access level from the key's format.** Older keys are long `eyJ…` tokens; since Digital.ai 24.11, newly generated keys use a shorter `aut_1_…` token — for Cloud Admins too. So the server asks the API for your role (`GET /api/v1/users/my-account-info` → `Admin` / `ProjectAdmin` / `User`) and never guesses from the key's prefix. `get_server_info` shows the level detected for the active profile, and `list_environments` shows it for every profile. Per-tool role requirements are in [docs/tools.md](docs/tools.md).
+> **You can't tell the access level from the key's format.** Older keys are long `eyJ…` tokens; since Digital.ai 24.11, newly generated keys use a shorter `aut_1_…` token — for Cloud Admins too. So the server asks Digital.ai Testing for your role (Cloud Admin, Project Admin or Project User) and never guesses from the key's prefix. `get_server_info` shows the level detected for the active profile, and `list_environments` shows it for every profile. Per-tool role requirements are in [docs/tools.md](docs/tools.md).
 
 If you call a Cloud Admin tool with a project-level role, the server returns a plain-language explanation — and, if a Cloud Admin profile is configured, a ready-to-use `switch_environment(...)` command.
 
@@ -556,37 +583,49 @@ Set these as environment variables: in the client's `env` block (npm install) or
 | `DIGITAL_AI_ACCESS_KEY` | ✅ unless saved with [setup](#the-setup-command) | — | Access key — see [Access Keys](#access-keys) for the three access levels and key formats. Variables take precedence over profiles saved with setup |
 | `MCP_DEPLOYMENT_MODE` | Optional | `local`, or `docker` inside a container | Where the server runs: `local` (your own machine — file tools read and write your files) or `docker` (a container, whose filesystem is not yours). You rarely need to set it: the server detects a container, and the published Docker image sets `docker` |
 | `MCP_CREDENTIAL_STORE` | Optional | on | `off` makes the server ignore the profiles saved with [setup](#the-setup-command) |
+| `MCP_DATA_DIR` | Optional | — | One folder for the server's own files: app maps (`maps/`), the test framework each project chose (`test-frameworks.json`) and the update-check state (`update-check.json`). Without it, maps and framework choices are kept next to the credential store and the update-check state in the temp folder. Under Docker, a mounted folder keeps them across container restarts. Feedback notes go to its `feedback/<project>/` folder, and finished reports to `reports/` when `MCP_REPORTS_IN_DATA_DIR` is on. It never holds the saved profiles and keys. Must be a full path to a folder (not a drive root). Also `setup options data-dir <folder>`. `get_server_info` and `setup doctor` show where each file is |
+| `MCP_REPORTS_IN_DATA_DIR` | Optional | `false` | `true` saves finished reports in the `reports/` folder of `MCP_DATA_DIR`. Used only when `MCP_DATA_DIR` is set: the switch never picks a folder of its own. Also `setup options reports-in-data-dir on` |
 | `MCP_CREDENTIAL_STORE_DIR` | Optional | `%APPDATA%\digital-ai-testing` (Windows), `~/.config/digital-ai-testing` (macOS, Linux) | Folder of the saved profiles file (`profiles.json`). Keys that profiles in a moved folder keep in the OS keychain are named `<profile>@<folder>`, apart from your usual ones |
-| `MCP_TOOLSETS` | Optional | all | Comma-separated toolsets to load in full: `devices`, `apps`, `reporting`, `performance`, `inspection`, `authoring`, `browsers`, `admin` (or `all`, or `core` for only the always-loaded core). See [Toolsets](#toolsets-reducing-context-size) |
-| `MCP_UPDATE_CHECK` | Optional | `true` | `false` turns off the daily check for a newer release and its notice. See [Update notices](#update-notices) |
-| `MCP_REPORT_POINTER` | Optional | `true` | `false` removes the one-line note that data tools add to a large result, telling the AI it can present the data as a report |
-| `MCP_DEBUG_MODE` | Optional | `false` | `true` records remediation notes and a tool-call event log to help improve this MCP. You can also turn it on or off by asking the AI, until the server restarts. See [Debug mode](#debug-mode-remediation-notes) |
-| `MCP_REMEDIATION_DIR` | Optional | — | Debug mode only: folder to write remediation files to (overrides project detection) |
-| `REQUEST_TIMEOUT_MS` | Optional | `30000` | API request timeout in milliseconds |
-| `UPLOAD_TIMEOUT_MS` | Optional | `120000` | File upload timeout in milliseconds |
-| `INSPECTION_SESSION_TIMEOUT_MS` | Optional | `120000` (`240000` for `@emulator='true'` queries and automotive projection) | How long `start_inspection_session` waits for the platform to allocate a device. Emulators and simulators boot inside that request (an iOS simulator took 154 s live). Raising it only helps a slow boot: an emulator can also fail to boot after several minutes, so after a timeout try another model or OS version before waiting longer |
-| `USAGE_REPORT_TIMEOUT_MS` | Optional | `240000` | Wall-clock cap on one usage-report CSV fetch (`download_usage_report` / `summarize_usage_report`). An unfiltered month can be ~12 MB and take minutes to transfer; a fetch that outlives the cap returns an error that says how to narrow it |
-| `ACCESS_PROBE_TIMEOUT_MS` | Optional | `8000` | Timeout for the access-level detection call |
-| `MCP_REPORT_DIR` | Optional | — | A folder on the server's machine where finished reports are saved (wins over the folder set with `setup reports`). See [Where reports are saved](docs/reports.md#where-reports-appear-and-are-saved) |
-| `MCP_REPORT_SYNC_LIMIT_MS` | Optional | `45000` | A `create_report` request estimated to take longer than this is not run during the tool call: the answer gives the estimate, a smaller window that fits, and the option to run it as a background job. Raise it if your AI client waits longer for a tool call |
-| `MCP_SESSION_IDLE_TIMEOUT_SECONDS` | Optional | `300` | How long an inspection session may sit without a command before the platform ends it and frees the device (60–1800). Without a limit the platform ended idle sessions after roughly 1–2 minutes, which is shorter than a pause between prompts. `start_inspection_session` also takes `idleTimeoutSeconds` per session. Browser sessions on a phone use it too (they ended before 90 s idle without it); desktop browser sessions always end after 5 minutes idle — a platform limit this setting cannot raise |
-| `MCP_SHUTDOWN_TIMEOUT_MS` | Optional | `8000` | When the AI client closes the server, open inspection and browser sessions are closed (device released, session report deleted) by a short-lived background process. Only if that process can't start does the server close them itself, waiting at most this long |
+| `MCP_TOOLSETS` | Optional | all | Comma-separated toolsets to load in full: `devices`, `apps`, `reporting`, `performance`, `inspection`, `authoring`, `browsers`, `admin` (or `all`, or `core` for only the always-loaded core). See [Toolsets](#toolsets-reducing-context-size). Also `setup options toolsets <names>` |
+| `MCP_UPDATE_CHECK` | Optional | `true` | `false` turns off the daily check for a newer release and its notice. See [Update notices](#update-notices). Also `setup options update-check off` |
+| `MCP_REPORT_POINTER` | Optional | `true` | `false` removes the one-line note that data tools add to a large result, telling the AI it can present the data as a report. Also `setup options report-pointer off` |
+| `MCP_FEEDBACK_REPORTING` | Optional | `false` | `true` records feedback notes and a tool-call event log to help improve this MCP. You can also turn it on or off by asking the AI, until the server restarts. See [Feedback reporting](#feedback-reporting-feedback-notes). Also `setup options feedback-reporting on` |
+| `MCP_INSPECTION_MAP` | Optional | `true` | `false` stops guided inspection sessions from recording a map of the screens they go through. Also `setup options inspection-maps off` |
+| `MCP_FRAMEWORK_CHOICE` | Optional | `ask` | `ask`: you choose the test framework once per project. `trust-caller`: the framework the AI passes is used without asking (CI and headless runs). See [Choosing the test framework](#choosing-the-test-framework). Also `setup options framework-choice trust-caller` |
+| `MCP_FORM_TIMEOUT_MS` | Optional | `120000` | How long the framework choice form waits for an answer before the AI asks in the conversation instead (10 s to 30 min). Also `setup options form-timeout <time>` |
+| `MCP_DEBUG_MODE` | Optional | — | From before 3.0, still read; `setup doctor --migrate` replaces it. Use `MCP_FEEDBACK_REPORTING` (`setup options feedback-reporting`) |
+| `MCP_FEEDBACK_DIR` / `MCP_REMEDIATION_DIR` | Optional | — | From before 3.0, still read; `setup doctor --migrate` replaces it. Feedback notes go to the data folder's `feedback/<project>/` (`MCP_DATA_DIR`, `setup options data-dir`) |
+| `MCP_EXPLORATION_DIR` | Optional | — | From before 3.0, still read; `setup doctor --migrate` replaces it. Maps go to the data folder's `maps/` (`MCP_DATA_DIR`, `setup options data-dir`) |
+| `MCP_FRAMEWORK_CHOICE_DIR` | Optional | — | From before 3.0, still read; `setup doctor --migrate` replaces it. Framework choices go to the data folder's `test-frameworks.json` (`MCP_DATA_DIR`, `setup options data-dir`) |
+| `REQUEST_TIMEOUT_MS` | Optional | `30000` | API request timeout in milliseconds (5 s to 10 min). Also `setup options request-timeout 90s` |
+| `UPLOAD_TIMEOUT_MS` | Optional | `120000` | File upload timeout in milliseconds (10 s to 60 min). Also `setup options upload-timeout <time>` |
+| `INSPECTION_SESSION_TIMEOUT_MS` | Optional | `120000` (`240000` for `@emulator='true'` queries and automotive projection) | How long `start_inspection_session` waits for the platform to allocate a device. Emulators and simulators start inside that request, which can take a few minutes. Raising it only helps a slow start: after a timeout, try another model or OS version before waiting longer. 30 s to 30 min; also `setup options session-start-timeout <time>` |
+| `USAGE_REPORT_TIMEOUT_MS` | Optional | `240000` | Wall-clock cap on one usage-report CSV fetch (`download_usage_report` / `summarize_usage_report`). An unfiltered month can be large and take minutes to transfer; a fetch that outlives the cap returns an error that says how to narrow it. 30 s to 60 min; also `setup options usage-report-timeout <time>` |
+| `ACCESS_PROBE_TIMEOUT_MS` | Optional | `8000` | Timeout for the access-level detection call (1 to 60 s). Also `setup options access-check-timeout <time>` |
+| `MCP_REPORT_DIR` | Optional | — | From before 3.0, still read; `setup doctor --migrate` replaces it. Use `MCP_DATA_DIR` with `MCP_REPORTS_IN_DATA_DIR` on: reports go to the data folder's `reports/`. The same applies to a report folder set with `setup reports <folder>` before 3.0. See [Where reports are saved](docs/reports.md#where-reports-appear-and-are-saved) |
+| `MCP_REPORT_SYNC_LIMIT_MS` | Optional | `45000` | A `create_report` request estimated to take longer than this is not run during the tool call: the answer gives the estimate, a smaller window that fits, and the option to run it as a background job. Raise it if your AI client waits longer for a tool call. 5 s to 10 min; also `setup options report-wait <time>` |
+| `MCP_SESSION_IDLE_TIMEOUT_SECONDS` | Optional | `300` | How long an inspection session may sit without a command before the platform ends it and frees the device (60–1800). Without it, an idle session can end sooner than a typical pause between prompts. `start_inspection_session` also takes `idleTimeoutSeconds` per session. Browser sessions on a phone use it too; desktop browser sessions always end after 5 minutes idle — a platform limit this setting cannot raise. Also `setup options idle-timeout <seconds>` |
+| `MCP_SHUTDOWN_TIMEOUT_MS` | Optional | `8000` | When the AI client closes the server, open inspection and browser sessions are closed (device released, session report deleted) by a short-lived background process. Only if that process can't start does the server close them itself, waiting at most this long. 0 to 60 s; also `setup options shutdown-timeout <time>` |
 | `AXE_DEVTOOLS_API_KEY` | Optional | — | Deque Axe DevTools Mobile key used by `includeAxeScan` boilerplate |
-| `TEST_ORCHESTRATOR_JAR_URL` / `TEST_ORCHESTRATOR_JAR_SHA256` | Optional | pinned | Override the Test Orchestrator agent download location; both are required |
+| `TEST_ORCHESTRATOR_JAR_URL` / `TEST_ORCHESTRATOR_JAR_SHA256` | Optional | pinned | Override the Test Orchestrator agent download location; both are required. The URL must be https, the checksum 64 hexadecimal characters. Also `setup options orchestrator-jar-url <url>` and `setup options orchestrator-jar-sha256 <hex>` |
 | `MCP_SERVER_NAME` | Optional | `digital-ai-testing-mcp` | Server identity shown in the AI client |
 | `MCP_SERVER_VERSION` | Optional | version from `package.json` | Override the reported server version (rarely needed) |
 
+Every setting that names a `setup options` form can be kept in the profiles file instead of each client's configuration; the same variable in a client's configuration still wins. Times given with `setup options` take milliseconds, or a value with `s` or `m` (`90s`, `2m`). `setup doctor` lists the settings from before 3.0 it finds, and `setup doctor --migrate` replaces them (see [Moving your settings](docs/upgrading-to-3.0.md#moving-your-settings)).
+
 Additional `DAI_PROFILE_{NAME}_URL` / `DAI_PROFILE_{NAME}_KEY` pairs configure named profiles for multi-project or multi-environment use. See [Using multiple keys](#using-multiple-keys) and `.env.example` for examples.
 
-### Debug mode (remediation notes)
+### Feedback reporting (feedback notes)
 
-Set `MCP_DEBUG_MODE=true` while evaluating or developing the MCP to collect feedback for improving it. With the default `false`, nothing changes.
+Set `MCP_FEEDBACK_REPORTING=true` while evaluating or developing the MCP to collect feedback for improving it. With the default `false`, nothing changes.
 
-**Turning it on or off for one run.** Ask the AI, for example "turn on debug mode" or "turn off debug mode". It calls `set_debug_mode`, and the change lasts until the MCP server restarts (restarting the AI client restarts it). After that, `MCP_DEBUG_MODE` in your client configuration applies again.
+Before 3.0 this was called debug mode. The settings from before 3.0 (`MCP_DEBUG_MODE`, `MCP_REMEDIATION_DIR`, `MCP_FEEDBACK_DIR` and the setup option `debug`) are still read. `setup doctor` and `get_server_info` name them, and `setup doctor --migrate` replaces them with `feedback-reporting` and the data folder.
+
+**Turning it on or off for one run.** Ask the AI, for example "turn on feedback reporting" or "turn off feedback reporting". It calls `set_feedback_reporting`, and the change lasts until the MCP server restarts (restarting the AI client restarts it). After that, `MCP_FEEDBACK_REPORTING` in your client configuration applies again.
 
 When it is on:
 
-- **The AI records notes.** The server asks the AI client to call `record_remediation_note` (always listed, but it records nothing while debug mode is off) whenever it:
+- **The AI records notes.** The server asks the AI client to call `record_feedback_note` (always listed, but it records nothing while feedback reporting is off) whenever it:
   - hits an unexpected error;
   - wastes calls because guidance was unclear;
   - is corrected or stopped by you;
@@ -596,28 +635,30 @@ When it is on:
 
   It records each note once the situation is resolved or abandoned, not in the middle of your task. Expected outcomes, such as deliberate negative tests or a safety check that worked as intended, are not recorded: they show nothing to improve.
 - **The server logs what it sees.** Every tool call is logged with its duration, response size and outcome (ok, error or guard), with flags for retries and repeated calls. This is objective data the AI can't under-report. Text typed on a device (`type_into_element`, the clipboard) and any password argument are logged as a length only, never the value.
-- **The AI is told up front.** The debug-mode instructions come first in what the server sends at connect time, and `get_server_info` and `check_connectivity` show "Debug mode: ON".
+- **The AI is told up front.** The feedback-reporting instructions come first in what the server sends at connect time, and `get_server_info` and `check_connectivity` show "Feedback reporting: ON".
 - **Errors get a reminder.** The first time a tool returns a given error or guard, the response starts with a one-line reminder to record a note if it was unexpected (in JSON responses, as a `_debugMode` field).
 
-Debug mode costs extra tokens (the instructions and the notes). Leave it off for normal use, and don't use debug sessions as token baselines.
+Feedback reporting costs extra tokens (the instructions and the notes). Leave it off for normal use, and don't use feedback-reporting sessions as token baselines.
 
-**Where the files go:** a `remediation/` folder in the root of **the project the AI is working in**, so each note sits next to the app and tests it's about.
+**Where the files go:** the server's data folder, one subfolder per project: `feedback/<project>/<yyyymmddhhmmss>-<id>.md` (notes) and `….events.jsonl` (event log). The data folder is `MCP_DATA_DIR` when it is set, else the server's settings folder (`%APPDATA%\digital-ai-testing` on Windows, `~/.config/digital-ai-testing` on macOS and Linux). Nothing is written into your projects.
 
-| Install | Notes | Event log |
-|---|---|---|
-| npm (local mode) | The server writes `<project>/remediation/<yyyymmddhhmmss>-<id>.md` | The server writes `<project>/remediation/<yyyymmddhhmmss>-<id>.events.jsonl` |
-| Docker | Returned to the AI, which saves them to `remediation/` in its project if it can write files (Claude Code can; Claude Desktop needs a filesystem tool) | Kept in server memory; a summary is included in every note |
+The project subfolder is named, in this order:
+1. after the workspace folder the AI client reports, with a short code from its full path so two projects with the same name stay apart (`my-app-3f9a1c`);
+2. after the folder the server was started in, if that folder is a project (has a `.git`, `package.json`, `pom.xml`, …);
+3. otherwise after the AI client and the Digital.ai project of the active profile (`claude-ai_mobile-qa`). This keeps the notes of a client with no project folder, such as Claude Desktop.
 
-With the npm install, the server finds the project in this order, and records the step it used as `location:` in each file:
-1. `MCP_REMEDIATION_DIR`, if set (files go directly into that folder);
-2. the workspace folder the AI client reports;
-3. `./remediation` in the folder the server was started in, if that folder is a project (has a `.git`, `package.json`, `pom.xml`, …).
+Each file records the folder as `location: data-dir` and the subfolder as `project:`, with what named it.
 
-Otherwise nothing is written: events stay in memory and each note is returned to the AI client to save, as in Docker mode. Notes are never written to your home folder, a drive root or a system folder.
+| Install | Notes and event log |
+|---|---|
+| npm (local mode) | Written by the server as above |
+| Docker | Written by the server when `MCP_DATA_DIR` is a mounted folder. Otherwise the notes are returned to the AI to save, and the event log is kept in server memory with a summary in every note |
 
-The `remediation/` folder contains its own `.gitignore` (`*`), so it is never committed to the project it lives in. There is one file per session; the `<id>` suffix keeps parallel sessions apart, and each file records the machine and user, so files collected from several machines can be merged. Keys, tokens, emails and signed-URL parameters are redacted before anything is written or returned.
+`MCP_FEEDBACK_DIR`, from before 3.0, still puts every file directly in one folder; `setup doctor --migrate` moves those files into the data folder. With the credential store switched off (`MCP_CREDENTIAL_STORE=off`) and no `MCP_DATA_DIR`, the files go to an `mcp-feedback/` folder in the project, as before 3.0, with its own `.gitignore` so it is never committed. Notes are never written to your home folder, a drive root or a system folder.
 
-To share notes, send the `remediation/` folder (or several, from different machines) to the MCP maintainers — they are analysed in batches with internal tooling that is not part of this repository.
+There is one file per session; the `<id>` suffix keeps parallel sessions apart, and each file records the machine and user, so files collected from several machines can be merged. Keys, tokens, emails and signed-URL parameters are redacted before anything is written or returned.
+
+To share notes, send the `feedback/` folder of the data folder (or several, from different machines) to the MCP maintainers.
 
 [↑ Back to top](#table-of-contents)
 
@@ -633,14 +674,14 @@ Every tool definition the server lists is read by the AI before it does anything
 
 | `MCP_TOOLSETS` | Size of the tool list | Share of the full list |
 |---|---|---|
-| *(unset: everything in full)* | about 390,000 characters (roughly 100K tokens) | 100% |
-| `reporting` or `inspection` | about 180,000 characters (roughly 45K tokens) | 46% |
-| `authoring` | about 170,000 characters | 44% |
-| `admin`, `devices`, `apps` or `performance` | 155,000 to 166,000 characters | 40–42% |
-| `inspection,authoring` | about 220,000 characters (roughly 55K tokens) | 56% |
-| `core` | about 130,000 characters (roughly 32K tokens) | 33% |
+| *(unset: everything in full)* | about 410,000 characters (roughly 103K tokens) | 100% |
+| `reporting` or `inspection` | 187,000 to 198,000 characters (roughly 47K to 50K tokens) | 46–48% |
+| `authoring` | about 175,000 characters | 43% |
+| `admin`, `devices`, `apps` or `performance` | 158,000 to 166,000 characters | 39–40% |
+| `inspection,authoring` | about 240,000 characters (roughly 60K tokens) | 59% |
+| `core` | about 133,000 characters (roughly 33K tokens) | 32% |
 
-Measured with all 230 tools. Tokens are estimated at about four characters each; the exact count depends on the AI model. The server's instructions add about 7,500 characters whatever the setting.
+Measured with all 235 tools. Tokens are estimated at about four characters each; the exact count depends on the AI model. The server's instructions add about 8,000 characters whatever the setting.
 
 Nothing becomes unavailable. Tools outside the chosen toolsets are still listed, with a one-line description. When the AI calls one, the server loads that whole toolset and replies with the tool's full description and parameter guidance, then the AI calls it again — so it always sees the detailed usage guidance before the tool runs. That first call executes nothing (it is marked read-only for clients that honour tool annotations). The report tools named after one report are the exception: their first call builds the report when its arguments are valid, so a report is one call under any setting. The AI can also load toolsets up front with `enable_toolset`, whose reply lists a typed signature for every tool it loaded — so even a client that never refreshes its tool list has the exact parameter names and types. Leave `MCP_TOOLSETS` unset (the default) to load everything in full.
 
@@ -653,7 +694,7 @@ Nothing becomes unavailable. Tools outside the chosen toolsets are still listed,
 | `inspection` | Live device and browser inspection, Android Auto / CarPlay, remote debug |
 | `authoring` | Test boilerplate, Espresso / XCUITest / Maestro / Playwright test runs |
 | `browsers` | Browser listing and Selenium sessions |
-| `admin` | Users, projects, backups, usage reports, the usage summary, device utilization and license usage reports, project (and POC) workflows |
+| `admin` | Users, projects, backups, usage reports, the usage summary, device utilization and license usage reports, project workflows |
 
 Set it without editing a configuration file: `setup options toolsets reporting` (see [the setup command](#the-setup-command)).
 
@@ -661,8 +702,8 @@ Always loaded in full: environment and connection tools (`get_server_info`, `swi
 
 ### Ask for finished work, not raw data
 
-- **Ask for a report rather than having the AI build one.** The server fetches the data, draws the charts and writes the file, so a [ready-made report](#ready-made-reports) costs the AI a few hundred tokens; writing the same page itself takes about 7,000 output tokens (measured). For other data, `render_report` takes a short outline and the server builds the page.
-- **Set a report folder** with `setup reports <folder>` if your AI client does not show reports inline. Without one, some clients have the AI write the report file out again, which costs about a minute and 6,000 tokens per report. Claude Desktop shows reports in the conversation and needs no folder.
+- **Ask for a report rather than having the AI build one.** The server fetches the data, draws the charts and writes the file, so a [ready-made report](#ready-made-reports) costs the AI a few hundred tokens; writing the same page itself takes several thousand output tokens. For other data, `render_report` takes a short outline and the server builds the page.
+- **Set a data folder for reports** with `setup options data-dir <folder>` and `setup options reports-in-data-dir on` if your AI client does not show reports inline. Without one, some clients have the AI write the report file out again, which costs extra time and several thousand tokens per report. Claude Desktop shows reports in the conversation and needs no folder.
 - **Let the platform count.** For "how many", "what share" or "by platform" questions, the grouped test counts and the count-based reports (trend, breakdown, reliability, release readiness, inventory) are counted by the platform and read no individual runs: a year of history comes back in seconds and a few kilobytes. A grouping with very many groups returns the 500 largest (`maxGroups`) and says how many were left out.
 - **Prefer summaries to exports.** `summarize_usage_report` returns totals from a usage CSV that can be tens of megabytes; `summarize_test_failures` and `get_device_health_summary` do the same for failures and devices.
 
@@ -674,7 +715,7 @@ Always loaded in full: environment and connection tools (`get_server_info`, `swi
 
 ### Switch off what you don't need
 
-- **Debug mode** (`MCP_DEBUG_MODE`, off by default) has the AI write notes about problems it meets, which costs extra tokens. Turn it on for a pilot or while investigating, then off again (*"turn off debug mode"*).
+- **Feedback reporting** (`MCP_FEEDBACK_REPORTING`, off by default) has the AI write notes about problems it meets, which costs extra tokens. Turn it on for a pilot or while investigating, then off again (*"turn off feedback reporting"*).
 - **The report suggestion line.** A result that holds a list of data starts with one line (about 250 characters) suggesting a report, at most once per tool every two minutes. `setup options report-pointer false` or `MCP_REPORT_POINTER=false` turns it off.
 
 All of these settings can be kept with `setup options` (see [the setup command](#the-setup-command)) instead of in each AI client's configuration.
@@ -692,10 +733,11 @@ The server follows the work as it happens: find a device, **explore** an app or 
 - *"Show me the overall health of the device farm: how many devices are available, reserved, and offline?"*
 - *"Find an available Android phone running at least version 13 in the US2 region"*
 - *"Open my app on that phone and show me the login screen's elements"*
-- *"Find an available Android phone, then generate a Java JUnit5 test for the demo app"*
+- *"Inspect our app's login screen on an Android phone and build a test from the elements you find"*
+- *"I'm new: show me a sample test on the ExperiBank demo app"* (the sample app every environment starts with, for trying the platform)
 - *"Did all tests in the QA project pass today? I need a go/no-go for the release."*
 - *"Why are tests failing this week? Make a failure analysis report"*
-- *"Did the latest release introduce a CPU regression? Compare version 10553 vs 10554 on Android."*
+- *"Did the latest release introduce a CPU regression? Compare version 4.2.0 vs 4.3.0 of our app on Android."*
 - *"Set up a project for the Payments team with 6 devices in US2, 3 iOS and 3 Android"*
 
 **[→ docs/examples.md](docs/examples.md)** has 200+ prompts organized by scenario: farm health, device groups, regression sign-off, test analytics, performance, usage reports, interactive inspection, project setup, and more.
@@ -717,7 +759,7 @@ The server follows the work as it happens: find a device, **explore** an app or 
 
 ### All capability areas
 
-230 tools across 28 capability areas. The complete per-tool reference — descriptions, filters, access requirements and usage notes — is in **[docs/tools.md](docs/tools.md)**.
+235 tools across 28 capability areas. The complete per-tool reference — descriptions, filters, access requirements and usage notes — is in **[docs/tools.md](docs/tools.md)**.
 
 | Area | Tools | Highlights |
 |---|---|---|
@@ -733,23 +775,23 @@ The server follows the work as it happens: find a device, **explore** an app or 
 | [Backup](docs/tools.md#backup) | 1 | Trigger a system backup |
 | [Health & Diagnostics](docs/tools.md#health--diagnostics) | 7 | Farm snapshot, iOS readiness, agent status, active sessions, reporter storage, license limits and utilization |
 | [Coverage Analytics](docs/tools.md#coverage-analytics) | 2 | Tested-vs-available device gap analysis |
-| [Reporting](docs/tools.md#reporting) | 23 | Search/filter test reports, root-cause analysis, failure summarization, stability, trends, logs, video download (byte ranges), share links, attachment download command, cleanup |
+| [Reporting](docs/tools.md#reporting) | 25 | Search/filter test reports, root-cause analysis, failure summarization, stability, trends, logs, video download (byte ranges), share links, attachment download command, cleanup |
 | [Test Runs](docs/tools.md#test-runs-espresso--xcuitest--maestro) | 6 | Run Espresso, XCUITest, Maestro and Playwright suites on the platform; status, cancel, local command; generate Maestro flows |
 | [Test Views](docs/tools.md#test-views) | 7 | Dashboard view groups |
 | [Transactions & Performance](docs/tools.md#transactions--performance) | 4 | CPU/memory/battery/Speed Index analytics |
 | [Agents](docs/tools.md#agents) | 2 | Host machine status *(Cloud Admin)* |
 | [Regions](docs/tools.md#regions) | 2 | Region status and infrastructure topology *(Cloud Admin)* |
 | [NV Servers](docs/tools.md#nv-servers) | 2 | Network Virtualization servers *(Cloud Admin)* |
-| [Server, Environments & Toolsets](docs/tools.md#server-environments--toolsets) | 8 | Server info, connectivity and workflow readiness checks, named connection profiles and runtime switching, toolset loading, debug mode on/off and remediation notes |
-| [Workflows](docs/tools.md#workflows) | 6 | Project lifecycle orchestration (set up, release, tear down), with a POC variant |
-| [Boilerplate Generation](docs/tools.md#boilerplate-generation) | 4 | Ready-to-run Appium and Selenium test projects (Java JUnit 5, Java TestNG, Node.js, Python, Robot Framework) that report the real outcome, Test Orchestrator agent install; validate scripts before delivery |
+| [Server, Environments & Toolsets](docs/tools.md#server-environments--toolsets) | 8 | Server info, connectivity and workflow readiness checks, named connection profiles and runtime switching, toolset loading, feedback reporting on/off and feedback notes |
+| [Workflows](docs/tools.md#workflows) | 3 | Project lifecycle orchestration (set up, release, tear down) |
+| [Boilerplate Generation](docs/tools.md#boilerplate-generation) | 4 | The framework structure of Appium and Selenium test projects (Java JUnit 5, Java TestNG, Node.js, Python, Robot Framework, Playwright) in the framework you choose, reporting the real outcome; your app's steps are written from a live inspection; Test Orchestrator agent install; validate scripts before delivery |
 | [Remote Debug](docs/tools.md#remote-debug) | 1 | Connect a cloud Android or iOS device as if it were attached locally (ADB / usbmuxd) |
-| [Mobile Inspection Sessions](docs/tools.md#mobile-inspection-sessions) | 30 | AI-driven live device interaction — screenshots, element discovery, full gesture set, keys, app/device control, webview contexts, device log, HAR/log capture, network, camera injection, Android Auto / CarPlay projection, audio play/record, mock biometric authentication |
+| [Mobile Inspection Sessions](docs/tools.md#mobile-inspection-sessions) | 36 | AI-driven live device interaction and app exploration (map your app’s screens and verified locators in the background, choose the flows to test, get tests for them, and compare two maps when a new build arrives; beta) — screenshots, element discovery, full gesture set, keys, app/device control, webview contexts, device log, HAR/log capture, network, camera injection, Android Auto / CarPlay projection, audio play/record, mock biometric authentication |
 | [Web Inspection Sessions](docs/tools.md#web-inspection-sessions) | 9 | AI-driven live browser interaction — navigate, Shadow DOM element discovery, CSS selector verification, browser-neutral Selenium script generation |
 | [Performance Comparison](docs/tools.md#performance-comparison) | 4 | Two-set Speed Index comparison with confound detection, MAD outlier exclusion, and fresh-sample generation |
 | [Usage Reports](docs/tools.md#usage-reports) | 3 | Platform usage-report CSV export and in-memory aggregation — device reservations, users/devices/browser usage, user statistics, license usage; multi-section CSVs with User Tag, Device Tag and Device Group columns (tag/group lists are split when grouping), 2-year retention (platform 25.9+); large unfiltered exports run only after you explicitly agree (`confirmLargeExport`) *(Cloud Admin)* |
 | [Reports](docs/reports.md) | 16 | Finished, branded HTML reports in one call: 14 ready-made reports (test summary, trend, breakdown, reliability, release readiness, failure analysis, inventory, device health, coverage and utilization, license usage, usage summary, performance overview and comparison) and a report of any data |
-| [Resources & Prompts](docs/tools.md#resources--prompts) | — | 2 ambient resources, 7 guided prompts |
+| [Resources & Prompts](docs/tools.md#resources--prompts) | — | 2 ambient resources and the inline report view, 6 guided prompts |
 
 [↑ Back to top](#table-of-contents)
 
@@ -777,37 +819,52 @@ The server supports two ways of creating a test, for both mobile and web, and th
 
 **Autonomous** — `get_test_boilerplate` (mobile) / `get_web_test_boilerplate` (web)
 - **When:** your intent is specific — a standard flow ("create a login test") or step-level detail — AND the selectors are known (app source in the workspace, or a prior inspection session).
-- **Your involvement:** none required — the AI writes the test from the boilerplate, the source and best practices.
+- **Your involvement:** you choose the test framework once per project; after that none is required. The AI fills the boilerplate's structure with steps built from your app's source or from verified selectors, following best practices.
 - **Output:** in an IDE, a local test automation project; in a chat-only client, portable project files shown inline.
 
 **Interactive** — `start_inspection_session` / `start_browser_inspection_session`, or the `collaborative_test_creation` / `collaborative_web_test_creation` prompts
 - **When:** the request is vague ("I want a test for app X"), the AI has no access to the app's source (chat-only, or an IDE without this app's code), or you want to watch or drive on a live device or browser.
-- **Your involvement:** collaborative — the AI builds the test step by step with you (browser sessions relay screenshots; mobile sessions share a live device view URL).
+- **Your involvement:** collaborative — the AI builds the test step by step with you (browser sessions relay screenshots; mobile sessions share a live device view URL). The mobile prompt starts from your app and its version, then asks you for the framework; it works for Android and iOS (the platform comes from the app record), every mobile framework, and a Maestro flow on Android, and never substitutes another app. The web prompt has no default framework either.
 - **Output:** the same, plus selectors verified against the real app or page along the way.
 
 **A mix is often best:** even in autonomous mode, the AI can open a short inspection session — with no involvement from you — to capture or check element IDs or CSS selectors against the real build. The AI is explicitly instructed to **never make up selectors**: when in doubt it checks live, and when the mode itself is unclear it asks.
 
-> **Stronger guarantees:** the server sends this policy to the AI automatically (in its MCP `instructions`), and both boilerplate tools refuse to produce code for a real app or URL without verified selectors. But not every client passes server `instructions` on to the AI, and no MCP server can stop an AI from writing a test file by hand — so you can add a client-side reinforcement for a guarantee that doesn't depend on the client. See **[Recommended agent guardrails](docs/recommended-agent-guardrails.md)**.
+> **Stronger guarantees:** the server sends this policy to the AI automatically (in its MCP `instructions`), both boilerplate tools return your app's steps as marked placeholders, never guessed ones, and `validate_test_script` fails a test until those placeholders are replaced. But not every client passes server `instructions` on to the AI, and no MCP server can stop an AI from writing a test file by hand — so you can add a client-side reinforcement for a guarantee that doesn't depend on the client. See **[Recommended agent guardrails](docs/recommended-agent-guardrails.md)**.
+
+### Choosing the test framework
+
+You choose the framework and language your tests are written in (Java with JUnit 5 or TestNG, Python, JavaScript with WebdriverIO, Robot Framework, or Playwright for web), and you choose it once per project. The AI does not pick one for you.
+
+- **The first time** you ask for a test in a project, the server looks at what the project already holds and recommends a framework, without generating code. When the AI runs in your IDE (Claude Code, VS Code) and the server runs on your machine, it reads the build files and test frameworks in your workspace folder, so the recommendation matches your stack. Otherwise it recommends from the cloud project.
+- **You are asked.** Where the AI client supports it, the server asks you directly with a short choice form; elsewhere the AI asks you in the conversation.
+- **Your answer is remembered** for that project (in the server's settings folder on your machine, `test-frameworks.json` next to the credential store; `MCP_DATA_DIR` moves it), so later tests in the same project are not asked again.
+- **One framework per project by default.** If the project already has the framework you chose, only the new test and screen files are returned; the build files come back for reference, to compare dependencies, not to overwrite yours. A second, different framework next to an existing one is added only when you ask for it (`newFramework: true`).
+- **CI and headless runs** with nobody to ask: set `MCP_FRAMEWORK_CHOICE=trust-caller` (or `setup options framework-choice trust-caller`) and the language the caller passes is used without asking.
 
 ### Mobile app tests (`get_test_boilerplate`)
 
-Generates a complete, pre-configured Appium test project. The Digital.ai server URL is filled in from the active connection profile. The generated files contain **no access key**: they read it from the `DIGITAL_AI_ACCESS_KEY` environment variable and stop with a clear message if it is unset (a key-free `.env.example` lists what to set). Use a project-scoped key there rather than your admin key, and store it as a secret in CI.
+Generates the framework structure of an Appium test project for your app: build and dependency files, capabilities and session setup for your project's mode (Appium Server or Appium Grid), explicit-wait helpers, status reporting, parallel-run notes and, if you want them, page objects. Your app's flow is a marked placeholder block with a fail guard, because the steps must come from your real app: the AI writes them from selectors captured in a live inspection. The result says `runnable: false` until then. The Digital.ai server URL is filled in from the active connection profile. The generated files contain **no access key**: they read it from the `DIGITAL_AI_ACCESS_KEY` environment variable and stop with a clear message if it is unset (a key-free `.env.example` lists what to set). Use a project-scoped key there rather than your admin key, and store it as a secret in CI.
 
 **Recommended workflow** for building a new test:
 
+0. Upload your build (`upload_application_file`, or `get_application_upload_command` when the server runs in Docker), or pick it with `list_applications`
 1. `get_application_info` — confirm package name, launch activity, and app ID
-2. `find_available_device` — select a healthy device and read its `region`
-3. `install_application` — install the app on that device before starting a session
-4. `start_inspection_session` — capture real element IDs with `get_element_tree` / `find_elements`
-5. `get_test_boilerplate(appId, region, …)` — generates code while the inspection session is live, or with `confirmSelectorsVerified: true`
-6. [`validate_test_script`](#check-a-test-before-you-deliver-it-validate_test_script) — before saving or presenting the test
-7. Run the test, then `stop_inspection_session` and `release_device` — explicit cleanup
+2. Choose the test framework (you decide; see [Choosing the test framework](#choosing-the-test-framework))
+3. `find_available_device` — select a healthy device and read its `region`
+4. `install_application` — install the app on that device before starting a session
+5. `start_inspection_session` — capture real element IDs with `get_element_tree` / `find_elements`
+6. `get_test_boilerplate(appId, language, confirmedByUser, region, …)`: returns the framework structure with placeholder steps
+7. Replace the placeholder steps with steps built from the selectors captured in the inspection
+8. [`validate_test_script`](#check-a-test-before-you-deliver-it-validate_test_script) — before saving or presenting the test
+9. Run the test, then `stop_inspection_session` and `release_device` — explicit cleanup
 
-> **Inspection gate:** when you target a real app (`appId`/`packageName`/`bundleIdentifier`), this tool returns **no code** — just a structured `{ status: "blocked", reason: "no_verified_selectors" }` error — UNLESS a live inspection session exists in the MCP server, or you set `confirmSelectorsVerified: true` (for selectors already captured another way: rdb/UIAutomator, `open_mobile_studio`, or authoritative source). The built-in ExperiBank demo (no app identifiers) is never gated. This way you can never receive a placeholder scaffold that could be passed off as a finished test.
+> **Your app, never a stand-in:** name your app with `appId`, `packageName` (with `mainActivity`) or `bundleIdentifier`. If the app cannot be found, the call fails; it never falls back to another app. With no app at all, the structure comes with `<your app package …>` placeholders and a note for the AI to ask you which app; a missing main activity becomes a `<your main activity …>` placeholder. The structure is always returned (`confirmSelectorsVerified` is still accepted but no longer changes anything); `validate_test_script` keeps a test from being delivered while its steps are still placeholders.
+>
+> **Demo and training:** `demo: true` (or naming the ExperiBank app itself) returns a complete, runnable test for ExperiBank, the sample app every Digital.ai environment is provisioned with. Use it to try the platform before loading your own app; it is never a starting point for your app's test.
 
 **Finding element locators:** use an inspection session first — `start_inspection_session` → `get_element_tree` / `find_elements` gives the AI the element tree, screenshots and gestures, and is the only way to capture verified selectors inside the MCP. `open_mobile_studio` (the platform's browser-based UI Inspector) is a visual alternative that needs no local tooling. For direct device access (ADB shell commands and file push on Android, Xcode on iOS), use `get_remote_debug_command` to connect the device locally.
 
-> ⚠️ The generated script is a **finished product**, not a discovery tool — don't run it to find out what's on screen. Running it without known element selectors creates Incomplete sessions visible to the whole team. Discover selectors with an inspection session (or `open_mobile_studio`) first.
+> ⚠️ Don't run the generated project to find out what's on screen: its steps are placeholders until they are filled from an inspection, and running it creates Incomplete sessions visible to the whole team. Discover selectors with an inspection session (or `open_mobile_studio`) first, write the steps from them, and run `validate_test_script`, which reports the placeholders until every one is replaced.
 
 <details>
 <summary><strong>Parameters</strong></summary>
@@ -815,7 +872,10 @@ Generates a complete, pre-configured Appium test project. The Digital.ai server 
 | Parameter | Values | Default |
 |---|---|---|
 | `platform` | `android` \| `ios` | _(required)_ |
-| `language` | `java-junit5` \| `java-testng` \| `nodejs` \| `python` \| `robot` (Appium Server projects only) | _(required)_ |
+| `language` | `java-junit5` \| `java-testng` \| `nodejs` \| `python` \| `robot` (Appium Server projects only): the framework YOU chose. Leave it out on the first call for a project to get the recommendation | _(the project's saved choice)_ |
+| `confirmedByUser` | `true` when you chose `language`; saves it as the project's framework | _(optional)_ |
+| `newFramework` | `true` to add a second, different framework to a project that already has one | _(optional)_ |
+| `demo` | `true` for the runnable ExperiBank sample-app test (demos and training only) | `false` |
 | `appId` | Numeric app ID from `list_applications` | Recommended |
 | `deviceCategory` | `PHONE` \| `TABLET` \| `FOLDABLE` (platform 26.10+; a foldable is never matched by `PHONE`) | `PHONE` |
 | `testName` | Any string | `"My First Mobile Test"` |
@@ -827,7 +887,7 @@ Generates a complete, pre-configured Appium test project. The Digital.ai server 
 | `projectType` | `standalone-gradle` \| `standalone-maven` \| `android-gradle-submodule` | `standalone-gradle` |
 | `includePerformanceTransactions` | `true` \| `false` | `false` |
 | `includeAxeScan` | `true` \| `false` | `false` |
-| `confirmSelectorsVerified` | `true` \| `false` | _(optional)_ |
+| `confirmSelectorsVerified` | Accepted for older callers; changes nothing | _(optional)_ |
 | `orchestration` | `auto` \| `on` \| `off` | `auto` |
 | `orchestrationMaxRetries` | `0`–`5` | `2` (`0` for placeholder or performance tests) |
 | `automotiveProjection` | Android Auto / CarPlay resolution | _(optional)_ |
@@ -847,12 +907,12 @@ Generates a complete, pre-configured Appium test project. The Digital.ai server 
 
 | Language | Files |
 |---|---|
-| `java-junit5` / `java-testng` | `src/test/java/LocalAndroidTest.java` or `LocaliOSTest.java` + build file(s) per `projectType`; with `structure: "page-objects"` also `src/test/java/screens/BaseScreen.java`, `LoginScreen.java`, `DashboardScreen.java`, `PaymentScreen.java` in a `screens` package (a real app gets `screens/AppScreen.java`, a placeholder); orchestrated projects add `orchestrator/config.template.yml`, `orchestrator/.gitignore` and `lib/.gitignore`. Appium Server projects pin java-client 11 + Selenium 4.51; Grid projects stay on java-client 7 |
-| `nodejs` | `package.json` + `wdio.conf.js` + `test/specs/AndroidNative.js` / `test/specs/iOSNative.js` + `setup-steps.sh` (WebdriverIO 7.40 for Appium Grid projects, WebdriverIO 9 for Appium Server); with `structure: "page-objects"` also `test/screenobjects/AppScreen.js`, `LoginScreen.js`, `DashboardScreen.js`, `PaymentScreen.js` (a real app gets `PlaceholderScreen.js`) |
+| `java-junit5` / `java-testng` | `src/test/java/LocalAndroidTest.java` or `LocaliOSTest.java` + build file(s) per `projectType`; with `structure: "page-objects"` also `src/test/java/screens/BaseScreen.java` (the explicit-wait helpers) and `screens/AppScreen.java`, a placeholder screen for your app (the ExperiBank demo gets `LoginScreen.java`, `DashboardScreen.java` and `PaymentScreen.java` instead); orchestrated projects add `orchestrator/config.template.yml`, `orchestrator/.gitignore` and `lib/.gitignore`. Appium Server projects pin java-client 11 + Selenium 4.51; Grid projects stay on java-client 7 |
+| `nodejs` | `package.json` + `wdio.conf.js` + `test/specs/AndroidNative.js` / `test/specs/iOSNative.js` + `setup-steps.sh` (WebdriverIO 7.40 for Appium Grid projects, WebdriverIO 9 for Appium Server); with `structure: "page-objects"` also `test/screenobjects/AppScreen.js` (the explicit-wait helpers) and `PlaceholderScreen.js`, a placeholder screen for your app (the ExperiBank demo gets `LoginScreen.js`, `DashboardScreen.js` and `PaymentScreen.js` instead) |
 | `python` | `AndroidNative.py` / `iOSNative.py` + `requirements.txt` |
 | `robot` | `tests/AndroidNative.robot` / `tests/iOSNative.robot` + `tests/DigitalAiReport.py` (report keywords) + `requirements.txt` (Robot Framework 7.5, AppiumLibrary 3.2.1). Appium Server projects only; not combinable with `includePerformanceTransactions`, `includeAxeScan` or `automotiveProjection` |
 
-All boilerplate uses the ExperiBank demo app as its starting point. ExperiBank is available on most farm devices, so you can verify connectivity before switching to your own app.
+The boilerplate is the framework structure: for your app, the steps are placeholders that the AI fills from an inspection of your app. When the project already has the chosen framework, only the test and screen files are returned and the build files come back under `referenceFiles`. For a quick start on the platform itself, `demo: true` returns a runnable test for the ExperiBank sample app that every environment is provisioned with (clearly a demo, not your test).
 
 **Locators and waits.** Every generated step goes through an explicit-wait helper (`find()` in Java/Python/Node, `Wait And Click` / `Wait And Input` in Robot) that polls up to 20 seconds for the element; no template sets an implicit wait, and adding one would make every miss wait both timeouts. Locators follow a fixed ladder — Android: resource-id, then accessibility id (`content-desc`), then an attribute XPath; iOS: accessibility id (the element's `name`: identifier, else label — the same match as a name XPath without walking the tree), then `-ios predicate string` (Appium Server only), then an attribute XPath. Never positional XPath (`[1]`, `[2]`) and never fixed sleeps; `validate_test_script` warns on both. The full table is in [docs/tools.md](docs/tools.md#locators-and-waits-in-generated-tests).
 
@@ -878,7 +938,7 @@ The agent JAR is **not** shipped with this server. By default it is downloaded f
 
 ### Web tests (`get_web_test_boilerplate`)
 
-Generates a complete, pre-configured Selenium test project for browser testing. The Digital.ai server URL is filled in from the active connection profile; the access key is read from the `DIGITAL_AI_ACCESS_KEY` environment variable, never written into the files.
+Generates the framework structure of a Selenium (or Playwright) test project for browser testing, in the framework you choose for the project (see [Choosing the test framework](#choosing-the-test-framework)). The page's steps are placeholders that the AI fills from selectors verified in a browser inspection session. The Digital.ai server URL is filled in from the active connection profile; the access key is read from the `DIGITAL_AI_ACCESS_KEY` environment variable, never written into the files.
 
 **Recommended workflow** for building a new web test:
 
@@ -888,13 +948,14 @@ Generates a complete, pre-configured Selenium test project for browser testing. 
 4. `find_web_elements` / `tap_element` / `type_into_element` — interact with elements to verify selectors work
 5. `take_inspection_screenshot` — relay screenshots at each key step for verification
 6. `stop_browser_inspection_session`
-7. `get_web_test_boilerplate(confirmSelectorsVerified: true)` — generate the verified script (once the session is stopped, pass `shadowDomSupport: "always"` if `get_page_dom` reported shadow DOM)
+7. `get_web_test_boilerplate(language, confirmedByUser, url, …)`: returns the framework structure (once the session is stopped, pass `shadowDomSupport: "always"` if `get_page_dom` reported shadow DOM)
+8. Replace the placeholder steps with steps built from the verified selectors, then run [`validate_test_script`](#check-a-test-before-you-deliver-it-validate_test_script)
 
-> **Inspection gate:** when you target a real URL (`url` provided), this tool returns **no code** — just a structured `{ status: "blocked", reason: "no_verified_selectors" }` error — UNLESS a live browser inspection session exists in the MCP server, or you set `confirmSelectorsVerified: true` (for selectors captured in a prior `start_browser_inspection_session` session). This mirrors the mobile gate.
+> The structure is always returned, with or without `url`; `confirmSelectorsVerified` is still accepted but no longer changes anything. There is no default framework: the first call for a project returns a recommendation and you choose.
 
 **Browser-neutral by default:** when `targetBrowser` is omitted, the generated script reads the browser name at runtime from the `BROWSER` environment variable, so the same script runs on Chrome, Firefox, Microsoft Edge, Safari and Opera without changes (Robot Framework: every browser except Opera, which SeleniumLibrary cannot drive) — just change the variable or your CI matrix. Specify `targetBrowser` only when you need browser-specific options (e.g. Safari-only session setup); the script then names that browser and no longer reads `BROWSER`.
 
-**Playwright (experimental):** `language: "playwright"` generates a Playwright Test project that drives Chrome or Edge on the Digital.ai Selenium agent — `npm install`, then `npx playwright test`, with no local browser. This route is an experimental platform feature, and the Digital.ai report shows Passed even when a test fails, so read the Playwright report (see [limitation 38](docs/limitations.md#38-playwright-known-issues)).
+**Playwright (experimental):** `language: "playwright"` generates a Playwright Test project that drives Chrome or Edge on the Digital.ai Selenium agent — `npm install`, then `npx playwright test`, with no local browser. This route is an experimental platform feature, and the Digital.ai report records the browser session rather than each test's result, so read the Playwright report for pass/fail (see [limitation 38](docs/limitations.md#38-playwright-known-issues)).
 
 **Shadow DOM support:** with `always`, the generated script includes a `shadowQuery(host, cssSelector)` helper; with `auto` (the default), it is included only while a browser inspection session is open in the MCP server; `never` omits it. The helper reaches into shadow roots using `executeScript`. Use it for apps built with Web Components, Lit, Polymer or other shadow-DOM frameworks. `get_page_dom` detects shadow DOM automatically during inspection and reports `hasShadowDom: true` when present.
 
@@ -903,12 +964,14 @@ Generates a complete, pre-configured Selenium test project for browser testing. 
 
 | Parameter | Values | Default |
 |---|---|---|
-| `language` | `java-junit5` \| `java-testng` \| `nodejs` \| `python` \| `robot` (Robot Framework + SeleniumLibrary) \| `playwright` (experimental; Chrome / Edge) | _(required)_ |
+| `language` | `java-junit5` \| `java-testng` \| `nodejs` \| `python` \| `robot` (Robot Framework + SeleniumLibrary) \| `playwright` (experimental; Chrome / Edge): the framework YOU chose. Leave it out on the first call for a project to get the recommendation | _(the project's saved choice)_ |
+| `confirmedByUser` | `true` when you chose `language`; saves it as the project's framework | _(optional)_ |
+| `newFramework` | `true` to add a second, different framework to a project that already has one | _(optional)_ |
 | `url` | URL of the page being tested | _(optional)_ |
 | `testName` | Any string | `"WebTest"` |
 | `targetBrowser` | `chrome` \| `firefox` \| `MicrosoftEdge` \| `safari` \| `opera` (names as `list_available_browsers` returns them; `edge` is accepted for `MicrosoftEdge`) | _(optional)_ |
 | `shadowDomSupport` | `auto` \| `always` \| `never` | `auto` |
-| `confirmSelectorsVerified` | `true` \| `false` | _(optional)_ |
+| `confirmSelectorsVerified` | Accepted for older callers; changes nothing | _(optional)_ |
 | `acceptInsecureCerts` | `true` for a site with a self-signed, expired or untrusted-CA certificate | _(optional)_ |
 | `outputFormat` | `json` \| `human` | `json` |
 
@@ -916,7 +979,7 @@ Generates a complete, pre-configured Selenium test project for browser testing. 
 
 ### Check a test before you deliver it (`validate_test_script`)
 
-A final check for the case the boilerplate gate can't catch: a test written by hand with guessed selectors. Pass the full `scriptContent` before presenting or saving any test. It looks for unreplaced `<…>` placeholder selectors, the deliberate scaffold fail-guard, placeholder or made-up credentials, and known fabricated resource IDs. If it finds a serious problem it returns `isError` with a `fail` verdict, so a test that can't work isn't delivered as finished. A `pass` is necessary but not sufficient: it confirms the obvious placeholders are gone, not that the selectors are real — a live inspection is still the authoritative source.
+The final check before a test is delivered: the boilerplate's placeholder steps must have been replaced, and a test written by hand must not rely on guessed selectors. Pass the full `scriptContent` before presenting or saving any test. It looks for unreplaced `<…>` placeholder selectors, the deliberate scaffold fail-guard, placeholder or made-up credentials, known fabricated resource IDs, and code copied from the ExperiBank sample app into a test of another app. Ordinary code in your own tests (a `raise NotImplementedError`, HTML markup inside strings) is not failed; patterns that make a test flaky are warnings. If it finds a serious problem it returns `isError` with a `fail` verdict, so a test that can't work isn't delivered as finished. A `pass` is necessary but not sufficient: it confirms the obvious placeholders are gone, not that the selectors are real — a live inspection is still the authoritative source.
 
 | Parameter | Values | Default |
 |---|---|---|
@@ -978,7 +1041,7 @@ Add a project, a number of days or a pass-rate goal to any of them. Several can 
 
 **A report of any data.** The ready-made reports cover the common questions. For anything else, ask for a report of whatever you are looking at (*"list the applications in the repository"*, then *"show that as a report by platform"*): the AI fetches the data with the ordinary tools and lays it out in the same design. A quick question still gets a quick answer.
 
-**Where the report goes.** In Claude Desktop it appears inside the conversation. In other AI clients it is a file: in the report folder you set once with [`setup reports <folder>`](#the-setup-command), in the project folder the client works in, or a temporary file the AI hands over. No browser or other app is opened, and nothing is written into your personal folders unless you choose a folder for reports.
+**Where the report goes.** In Claude Desktop it appears inside the conversation. In other AI clients it is a file: in the `reports/` folder of the data folder you set once with [`setup options data-dir` and `setup options reports-in-data-dir on`](#the-setup-command), in the project folder the client works in, or a temporary file the AI hands over. No browser or other app is opened, and nothing is written into your personal folders unless you choose a folder for reports.
 
 **Long ranges.** Every request first measures how long the report will take. One that would take longer than a tool call can wait is offered as a smaller range, or as a background report that you can check on or cancel.
 
@@ -1104,7 +1167,7 @@ Full setup steps:
 6. Tag each device with a project-derived tag
 7. Remove devices from other groups — only when `isolateDevices: true`; by default existing group links (including Default) are kept intact
 8. Create users, assign them to the project with the specified roles, remove them from Default, and tag each account
-9. Assign the specified application to the project
+9. Assign your application to the project (the ExperiBank sample app as a placeholder when none was given)
 
 **Required parameters:**
 
@@ -1123,9 +1186,9 @@ Full setup steps:
 | `automationType` | `"appium-server"` | `"appium-server"` or `"appium-grid"` |
 | `isolateDevices` | `false` | Remove devices from all other groups before assignment |
 | `users` | `[]` | Array of `{email, firstName, lastName, role}` |
-| `appName` | `"ExperiBank"` | App to assign to the project |
-| `androidPackageName` | `"com.experitest.ExperiBank"` | Android package used to find the app |
-| `iosBundleId` | `"com.experitest.ExperiBank"` | iOS bundle ID used to find the app |
+| `appName` | ExperiBank sample app (placeholder) | Your team's app to assign to the project. With no app given, the ExperiBank sample app is assigned as a placeholder so the project does not start empty, and the plan says so; assign your own app with `assign_app_to_project` once it is uploaded |
+| `androidPackageName` | ExperiBank sample app | Android package of your app, used to find it in the repository |
+| `iosBundleId` | ExperiBank sample app | iOS bundle ID of your app, used to find it in the repository |
 | `projectMemo` | _(none)_ | Notes to record on the project |
 
 #### `close_project_resources` — Release resources without deleting
@@ -1147,76 +1210,6 @@ Performs all `close_project_resources` steps, then permanently deletes the devic
 The workflow presents a full inventory summary before any irreversible action; user processing is confirmed once for the whole batch via this inventory rather than user by user. Users who belong to other projects are protected in the same way.
 
 **Best practice:** Run `close_project_resources` first, then confirm the project is no longer needed before calling `teardown_project`.
-
-### POC variant
-
-> For proof-of-concept environments. `create_poc`, `close_poc` and `delete_poc` follow the same three steps as the project tools, with names and tags derived from a customer name (`"Acme Corp"` → project `"Acme Corp POC"`, device tag `"acmecorppoc"`), a Salesforce opportunity URL and an end date recorded in the project notes, and the ExperiBank demo app by default. Pass the same `customerName` to all three. Details: [Workflows](docs/tools.md#workflows).
-
-<details>
-<summary>POC workflow steps and parameters</summary>
-
-#### `create_poc` — Onboard a new POC environment
-
-Collects all parameters up front, checks that the app binaries are in the repository, presents a confirmation summary to the operator (Step 0), then runs 10 steps in order:
-
-1. Create (or reuse) a device group named `<Customer> POC`
-2. Locate the Default device group
-3. Select available phones from the Default group — region-matched, conflict-tag-free, phones only (tablets excluded). Presents the selection to the operator for confirmation before proceeding.
-4. Add selected devices to the POC group
-5. Tag each device with the derived POC tag (e.g. `acmecorppoc`)
-6. Create (or reuse) a project; record the Salesforce URL and end date in project notes
-7. Remove devices from the Default group — done only after the project exists, so a project-creation failure never strands devices
-8. Locate the Default project
-9. Create users, assign to the POC project, remove from Default, and tag each account with the POC tag. Cloud Admin access is never granted through this workflow.
-10. Assign ExperiBank (or the app identified by `androidPackageName` / `iosBundleId`) to the POC project — if a binary isn't in the repository, the summary reports it as a manual upload and the workflow continues
-
-If any step fails, the workflow stops, reports which steps completed with all created resource IDs, and offers to resume (call it again — existing resources are detected and reused) or unwind (`delete_poc`). Steps 1 and 6 check for an existing group/project by name before creating, so it is safe to re-run after a partial failure.
-
-**Required parameters:**
-
-| Parameter | Description |
-|---|---|
-| `customerName` | e.g. `"Acme Corp"` → derives project `"Acme Corp POC"` and tag `"acmecorppoc"` |
-| `region` | Testing region, e.g. `"US2"`, `"EU"`, `"SG"` |
-| `salesforceUrl` | Salesforce Opportunity URL — recorded in project notes |
-| `endDate` | Accepts ISO (`"YYYY-MM-DD"`), relative offsets (`"+14d"`, `"+2w"`), or natural language (`"in 2 weeks"`) |
-| `users` | Array of `{email, firstName, lastName, role}` — role must be `"User"` or `"ProjectAdmin"` |
-
-**Optional parameters:**
-
-| Parameter | Default |
-|---|---|
-| `deviceCount` | `6` |
-| `iosCount` | `ceil(deviceCount / 2)` |
-| `androidCount` | `floor(deviceCount / 2)` |
-| `automationType` | `"appium-server"` (alternative: `"appium-grid"`) |
-| `appName` | `"ExperiBank"` |
-| `androidPackageName` | `"com.experitest.ExperiBank"` |
-| `iosBundleId` | `"com.experitest.ExperiBank"` |
-
-#### `close_poc` — Wind down without deleting
-
-Reverses the device and user changes from `create_poc` while leaving the project and device group intact:
-
-1. Locate the POC project and device group by derived name
-2. List devices in the POC group
-3. Remove the POC tag from each device (all other tags are preserved)
-4. Move devices out of the POC group and back into the Default group
-5. Process users by POC tag: **delete accounts that have no other project memberships; revoke POC access only for users who also belong to other projects**
-
-Only `customerName` is required.
-
-> The Digital.ai REST API has no endpoint to lock or disable a user. Deleting the account via `delete_user` is the only way the API offers to remove access for users created only for the POC.
-
-#### `delete_poc` — Full teardown
-
-Performs the same wind-down as `close_poc`, then permanently deletes the device group and the project. Requires `confirmDeletion: true`.
-
-Before any destructive action, the workflow gathers a full inventory (project ID, group ID, device list, user breakdown) and presents it for explicit confirmation. Unlike `close_poc`, user processing is confirmed once for the whole batch via this inventory rather than user by user.
-
-**Best practice:** Run `close_poc` first — it winds down the POC while preserving the project and device group. Note that `close_poc` is not fully reversible: device moves and tag removal can be undone, but it permanently deletes POC-only user accounts (each deletion requires per-user operator confirmation). Use `delete_poc` only once the project data is confirmed no longer needed. Calling `delete_poc` without `confirmDeletion: true` returns a safe explanation and suggests `close_poc` as the alternative.
-
-</details>
 
 [↑ Back to top](#table-of-contents)
 
@@ -1253,14 +1246,14 @@ More checks run before any request leaves the server:
 | `npx : File …\npx.ps1 cannot be loaded because running scripts is disabled on this system` (or `npm.ps1`) | Windows PowerShell runs the PowerShell scripts npm installs (`npx.ps1`, `npm.ps1`), and its default execution policy blocks scripts | Type `npx.cmd` / `npm.cmd` instead of `npx` / `npm`, or run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once (your organization's policy may override it). The AI client entries setup writes start Node.js directly and are not affected |
 | Every tool answers "SETUP REQUIRED" | The server found no connection: no `DIGITAL_AI_BASE_URL` / `DIGITAL_AI_ACCESS_KEY` it can see and no usable profile saved with setup | Run `npx -y digital-ai-testing-mcp@latest setup` (`npx.cmd` on Windows), or add the variable the message names to the client's `env` block (npm) or the `.env` file passed with `--env-file` (Docker). Then restart the client or reconnect the server. See [The setup command](#if-something-goes-wrong) |
 | `setup clients add` changed Claude Desktop's config, but the server doesn't appear | On Windows, Claude Desktop may read a different `claude_desktop_config.json` than the one changed | Put back the `.digital-ai-testing.bak` copy beside it, then run `npx.cmd -y digital-ai-testing-mcp@latest setup clients add claude-desktop --config "<file>"` with the file Claude Desktop uses. See [Claude Desktop](#claude-desktop) |
-| `403 Forbidden` on admin tools (agents, regions, license) | Active profile has a project-level role (Project Admin or Project User) — v2 endpoints require Cloud Admin access | Ask the AI: *"switch to my Cloud Admin profile"* — it will call `list_environments` and pick the right one. See [Using multiple keys](#using-multiple-keys) |
+| `403 Forbidden` on admin tools (agents, regions, license) | Active profile has a project-level role (Project Admin or Project User) — these tools require Cloud Admin access | Ask the AI: *"switch to my Cloud Admin profile"* — it will call `list_environments` and pick the right one. See [Using multiple keys](#using-multiple-keys) |
 | Report delete tools refuse with "Reporter deletes are disabled for project …" | The project's `allowUsersDeleteTests` setting is false, so project-level roles can't delete reports | Ask a Cloud Admin to enable it for the project, or switch to a Cloud Admin profile |
 | `install_application` returns 400 on a device you can see | Device is reserved via an rdb (remote debug) session | Install **first**, then run `get_remote_debug_command` — not the other way around |
 | `install_application` returns 400 (no rdb involved) | App not assigned to a project containing the target device | Call `assign_app_to_project` first |
-| Repeatable `NoSuchElementException` while sibling tests pass | Device health, not test code — device stuck in a wrong state or offline-but-pooled | Run `get_device_health_summary`; scope the deviceQuery with `@region='<healthy-region>'` |
+| Repeatable `NoSuchElementException` while sibling tests pass | Usually the device's state rather than the test code: a device left in an unexpected state, or offline but still in the pool | Run `get_device_health_summary`; scope the deviceQuery with `@region='<healthy-region>'` |
 | Tests missing from `list_test_reports` results | Project has its own reporter instance — unscoped queries search the default scope | Pass `projectName` (exact name from `list_projects`) |
-| rdb fails: `validation error / Failed to reserve device` | With a project-level role, the serial lookup returned an internal device ID instead of the real serial (the `get_remote_debug_command` response warns about this) | Ask the AI: *"switch to Cloud Admin"* → regenerate the rdb script → switch back. See [limitation 13](docs/limitations.md#13-get_remote_debug_command-requires-cloud-admin-for-reliable-serial-resolution) |
-| Device query returns nothing for `@manufacturer` / `@tag` | These fields are silently ignored server-side | Use the `manufacturer`/`tags` parameters on `find_available_device` — they filter client-side |
+| rdb fails: `validation error / Failed to reserve device` | With a project-level role, the serial lookup can't return the device's real serial (the `get_remote_debug_command` response warns about this) | Pass the device's real serial (Android) or UDID (iOS) yourself as `serialNumber`, read from Mobile Studio or `list_devices`; or, with a Cloud Admin profile, ask the AI: *"switch to Cloud Admin"* → regenerate the rdb script → switch back; or ask your Cloud Admin to generate the script. See [limitation 13](docs/limitations.md#13-get_remote_debug_command-requires-cloud-admin-for-reliable-serial-resolution) |
+| Device query returns nothing for `@manufacturer` / `@tag` | The device query does not filter on these fields | Use the `manufacturer`/`tags` parameters on `find_available_device` — they filter client-side |
 | The AI client reports a timeout connecting to the server (for example "connection timed out after 30000ms" in Claude Code), often right after a new release | The first start of a new version downloads it, which can take longer than the client waits. The client stops the start and reports a timeout | Reconnect the server once more (Claude Code: `/mcp` → digital-ai-testing → Reconnect), or restart the client. To download a new version ahead of time, run `npx -y digital-ai-testing-mcp@latest setup clients add` (`npx.cmd` on Windows): it starts the server once and says how long the start took |
 | One project still uses an old setup (for example its own access key, Docker, or a plain `npx` that times out) although `setup clients add` set up Claude Code for all projects | Claude Code prefers a per-project entry (in `~/.claude.json` for that folder, or the projects `.mcp.json`) over the "all your projects" one | Run `npx -y digital-ai-testing-mcp@latest setup clients` (Windows: `npx.cmd`). It lists each project that has its own entry, with the command or file to remove it from. Keep the entry only if that project needs its own key |
 | The server doesn't start while the machine is offline, or the first start after a release is slow | The client configuration fetches the newest release at each start (`npx … @latest`, `docker run --pull=always`) | Wait for the first start to finish. For offline use, switch to a fixed install — see [Automatic updates](#automatic-updates) |
@@ -1275,7 +1268,7 @@ On Windows with Docker, this usually means the `--env-file` path was stored with
 Run this sequence:
 
 ```
-1. get_server_info           — confirm tool count (expect 230) and active profile
+1. get_server_info           — confirm tool count (expect 235) and active profile
 2. check_workflow_readiness  — which dependency tools are present or missing
 3. check_connectivity        — confirm the backend API is reachable
 ```
@@ -1285,10 +1278,10 @@ Run this sequence:
 ```json
 {
   "allWorkflowsReady": true,
-  "registeredToolCount": 230,
+  "registeredToolCount": 235,
   "workflows": {
-    "setup_project":         { "ready": true, "missingRead": [], "missingWrite": [] },
-    "create_poc":            { "ready": true, "missingRead": [], "missingWrite": [] }
+    "setup_project":           { "ready": true, "missingRead": [], "missingWrite": [] },
+    "close_project_resources": { "ready": true, "missingRead": [], "missingWrite": [] }
   }
 }
 ```
@@ -1329,7 +1322,7 @@ Tools that only make changes (create, delete, install, etc.) return simple succe
 
 ### Understanding maxResults
 
-The Digital.ai API returns complete datasets — most endpoints have no server-side paging. The MCP caps list responses at `maxResults` (default: 50, max: 500) to keep responses a manageable size for AI assistants. `list_test_reports` uses `limit` (same default and maximum) plus `page`, and `find_elements` details at most 20 matches by default (see [limitation 19](docs/limitations.md#19-find_elements-details-only-the-first-20-matches)).
+Many Digital.ai list endpoints return the full list in one response. The MCP caps list responses at `maxResults` (default: 50, max: 500) to keep responses a manageable size for AI assistants. `list_test_reports` uses `limit` (same default and maximum) plus `page`, and `find_elements` details at most 20 matches by default (see [limitation 19](docs/limitations.md#19-find_elements-details-only-the-first-20-matches)).
 
 Use filters to narrow results rather than raising `maxResults`. When results are cut off, you will see:
 
@@ -1389,9 +1382,9 @@ The ones you're most likely to run into:
 3. **Appium Grid projects support fewer commands than Appium Server** — for example no `-ios predicate string` locator, no Android Auto / CarPlay projection, no pinch/zoom, no webview contexts. See [limitation 18](docs/limitations.md#18-appium-grid-projects-support-fewer-commands-than-appium-server).
 4. **Under Docker, file tools work on the container's filesystem, not yours.** Use the command-generator tools instead — see [Local File Transfer](#local-file-transfer-docker--remote-deployments-only) and [limitation 15](docs/limitations.md#15-local-file-io-runs-on-the-mcp-servers-filesystem-not-yours).
 5. **Usage reports go back 2 years** (platform 25.9+), and large unfiltered exports need your explicit approval. See [limitation 21](docs/limitations.md#21-usage-reports-2-year-retention-large-exports).
-6. **There's no way to disable or lock a user.** Removing access for a user created only for one project means deleting the account, which is why `close_project_resources` (and `close_poc`) asks for confirmation per user.
+6. **There's no way to disable or lock a user.** Removing access for a user created only for one project means deleting the account, which is why `close_project_resources` asks for confirmation per user.
 7. **Deleting test reports with a project-level key depends on a per-project setting** (`allowUsersDeleteTests`). Cloud Admin can always delete. When the setting is off, the tools refuse up front for a Project Admin and explain how to get it enabled; a Project User cannot read the setting, so the platform returns its own 403.
-8. **Playwright needs a Cross Browser license, and its Selenium-agent route is experimental.** An `execute_playwright_run` job without free capacity stays queued with "Waiting for licenses". Projects generated for the Selenium agent run on Chrome and Edge only, and the Digital.ai report shows Passed even when a test failed — read the Playwright report. See [limitation 38](docs/limitations.md#38-playwright-known-issues).
+8. **Playwright needs a Cross Browser license, and its Selenium-agent route is experimental.** An `execute_playwright_run` job without free capacity stays queued with "Waiting for licenses". Projects generated for the Selenium agent run on Chrome and Edge only, and the Digital.ai report records the browser session rather than each test's result, so read the Playwright report for pass/fail. See [limitation 38](docs/limitations.md#38-playwright-known-issues).
 
 See [docs/limitations.md](docs/limitations.md) for the full list.
 

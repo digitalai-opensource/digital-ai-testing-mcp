@@ -179,8 +179,8 @@ const andList = (xs: string[]) => (xs.length <= 1 ? xs.join('') : `${xs.slice(0,
 const valuesOf = (v: string[] = []) => (v.length <= 4 ? v.join(', ') : `${v.slice(0, 4).join(', ')} and ${v.length - 4} more`);
 /**
  * Comparing one of these also compares the ones it implies: iOS against Android cannot run on the same model or device,
- * and device against device is model against model when they differ (live: two iPhones compared by name were reported
- * as confounded by their models). The OS version is never implied by a device: it is what most often confounds one.
+ * and device against device is model against model when they differ. The OS version is never implied by a device: it is
+ * what most often confounds one.
  */
 const IMPLIED: Partial<Record<string, ComparisonDimension[]>> = {
   deviceOs: ['deviceModel', 'deviceName', 'deviceVersion'],

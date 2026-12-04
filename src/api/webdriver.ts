@@ -6,6 +6,7 @@ import { getMyAccountInfo } from './users.js';
 import { getActiveUrl, getActiveAccessKey } from './client.js';
 import { checkDeleteAllowed } from './access-level.js';
 import { isEmulatorQuery } from '../utils/device-query.js';
+import { androidIdLocator, installedVersion } from '../utils/app-exploration.js';
 import { stopBrowserEventCapture, hasBrowserEventCapture, bidiScreenshot } from './browser-events.js';
 
 // In-process session registry — cleared on MCP server restart
@@ -24,12 +25,36 @@ function gridBase(): string {
   return `${base}/wd/hub`;
 }
 
+/**
+ * Commands sent to each session that can change what the phone shows: every request that is not a read (GET) or an
+ * element lookup. The map recorder of a guided session compares this count with the one at its last read: unchanged
+ * means the screen it read is still the screen in front, so it need not be read again before the next tap.
+ */
+const screenCommands = new Map<string, number>();
+const ELEMENT_LOOKUP = /\/elements?$/;
+/** Scripts that only read the device's state (the recorder itself asks which app is in front with the first three). */
+const READ_ONLY_SCRIPT = /^mobile: ?(getCurrentPackage|getCurrentActivity|activeAppInfo|queryAppState|isAppInstalled|getContexts|isKeyboardShown|isLocked|deviceInfo|batteryInfo|getPermissions|getDeviceTime)$/;
+const isReadOnlyScript = (path: string, data: unknown) =>
+  /\/execute(\/sync)?$/.test(path) && READ_ONLY_SCRIPT.test(String((data as { script?: unknown } | undefined)?.script ?? ''));
 function makeClient(): AxiosInstance {
-  return axios.create({
+  const client = axios.create({
     baseURL: gridBase(),
     timeout: 120_000,
     headers: { 'Content-Type': 'application/json' },
   });
+  client.interceptors.request.use((cfg) => {
+    const m = /\/session\/([^/]+)(\/.*)?$/.exec(cfg.url ?? '');
+    const path = m?.[2] ?? '';
+    if (m && (cfg.method ?? 'get').toLowerCase() !== 'get' && !ELEMENT_LOOKUP.test(path) && !isReadOnlyScript(path, cfg.data)) screenCommands.set(m[1], (screenCommands.get(m[1]) ?? 0) + 1);
+    return cfg;
+  });
+  return client;
+}
+
+/** How many commands that can change the screen this session has been sent so far (0 for an unknown session). */
+export function screenCommandCount(handle: string): number {
+  const session = sessionRegistry.get(handle);
+  return session ? screenCommands.get(session.gridSessionId) ?? 0 : 0;
 }
 
 export interface InspectionSessionOptions {
@@ -47,13 +72,16 @@ export interface InspectionSessionOptions {
   instrumentCluster?: InstrumentClusterContent;
   /** Seconds without a command before the platform ends the session (appium:newCommandTimeout). */
   idleTimeoutSeconds?: number;
+  /** Which build of the app to install when several share its package (digitalai:appReleaseVersion / appBuildVersion). */
+  appReleaseVersion?: string;
+  appBuildVersion?: string;
 }
 
 /**
- * Idle limit sent as newCommandTimeout. Without it the platform ended an idle session after ~60–80 s
- * (Android 83 s, iOS 67 s to "released") — shorter than a user's pause between prompts, so interactive
- * sessions died while the user was reading. With newCommandTimeout 300 the same phones were still held after 200 s idle
- * and the next command worked (Android and iOS, Appium Server). The trade-off: an abandoned session holds a shared
+ * Idle limit sent as newCommandTimeout. Without it the platform can end an idle session after about a minute,
+ * shorter than a user's pause between prompts, so interactive
+ * sessions could end while the user was reading. With newCommandTimeout 300 a session stays held through such pauses
+ * and the next command works. The trade-off: an abandoned session holds a shared
  * device this long — clean client exits are covered by the shutdown handler, a crashed client is not.
  */
 export const DEFAULT_IDLE_TIMEOUT_SECONDS = 300;
@@ -88,7 +116,7 @@ const LONG_SESSION_CREATE_TIMEOUT_MS = 240_000;
 
 /**
  * How long to wait for POST /session. Emulators/simulators boot (and install the app) inside the request: a Java test
- * took 60–130 s for an iOS simulator while the 120 s default timed out. A projection
+ * can take 60–130 s for an iOS simulator, longer than the 120 s default. A projection
  * session needs the platform's own failure to arrive (see below). INSPECTION_SESSION_TIMEOUT_MS overrides both.
  */
 export function sessionCreateTimeoutMs(query: string, automotiveProjection: boolean, env: NodeJS.ProcessEnv = process.env): number {
@@ -100,7 +128,7 @@ export function sessionCreateTimeoutMs(query: string, automotiveProjection: bool
 
 /**
  * digitalai:newSessionWaitTimeout (seconds) — how long the platform waits for a matching free device. Without it the
- * platform kept an unmatchable query waiting 5+ minutes, so our client timed out with no reason; with it the platform
+ * platform can keep an unmatchable query waiting for minutes, so the client times out with no reason; with it the platform
  * answers "No available device matching the query: …" (Grid and Appium Server). It is set
  * 15 s under the client timeout so the platform's answer always arrives first.
  */
@@ -120,8 +148,8 @@ export async function createInspectionSession(
   let query =
     opts.deviceQuery ??
     (platform === 'ios' ? "@os='iOS' and @category='PHONE'" : "@os='android' and @category='PHONE'");
-  // Android Auto projection needs Android 10+ — the default query landed on an Android 9 phone that the platform then
-  // rejected. The query compares versions numerically (66 phones = 63 at >= 10 + 3 below).
+  // Android Auto projection needs Android 10+, so the default query asks for it.
+  // The query compares versions numerically.
   // Only the default is narrowed; an explicit query or a pinned device stays the caller's choice.
   if (!opts.deviceQuery && opts.automotiveProjection && platform === 'android') query = `${query} and @version>='10.0'`;
   if (opts.region) query = `${query} and @region='${opts.region}'`;
@@ -157,6 +185,8 @@ export async function createInspectionSession(
     desiredCapabilities[appIdCap] = opts.appPackage;
     if (opts.appActivity && platform !== 'ios') desiredCapabilities['appActivity'] = opts.appActivity;
   }
+  if (opts.app && opts.appReleaseVersion) desiredCapabilities['digitalai:appReleaseVersion'] = opts.appReleaseVersion;
+  if (opts.app && opts.appBuildVersion) desiredCapabilities['digitalai:appBuildVersion'] = opts.appBuildVersion;
   if (opts.automotiveProjection) desiredCapabilities['digitalai:automotiveProjection'] = opts.automotiveProjection;
   if (opts.instrumentCluster) desiredCapabilities['digitalai:instrumentCluster'] = opts.instrumentCluster;
   const timeout = sessionCreateTimeoutMs(query, !!opts.automotiveProjection);
@@ -164,11 +194,10 @@ export async function createInspectionSession(
   const idleLimit = idleTimeoutSeconds(opts.idleTimeoutSeconds);
   desiredCapabilities['newCommandTimeout'] = idleLimit;
   // An iOS session started WITHOUT an app has no app under test, and XCUITest then lists no webview of an app opened
-  // later with launch_app (seen on an iPhone with iOS 17.6, Appium 3.5.2: ExperiBank launched
-  // mid-session → NATIVE_APP only; with additionalWebviewBundleIds ['*'] or the app's bundle id → WEBVIEW_<pid>.1
-  // "balance"). That is the documented way to keep app data (no app cap + launch_app), so such sessions ask for every
+  // later with launch_app; with additionalWebviewBundleIds ['*'] (or the app's bundle id) its webviews are listed.
+  // That is the documented way to keep app data (no app cap + launch_app), so such sessions ask for every
   // app's webviews. It must be in desiredCapabilities: with this dual-protocol body the platform read only that half
-  // (the key only in alwaysMatch changed nothing, live). Appium Server projects only — the Grid lists NATIVE_APP anyway,
+  // (the key only in alwaysMatch has no effect). Appium Server projects only — the Grid lists NATIVE_APP anyway,
   // and an unknown capability is not worth risking there; an unknown project mode (account lookup failed) skips it too.
   if (platform === 'ios' && !opts.app && !opts.appPackage && appiumServerProject === true) {
     desiredCapabilities['additionalWebviewBundleIds'] = ['*'];
@@ -193,9 +222,9 @@ export async function createInspectionSession(
   let res;
   try {
     // A projection session can take longer than the client default: the platform's projection start has its own 60 s
-    // deadline on the device host, and a failed CarPlay start reached the reporter at 125.8 s — past
-    // the 120 s default, so the client timed out first, never saw the platform's reason, and the failed-start cleanup
-    // below never ran. `timeout` (sessionCreateTimeoutMs, above) waits long enough to receive the platform's answer.
+    // deadline on the device host, and a failed start can arrive after
+    // the 120 s default; a client that timed out first would never see the platform's reason, and the failed-start cleanup
+    // below would never run. `timeout` (sessionCreateTimeoutMs, above) waits long enough to receive the platform's answer.
     res = await client.post('/session', {
       desiredCapabilities,
       capabilities: { alwaysMatch, firstMatch: [{}] },
@@ -209,16 +238,14 @@ export async function createInspectionSession(
       timedOutStarts.push({ testName, projectName, requestedAt });
       const timeouts = (timedOutQueries.get(query) ?? 0) + 1;
       timedOutQueries.set(query, timeouts);
-      // The old text only said "wait longer", so the agent repeated the identical start for another 240 s; the platform
-      // then answered at ~516 s with "Failed to boot emulator". Say the start can still
-      // fail and steer away from an identical retry.
+      // Say the start can still fail (for example "Failed to boot emulator") and steer away from an identical retry.
       const emulator = isEmulatorQuery(query);
       throw new Error(
         (timeouts > 1 ? `This query has now timed out ${timeouts} times in this session — do not retry it unchanged. ` : '') +
         `Session creation failed: no answer from the platform within ${Math.round(timeout / 1000)} s. ` +
         (emulator
           ? `Emulators/simulators boot and install the app inside this request and can take 60–130 s or more, but one ` +
-            `that has not answered by now may also fail to boot (seen live: "Failed to boot emulator" after ~8.5 min). ` +
+            `that has not answered by now may also fail to boot. ` +
             `Rather than repeating the same query, try another emulator model or OS version (list_virtual_device_templates) or a real device. `
           : `The platform may still be waiting on the device or fail the start; rather than repeating the same query, widen it or pick another device. `) +
         `To wait longer instead, set INSPECTION_SESSION_TIMEOUT_MS (ms) in the MCP server's environment. ` +
@@ -234,8 +261,7 @@ export async function createInspectionSession(
     if (automotive) throw new Error(`Session creation failed: ${detail}. ${automotive}${leftover}`);
     // An emulator/simulator query is not helped by the real-device advice below: idle templates are not devices, so
     // find_available_device shows nothing for them, and "prefer a generic @os/@category query" leads to a real phone.
-    // Both platform answers handled here came back with that advice ("Failed to boot emulator" after
-    // 41 s, "No available device matching the query" after 227 s for an OS version no template has).
+    // The two platform answers handled here need emulator-specific advice instead.
     if (isEmulatorQuery(query)) {
       const advice = /No available device matching/i.test(detail)
         ? `The platform waited its whole ${newSessionWaitSeconds(timeout)} s for a match. Check the query against ` +
@@ -244,16 +270,16 @@ export async function createInspectionSession(
           `match, emulator capacity or the project's emulator license limit may be used up (get_license_utilization). ` +
           `Do not repeat the query unchanged.`
         : /Failed to boot/i.test(detail)
-          ? `The template was found but its boot failed on the platform side; an identical retry has failed the same ` +
-            `way before. Pick another OS version or model from list_virtual_device_templates, or use a real device.`
+          ? `The template was found but did not boot; do not retry it unchanged. ` +
+            `Pick another OS version or model from list_virtual_device_templates, or use a real device.`
           : `For an emulator/simulator: (1) check the query against list_virtual_device_templates — idle templates are ` +
             `not devices, so find_available_device and list_devices do not show them; (2) if launching an app, verify ` +
             `it is assigned to your ACTIVE project (get_application_info → projectsInfo); (3) a bare 500 usually means ` +
-            `platform load — retry shortly, or use a real device.`;
+            `a temporary condition: retry shortly, or use a real device.`;
       throw new Error(`Session creation failed: ${detail}. ${advice}${leftover}`);
     }
-    // The Grid often returns a bare 500 with no body when the device agent pool
-    // is saturated (v36) — give the caller a diagnosis path instead of a status code.
+    // A bare 500 with no body is often temporary:
+    // give the caller a diagnosis path instead of a status code.
     const nameHint = /No available device matching/i.test(detail) ? await deviceNameHint(query) : '';
     throw new Error(
       `Session creation failed: ${detail}.${nameHint} Diagnostics: ` +
@@ -262,7 +288,7 @@ export async function createInspectionSession(
         : '(1) run find_available_device(os: "android") or get_device_health_summary — if nothing is available, the device pool or platform agents are busy; ') +
       `(2) if launching an app, verify it is assigned to your ACTIVE project (get_application_info → projectsInfo) — a successful install does NOT imply the session can use the app; ` +
       `(3) specific-device queries (@name/@serialNumber) can time out — prefer a generic @os/@category query with the region param. ` +
-      `A bare 500 usually means platform load — retry shortly.` +
+      `A bare 500 is usually temporary: retry shortly.` +
       leftover
     );
   }
@@ -307,7 +333,9 @@ export async function createInspectionSession(
     cloudViewLink: caps['digitalai:cloudViewLink'] ? String(caps['digitalai:cloudViewLink']) : null,
     deviceUDID: String(caps['deviceUDID'] ?? caps['device.serialNumber'] ?? caps['udid'] ?? ''),
     deviceName: String(caps['device.name'] ?? caps['digitalai:cloudDeviceName'] ?? ''),
-    deviceModel: String(caps['device.model'] ?? caps['digitalai:publicModel'] ?? ''),
+    // The platform's public model name first: on W3C sessions device.model can name another phone (a Galaxy S24 came back
+    // as an LG K4).
+    deviceModel: String(caps['digitalai:publicModel'] ?? caps['device.model'] ?? ''),
     deviceOs: String(caps['device.os'] ?? caps['platformName'] ?? 'Android'),
     deviceVersion: String(caps['device.version'] ?? caps['platformVersion'] ?? ''),
     appPackage: String(caps['appPackage'] ?? caps['bundleId'] ?? opts.appPackage ?? ''),
@@ -321,6 +349,19 @@ export async function createInspectionSession(
     ...(opts.automotiveProjection ? { automotiveMode: 'capability' as const, automotiveRunning: true } : {}),
   };
 
+  // The device record names the phone the cloud lists; the session capabilities have named another model (a
+  // Galaxy S24 came back as an LG K4 through both fields). Best effort, at most 5 s; the capability stays otherwise.
+  if (session.deviceUDID) {
+    try {
+      const { getDevicesByQuery } = await import('./devices.js');
+      const found = await Promise.race([
+        getDevicesByQuery(`@serialnumber='${session.deviceUDID.replace(/'/g, '')}'`),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 5_000).unref?.()),
+      ]);
+      if (found.length === 1 && found[0].model) session.deviceModel = found[0].model;
+    } catch { /* keep the capability's model */ }
+  }
+
   sessionRegistry.set(handle, session);
 
   return session;
@@ -328,7 +369,7 @@ export async function createInspectionSession(
 
 /**
  * Devices this server released, by serial, with the time. Right after a stop the platform still shows the device as
- * "In Use" and then "Cleanup" for a while ("In Use" half a second after the stop); a start pinned to it
+ * "In Use" and then "Cleanup" for a while; a start pinned to it
  * then says so, and that the wait is the platform's reset after its own session.
  */
 const releasedDevices = new Map<string, number>();
@@ -339,6 +380,23 @@ export function recordReleasedDevice(serial: string | undefined, at = Date.now()
 export function secondsSinceReleased(serial: string | undefined, now = Date.now()): number | null {
   const at = serial ? releasedDevices.get(serial.toLowerCase()) : undefined;
   return at != null && now - at < 600_000 ? Math.max(0, Math.round((now - at) / 1000)) : null;
+}
+
+/**
+ * Why a session report could not be deleted, worded for the reader. A 403 on the reporter delete is the project's
+ * "allow users to delete tests" setting (allowUsersDeleteTests) refusing a project role, not a missing Cloud Admin
+ * role in general: the client's generic 403 hint ("may require Cloud Admin access") would send the reader elsewhere.
+ */
+export function reportDeleteReason(message: string): string {
+  if (message.includes('TestTransactionServer')) {
+    return 'the report holds a performance transaction, and such a report cannot be deleted; the report stays';
+  }
+  if (/\[403\]|\b403\b|no permission to delete/i.test(message)) {
+    return 'the platform refused the delete (403). A project role (Project Admin or User) cannot delete reports unless a ' +
+      'Cloud Admin turns on "allow users to delete tests" (allowUsersDeleteTests) for this project. The report stays; ' +
+      'a Cloud Admin can delete it, or turn that setting on';
+  }
+  return message;
 }
 
 export async function quitInspectionSession(
@@ -392,6 +450,7 @@ export async function quitInspectionSession(
 
   recordReleasedDevice(session.deviceUDID);
   sessionRegistry.delete(handle);
+  screenCommands.delete(session.gridSessionId);
 
   let reportDeleted = false;
   let reportDeleteError: string | undefined;
@@ -410,11 +469,9 @@ export async function quitInspectionSession(
       reportDeleted = true;
     } catch (e) {
       // A report that carries a performance transaction cannot be deleted while the transaction exists — the platform
-      // answers 400 "Persistent instance of Attachment references an unsaved transient instance of TestTransactionServer"
+      // answers 400 with a message naming TestTransactionServer.
       // Keep the reason so the caller knows the record is still there.
-      reportDeleteError = (e as Error).message.includes('TestTransactionServer')
-        ? 'the report holds a performance transaction, which the platform refuses to delete (400 TransientPropertyValueException) — the report stays'
-        : (e as Error).message;
+      reportDeleteError = reportDeleteReason((e as Error).message);
       // Non-fatal — user can delete via reporter UI
     }
   }
@@ -435,13 +492,8 @@ export async function captureScreenshot(
 ): Promise<{ data: string; mimeType: string }> {
   const session = requireSession(handle);
   const client = makeClient();
-  // Desktop browser: the platform's classic screenshot is an OS capture of the agent's FRONT window, which can be another
-  // session's browser on a shared agent (about:blank from a concurrent session). Capture the
-  // session's own context over BiDi when the socket is open; otherwise bring the session's window to the front first.
-  // With two Chrome sessions on ONE mac agent (three runs, log capture on and off) the classic
-  // capture showed the session's own window each time (title bar unfocused), and after POST /window it was byte-identical
-  // to the capture taken before the other session existed. Safari kept its own window with five other sessions running.
-  // The wrong-window capture did not reproduce there, so its trigger is still unknown — keep both steps.
+  // Desktop browser: capture the session's own browsing context over BiDi when the socket is open; otherwise bring the
+  // session's window to the front first, so the classic capture shows this session's own window. Keep both steps.
   if (session.platform === 'web' && !session.mobileOs) {
     let windowHandle: string | undefined;
     try {
@@ -475,10 +527,9 @@ export async function captureScreenshot(
 }
 
 // Augment a WebDriver error with a dead-session hint — a 404 on an established
-// session almost always means the Grid/agent terminated it (timeout, WDA crash).
+// session usually means the session ended (idle timeout or a lost device connection).
 /** A 404 means a dead session only when the body says so — Appium 2/3 also answer 404 ("unknown command") for a route
- *  the driver lacks, and the Digital.ai proxy wraps seetest:client failures the same way (a camera-injection URL the
- *  platform could not fetch came back 404 and was misreported as a terminated session). */
+ *  the driver lacks, and a failed seetest:client command is answered the same way. */
 function looksLikeDeadSession(e: unknown): boolean {
   const err = e as { response?: { status?: number; data?: { value?: { error?: string; message?: string } } } };
   const v = err.response?.data?.value;
@@ -500,7 +551,7 @@ const LIVE_SESSION_404_ERRORS: ReadonlySet<string> = new Set([
   'stale element reference', 'no such frame', 'no such window', 'no such shadow root', 'detached shadow root', 'no such cookie',
 ]);
 
-/** Recovery advice when `e` shows the session is gone (idle limit or agent crash), else null. Worded per session kind. */
+/** Recovery advice when `e` shows the session is gone (idle limit or lost connection), else null. Worded per session kind. */
 export function deadSessionAdvice(e: unknown, handle: string): string | null {
   if (!looksLikeDeadSession(e)) return null;
   const s = sessionRegistry.get(handle);
@@ -519,9 +570,15 @@ export function deadSessionAdvice(e: unknown, handle: string): string | null {
             : 'the platform ends a session after about a minute without a command.')
       : '';
   return (
-    ` — the session has likely been terminated (idle timeout or agent crash).${idleNote} ` +
+    ` — the session has likely ended (idle timeout or a lost device connection).${idleNote} ` +
     `The handle "${handle}" is no longer usable: call ${stopTool} to clean up, then ${startTool} for a fresh session.`
   );
+}
+
+/** The request was given up by this client (axios timeout), not answered with an error by the driver. */
+function isClientTimeout(e: unknown): boolean {
+  const err = e as { code?: string; message?: string; response?: unknown };
+  return !err?.response && (err?.code === 'ECONNABORTED' || err?.code === 'ETIMEDOUT' || /timeout of \d+ms exceeded/i.test(err?.message ?? ''));
 }
 
 function sessionAwareError(e: unknown, handle: string): string {
@@ -551,7 +608,7 @@ export interface WdElement {
   label: string | null;
   value: string | null;
   /** iOS only: XCUITest's tap-ability flag. `clickable` mirrors `visible` (accessibility-layer visibility); an element
-   *  can be visible yet not hittable (covered, off the hit-test path), e.g. a home-screen icon. */
+   *  can be visible yet not hittable (covered, off the hit-test path). */
   hittable?: boolean | null;
   /** false when the match is beyond the attribute cap/time budget — only elementId is set. */
   enriched?: boolean;
@@ -564,6 +621,13 @@ export interface FindElementsOptions {
   budgetMs?: number;
 }
 
+/** Client timeouts of a native find and of its one retry after a timeout. */
+const findTimeouts = { first: 20_000, retry: 25_000 };
+/** Test seam: shorter find timeouts so a timed-out find can be tested quickly. */
+export function setFindTimeoutsForTests(t: { first: number; retry: number } | null): void {
+  Object.assign(findTimeouts, t ?? { first: 20_000, retry: 25_000 });
+}
+
 /**
  * Appium Settings API (Appium Server / W3C sessions only): one POST per session makes every `POST /elements` answer
  * carry attributes inline. What each driver honours in `elementResponseAttributes`:
@@ -571,7 +635,7 @@ export interface FindElementsOptions {
  *   XCUITest:     type, label, rect, enabled, displayed (NOT value / visible / hittable; and its inline `name` is the
  *                 element TYPE, not the accessibility id — only `label` carries the identifier-or-label)
  * So the inline answer replaces 3 (Android) / 4 (iOS, incl. the rect call) of the 7–8 per-element GETs; the rest are
- * still fetched. 3 ExperiBank fields: 1 275 ms → 207 ms inline on Android, 3 612 ms → 357 ms on iOS (before the GETs).
+ * still fetched.
  * A session where the settings call fails keeps the GET path (`inlineAttributes: false`, tried once).
  */
 async function ensureInlineAttributes(client: AxiosInstance, session: InspectionSession): Promise<boolean> {
@@ -604,8 +668,8 @@ const asStr = (v: unknown): string | null => (v == null ? null : String(v));
 
 /**
  * Attribute enrichment costs 7–9 requests per element. Done one element at a time with no cap, 48 iOS home-screen
- * icons took 80–160 s — past the ~60 s MCP client timeout. So: a cap, a time budget, and
- * bounded parallelism (iOS kept low — hammering WebDriverAgent has crashed sessions before). Elements beyond the cap
+ * icons could take minutes, past the ~60 s MCP client timeout. So: a cap, a time budget, and
+ * bounded parallelism (iOS kept low to keep WebDriverAgent responsive). Elements beyond the cap
  * or budget are still returned, with `enriched: false` and null attributes.
  */
 export async function findElements(
@@ -618,31 +682,42 @@ export async function findElements(
   const client = makeClient();
   const sid = session.gridSessionId;
   const inline = await ensureInlineAttributes(client, session);
-  // Browser sessions (desktop or a phone's browser) hold web elements too — read them the web way. They used to fall
-  // through to the Android native branch (class/resource-id/text attributes), which gave null text on Android Chrome.
+  // Browser sessions (desktop or a phone's browser) hold web elements too — read them the web way.
   const inWebview = isWebviewContext(session) || session.platform === 'web';
 
   let res;
+  let retried = false;
+  const started = Date.now();
   try {
     res = await client.post(
       `/session/${sid}/elements`,
       { using, value },
-      // A Chrome WEBVIEW find on a heavy page can exceed 20 s; native finds answer in well under 1 s.
-      { timeout: inWebview ? 60_000 : 20_000 }
+      // A WEBVIEW find on a heavy page can exceed 20 s; native finds answer in well under 1 s.
+      { timeout: inWebview ? 60_000 : findTimeouts.first }
     );
   } catch (e) {
-    throw new Error(sessionAwareError(e, handle));
+    // A native find that hit the client timeout right after a screen change: the driver was still waiting for the new
+    // screen to go idle, and the same find answers once it has (a screenshot and a retry worked). One retry, with a
+    // shorter attribute budget below so the call stays under the MCP client's timeout.
+    if (inWebview || !isClientTimeout(e)) throw new Error(sessionAwareError(e, handle));
+    retried = true;
+    try {
+      res = await client.post(`/session/${sid}/elements`, { using, value }, { timeout: findTimeouts.retry });
+    } catch (e2) {
+      throw new Error(`${sessionAwareError(e2, handle)} (the find timed out twice: the screen may still be loading or animating; take_inspection_screenshot shows it, then try again)`);
+    }
   }
 
   const rawList: Record<string, unknown>[] = res.data.value ?? [];
   const rawById = new Map<string, Record<string, unknown>>();
-  const ids = rawList
-    .map((raw) => {
-      const id = (raw['ELEMENT'] ?? raw['element-6066-11e4-a52e-4f735466cecf']) as string | undefined;
-      if (id) rawById.set(id, raw);
-      return id;
-    })
-    .filter((id): id is string => Boolean(id));
+  const ids: string[] = [];
+  for (const raw of rawList) {
+    const id = (raw['ELEMENT'] ?? raw['element-6066-11e4-a52e-4f735466cecf']) as string | undefined;
+    // The same element reference listed twice is one element.
+    if (!id || rawById.has(id)) continue;
+    rawById.set(id, raw);
+    ids.push(id);
+  }
 
   const bare = (elementId: string): WdElement => ({
     elementId, className: null, resourceId: null, contentDesc: null, text: null, bounds: null,
@@ -774,7 +849,9 @@ export async function findElements(
   };
 
   const maxEnriched = Math.max(0, opts.maxEnriched ?? 20);
-  const deadline = Date.now() + (opts.budgetMs ?? 35_000);
+  // After a retried find, the attribute reads get what is left of ~50 s since the call began.
+  const budget = opts.budgetMs ?? 35_000;
+  const deadline = retried ? Math.min(Date.now() + budget, started + 50_000) : Date.now() + budget;
   const concurrency = session.platform === 'ios' ? 2 : 4;
   const elements = ids.map(bare);
   let next = 0;
@@ -814,6 +891,45 @@ export async function findFirstElementId(
     }
     throw new Error(describeWdError(e));
   }
+}
+
+/**
+ * How many elements a locator finds right now: one find-elements call, ids only (no attribute reads). An invalid locator
+ * throws with the driver's message.
+ */
+export async function countElements(handle: string, using: string, value: string): Promise<number> {
+  const session = requireSession(handle);
+  try {
+    const res = await makeClient().post(`/session/${session.gridSessionId}/elements`, { using, value }, { timeout: 20_000 });
+    return Array.isArray(res.data?.value) ? res.data.value.length : 0;
+  } catch (e) {
+    const detail = describeWdError(e).toLowerCase();
+    if (detail.includes('no such element') || detail.includes('an element could not be located')) return 0;
+    throw new Error(describeWdError(e));
+  }
+}
+
+/**
+ * The attribute form of an Android id the app sets itself (no "<package>:id/", e.g. a Compose testTag exposed as the
+ * whole resource-id). Appium Server's id strategy prefixes the app's package to such an id and finds nothing; the Grid
+ * finds it. Null when the locator is not that case (another strategy, iOS, a webview, a "<package>:id/" id).
+ */
+export function appSetIdFallback(handle: string, using: string, value: string): string | null {
+  const session = requireSession(handle);
+  if (using !== 'id' || session.platform !== 'android' || isWebviewContext(session) || value.includes(':id/')) return null;
+  const l = androidIdLocator(value);
+  return l.using === 'xpath' ? l.value : null;
+}
+
+/** What an answer says when a bare Android id was found by attribute instead. */
+export function appSetIdNote(value: string, xpath: string): string {
+  return `Found by @resource-id: the id strategy does not match ids an app sets itself (no "<package>:id/"), such as ` +
+    `Compose testTags. Use xpath ${xpath}${value.includes('"') ? '' : ` (or -android uiautomator new UiSelector().resourceId("${value}") on Appium Server)`} in tests, not id "${value}".`;
+}
+
+/** An element's rectangle in the session's own coordinates (the map recorder finds the tapped control by it). */
+export async function getElementRect(handle: string, elementId: string): Promise<{ x: number; y: number; width: number; height: number }> {
+  return elementRect(makeClient(), requireSession(handle), elementId);
 }
 
 // Element geometry that works on every agent: W3C agents route GET /element/{id}/rect;
@@ -909,7 +1025,7 @@ export async function clearElement(handle: string, elementId: string): Promise<v
 // JWP agents (Appium 1.x) only have the legacy routes — the `mobile:` gesture
 // family arrived in the Appium 1.22 era. Each helper tries the session's
 // native format first and falls back to the other on unknown-command errors,
-// because the Digital.ai Grid proxy does not always match the agent's protocol.
+// because a session's reported protocol and the routes its agent accepts can differ.
 
 /**
  * After a failed session start, find the report that attempt created — same test name, started after the request was
@@ -943,19 +1059,19 @@ export async function cleanUpFailedSessionReport(testName: string, projectName: 
 }
 
 /**
- * Specific guidance for automotive projection failures, or null. Both messages come back when
+ * Specific guidance for automotive projection failures, or null. These messages come back when
  * a session was started with digitalai:automotiveProjection on a device that can't project.
  */
 export function automotiveSessionHint(detail: string): string | null {
-  // Seen on an iPhone on a newly CarPlay-enabled host: the host's projection service never
-  // finished the start inside the platform's own 60 s deadline. The phone showed a one-time iOS consent dialog
-  // ("Allow CarPlay with 'CarPlay Simulator' while phone is locked?"); accepting it did not clear the deadline on
-  // that host, so it is a host-side condition to report, after ruling the dialog out.
+  // DEADLINE_EXCEEDED: the projection start did not finish inside the platform's own 60 s deadline. A one-time iOS
+  // consent dialog
+  // ("Allow CarPlay with 'CarPlay Simulator' while phone is locked?") can block it; if accepting it does not help,
+  // the device host needs the platform admin's attention.
   if (/DEADLINE_EXCEEDED|deadline exceeded/i.test(detail)) {
-    return 'The device host\'s projection service did not finish starting CarPlay / Android Auto within the platform\'s 60 s ' +
+    return 'CarPlay / Android Auto projection did not start within the platform\'s 60 s ' +
       'deadline. Start a plain session on the same device and take_inspection_screenshot: if the phone shows "Allow CarPlay ' +
       'with \'CarPlay Simulator\' while phone is locked?", tap Allow (it is a one-time consent) and retry projection in a NEW ' +
-      'session. If the deadline repeats after that, the host\'s projection service is not responding — report the host name ' +
+      'session. If the deadline repeats after that, report the device\'s host name ' +
       'to your platform admin; retrying will fail the same way.';
   }
   if (/Apple Silicon Device Host/i.test(detail)) {
@@ -963,7 +1079,7 @@ export function automotiveSessionHint(detail: string): string | null {
       'is not one. This is a property of the device, not your request: try another device or region, or ask your platform ' +
       'admin which devices support Android Auto / CarPlay projection. Retrying the same device will fail the same way.';
   }
-  // Seen: "Timeout while waiting for the DHU process to connect", and a "no head unit server"
+  // Messages: "Timeout while waiting for the DHU process to connect", and a "no head unit server"
   // failure on a device without Android Auto set up.
   if (/\bDHU\b|head ?unit server/i.test(detail)) {
     return 'The Android Auto head unit (DHU) never connected — usually Android Auto isn\'t set up on this device or its ' +
@@ -972,7 +1088,7 @@ export function automotiveSessionHint(detail: string): string | null {
   }
   if (/automotive dev mode|start Android Auto/i.test(detail)) {
     return 'The device could not switch on Android Auto developer mode. It needs Android 10 or later, and not every device ' +
-      'or host supports projection. The platform does not say which device it allocated, so a retry with the same ' +
+      'or host supports projection. A retry with the same ' +
       'deviceQuery can land on the same phone: pin a different PHONE with device (find_available_device), or ask your ' +
       'platform admin which devices support it.';
   }
@@ -1008,9 +1124,9 @@ function isUnknownCommand(e: unknown): boolean {
  * Run a gesture through the session's native mechanism, falling back to the other protocol on an unknown-command
  * error. W3C sessions (Appium 2/3) use POST /actions; JWP sessions (the Grid) use POST /touch/perform.
  *
- * Appium 3 removed /touch/perform (Appium Server 3.8.0 answers 404). When a W3C gesture fails and the
- * fallback 404s too, the old code surfaced only the FALLBACK's error — "touch/perform not found" — hiding why
- * /actions failed. Both errors are now reported, the primary first. The primary error's HTTP response stays attached
+ * Appium 3 removed /touch/perform. When a W3C gesture fails and the
+ * fallback 404s too, reporting only the FALLBACK's error ("touch/perform not found") would hide why
+ * /actions failed, so both errors are reported, the primary first. The primary error's HTTP response stays attached
  * so sessionAwareError can still recognise a dead session (404 on every route).
  */
 async function gestureWithFallback(
@@ -1127,8 +1243,8 @@ export async function launchApp(
   const sid = session.gridSessionId;
 
   // iOS launch arguments (e.g. -AppleLanguages (de), feature flags) — XCUITest `mobile: launchApp {arguments}`. A RUNNING
-  // app ignores them (iOS 26.6: Settings stayed French), so the app is terminated first;
-  // after the terminate the same call opened Settings in German. Appium Server only — the Grid has no equivalent.
+  // app ignores them, so the app is terminated first.
+  // Appium Server only — the Grid has no equivalent.
   if (launchArguments && launchArguments.length > 0) {
     if (session.platform !== 'ios') throw new Error('launchArguments is iOS only. On Android, pass extras through the activity intent or a deep link.');
     if (session.sessionFormat !== 'w3c') throw new Error('launchArguments needs an Appium Server session; Appium Grid has no launch-arguments command.');
@@ -1172,9 +1288,9 @@ export async function launchApp(
         errors.push(`${desc}: ${detail}`);
       }
     }
-    // On Appium Grid an app that is not installed on the allocated device fails with an opaque "javascript error …
-    // status='false'" (the same launch succeeded once the app was installed via the session's
-    // app capability) — so name the most likely cause instead of leaving the caller with the raw message.
+    // On Appium Grid an app that is not installed on the allocated device fails with a generic "javascript error …
+    // status='false'"
+    // so name the most likely cause instead of leaving the caller with the raw message.
     throw new Error(
       `All launch mechanisms failed:\n  ${errors.join('\n  ')}\n` +
       'Most common cause: the app is not installed on THIS device. Install it first (install_application on this device ' +
@@ -1228,7 +1344,7 @@ export async function launchApp(
       client.post(
         `/session/${sid}/execute/sync`,
         // stop: true — without it an already-running app only gets the intent "delivered to currently running top-most
-        // instance" (no restart, Android 13); with it the launch is COLD, matching the Grid's
+        // instance" (no restart); with it the launch is COLD, matching the Grid's
         // seetest:client.launch(..., stopIfRunning = true) used below.
         { script: 'mobile: startActivity', args: [{ intent: activityUrl, wait: true, stop: true }] },
         { timeout: 30_000 }
@@ -1274,13 +1390,15 @@ export async function pressBack(handle: string): Promise<string> {
     // present on every pushed screen (single cheap lookup, no enrichment).
     // Fallback: the left-edge swipe, which only helps in gesture-driven apps
     // (synthetic touches often don't trigger the system edge recognizer —
-    // seen on the Grid).
+    // on the Grid).
     try {
-      const backButton = await findFirstElementId(
-        handle,
-        'xpath',
-        '//XCUIElementTypeNavigationBar/XCUIElementTypeButton[1]'
-      );
+      // A button that says back / close / cancel first; the first nav-bar button only when it is not a logout, sign-out or
+      // delete (the first nav-bar button of a screen can be Logout).
+      const said = "contains(@name,'Back') or contains(@label,'Back') or @name='Close' or @label='Close' or @name='Cancel' or @label='Cancel'";
+      const harmful = ['ogout', 'og out', 'og Out', 'ign out', 'ign Out', 'elete', 'emove'].map((w) => `contains(@name,'${w}') or contains(@label,'${w}')`).join(' or ');
+      const backButton =
+        (await findFirstElementId(handle, 'xpath', `//XCUIElementTypeNavigationBar/XCUIElementTypeButton[${said}]`)) ??
+        (await findFirstElementId(handle, 'xpath', `//XCUIElementTypeNavigationBar/XCUIElementTypeButton[1][not(${harmful})]`));
       if (backButton) {
         await tapElement(handle, backButton);
         return 'Tapped the navigation bar back button';
@@ -1311,9 +1429,9 @@ function execScript(
   const path = session.sessionFormat === 'w3c' ? 'execute/sync' : 'execute';
   // Appium Grid: a seetest:client command with NO arguments must be written inline — "seetest:client.cmd()" — because
   // the Grid parses arguments out of the script string ("invalid parameters delimiter" for the bare form).
-  // report("x", true), startStepsGroup("g"), stopStepsGroup(), setLocation("37.33","-122.03"),
+  // Commands such as report("x", true), startStepsGroup("g"), stopStepsGroup(), setLocation("37.33","-122.03"),
   // clearLocation(), addTestProperty("k","v"), hybridClearCache() and getNetworkConnection("wifi") all run inline on the
-  // Grid, so every 0-arg command is reachable there after all (an earlier note said otherwise).
+  // Grid, so every 0-arg command is reachable there.
   const inline = session.sessionFormat === 'jwp' && script.startsWith('seetest:client.') && args.length === 0 && !script.endsWith(')');
   return client.post(
     `/session/${session.gridSessionId}/${path}`,
@@ -1323,29 +1441,29 @@ function execScript(
 }
 
 // ─── Android Auto / CarPlay projection ────────────────────────────────────────
-// digitalai:automotive.* execute commands (platform 26.4+), on Appium Server Android phones
-// (Pixel 7 / Pixel 8): start("800x480") takes ~20 s and brings up the Android Auto head unit (DHU); getScreenshot
+// digitalai:automotive.* execute commands (platform 26.4+) on Appium Server Android phones:
+// start("800x480") takes about 20 s and brings up the Android Auto head unit (DHU); getScreenshot
 // returns a base64 PNG of the projected display; tap(x, y) is in projection coordinates; stop ends it and the phone
 // stays drivable; start works again after stop (any supported resolution). getDump is iOS-only ("not implemented for
 // Android devices"); getScreenshot("cluster") is the CarPlay instrument cluster (on Android it returns the main display).
 // When the session was created with digitalai:automotiveProjection, the platform refuses start AND stop. The capability
-// is the more reliable route: a Galaxy S10 / Android 12 fails mid-session start("LOW") yet projects fine with it.
+// is the more reliable route: some devices fail a mid-session start yet project fine with it.
 // Android Automotive OS emulators (e.g. @emulator='true' and @model='automotive_1024p_landscape') are NOT projection
 // targets — the head unit IS the device, driven with the normal inspection tools; these commands fail there.
 
 export type AutomotiveAction = 'start' | 'stop' | 'screenshot' | 'tap' | 'dump';
 
 // ─── Audio (play into / record from the device's audio line) ───────────────────
-// seetest:client.startAudioPlay / stopAudioPlay / startAudioRecording / stopAudioRecording, work on
+// seetest:client.startAudioPlay / stopAudioPlay / startAudioRecording / stopAudioRecording, on
 // an Appium Server Android phone whose audio line is configured (device.bluetooth.state = PAIRED):
 //  - play takes "cloud:<repository uniqueName>" of an uploaded audio file; it feeds the device's audio INPUT
 //  - recording captures the device's audio OUTPUT into a NEW repository file "cloud:<name>"; when the device plays
-//    nothing the file is a 44-byte header-only WAV (seen live — and in older call-test recordings)
+//    nothing the file is a 44-byte header-only WAV
 //  - a device without an audio line fails every command: "Audio line is not configured for device: <udid>"
-//  - digitalai:instrumentApp was not needed for the commands to run (the SIM-call use case sets it for call audio)
-//  - waitForAudioPlayEnd returns immediately (UseCase-SIM-Card-Tests), so "play for N seconds" sleeps here instead
+//  - digitalai:instrumentApp was not needed for the commands to run
+//  - waitForAudioPlayEnd returns immediately, so "play for N seconds" sleeps here instead
 // Both stop commands take no arguments. The Grid runs 0-arg commands in the inline form (execScript), but audio on a
-// Grid session is not supported yet, so the tool refuses there.
+// Grid session is not supported by this tool, so it refuses there.
 
 export type AudioAction = 'play' | 'stop_play' | 'record_start' | 'record_stop';
 export const WAV_HEADER_ONLY_BYTES = 44;
@@ -1366,7 +1484,7 @@ export async function audioControl(
   const session = requireSession(handle);
   if (session.platform === 'web') throw new Error('audio_control needs a mobile inspection session, not a browser session.');
   if (session.sessionFormat === 'jwp') {
-    throw new Error('audio_control has only been verified on Appium Server sessions — use an Appium Server project (the Grid is unverified for the audio commands).');
+    throw new Error('audio_control runs on Appium Server sessions only; use an Appium Server project.');
   }
   const sleep = deps.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
   const client = makeClient();
@@ -1379,7 +1497,7 @@ export async function audioControl(
         if (!found) throw new Error(`No repository file named "${bareName(opts.file)}" — upload it with upload_repository_file, or pick one from list_repository_files.`);
         await run('seetest:client.startAudioPlay', [cloudRef(found.uniqueName)]);
         if (!opts.durationSeconds) {
-          return { message: `Playing "${found.uniqueName}" into the device's audio input. Call stop_play when done (the platform's own "wait for end" does not block).` };
+          return { message: `Playing "${found.uniqueName}" into the device's audio input. Call stop_play when done (playback continues until stopped).` };
         }
         await sleep(opts.durationSeconds * 1000);
         await run('seetest:client.stopAudioPlay');
@@ -1484,13 +1602,13 @@ export async function automotiveControl(
 // fall back to the dead-session diagnosis (sessionAwareError) when the message is not one of these.
 function automotiveError(e: unknown, handle: string): string {
   const detail = describeWdError(e);
-  // Seen with CarPlay on an iPhone: the platform's own 60 s deadline on the host's projection service.
+  // DEADLINE_EXCEEDED: the projection start did not finish inside the platform's own 60 s deadline.
   if (/DEADLINE_EXCEEDED|deadline exceeded/i.test(detail)) {
     return (
-      `${detail} — the device host's projection service did not answer within the platform's 60 s deadline. ` +
+      `${detail}: projection did not answer within the platform's 60 s deadline. ` +
       'Call take_inspection_screenshot: if the phone shows "Allow CarPlay with \'CarPlay Simulator\' while phone is locked?", ' +
       'tap Allow (one-time consent) — then stop this session and start a NEW one before retrying, because the platform ' +
-      'counts this start as executed. If it repeats, the host\'s projection service is not responding: report the host to ' +
+      'counts this start as executed. If it repeats, report the device\'s host to ' +
       'your platform admin.'
     );
   }
@@ -1504,17 +1622,17 @@ function automotiveError(e: unknown, handle: string): string {
   if (/start\("?LOW"?\)|Failed to execute start/i.test(detail)) {
     return (
       `${detail} — the mid-session start command is not supported on this device. Start a new session with ` +
-      `automotiveProjection instead (verified: a Galaxy S10 / Android 12 fails this command but projects fine with the ` +
-      `capability; Pixel 7/8 support both). An Android Automotive OS emulator is not a projection target at all — drive it ` +
+      `automotiveProjection instead (some devices refuse this command but project fine with the ` +
+      `capability). An Android Automotive OS emulator is not a projection target at all — drive it ` +
       `with the normal inspection tools.`
     );
   }
   if (/hybridRunJavascript/i.test(detail)) {
-    // On an Appium Grid project the Grid execute layer treats digitalai:automotive.* as page
-    // JavaScript, so every automotive command fails — with or without the automotiveProjection capability.
+    // Appium Grid does not run digitalai:automotive.* commands, so every automotive command fails there
+    // with or without the automotiveProjection capability.
     return (
-      'Appium Grid does not support Android Auto / CarPlay projection commands (the Grid execute layer runs them as ' +
-      'JavaScript). Use a project on Appium Server — projection is verified there.'
+      'Appium Grid does not support Android Auto / CarPlay projection commands. ' +
+      'Use a project on Appium Server, where projection is supported.'
     );
   }
   if (/automotive|projection|DHU|cluster|GetDump/i.test(detail)) return detail;
@@ -1549,8 +1667,8 @@ export async function performanceTransaction(
           'region must be ONLINE and tunnel-connected (verify with list_nv_servers) or the transaction records nothing.'
         );
       }
-      // Per-application variant (Android + iOS): CPU/memory/battery are sampled for ONE app
-      // (the one named) instead of the whole device; the start call took ~18 s on both platforms (vs ~1 s for the
+      // Per-application variant: CPU/memory/battery are sampled for ONE app
+      // (the one named) instead of the whole device; the start call takes much longer (vs the
       // device-wide form) — the platform attaches to the process first. Platform docs: a transaction is capped at
       // 5 minutes, cancelled when the session quits, "NONE" means no NV profile, and no HAR is recorded while NV
       // tunneling is on.
@@ -1713,7 +1831,7 @@ export async function tapAt(handle: string, x: number, y: number): Promise<void>
 }
 
 /**
- * Android app runtime permissions (Appium Server, UiAutomator2, e.g. a Pixel 7 / Android 14):
+ * Android app runtime permissions (Appium Server, UiAutomator2):
  * mobile: getPermissions {type, appPackage} lists requested / granted / denied; mobile: changePermissions grants or
  * revokes. Only permissions the app declares can change (granting an undeclared CAMERA was a silent no-op), and
  * REVOKING kills the app process — Android does that to any app whose permission is revoked.
@@ -1801,7 +1919,7 @@ export async function pinchZoom(
   durationMs = 400
 ): Promise<void> {
   const session = requireSession(handle);
-  // The Grid's JWP proxy answers 501 to multi-touch (touch/multi/perform)
+  // the Grid's JWP proxy 501s multi-touch (touch/multi/perform)
   // and does not route /actions — pinch is Appium Server (W3C) only.
   if (session.sessionFormat === 'jwp') {
     throw new Error(
@@ -1901,7 +2019,7 @@ export async function scrollToElement(
       let canScrollMore: boolean | null = null;
       try {
         // direction is the FINGER direction (same convention as swipeGesture): 'up' reveals the content below.
-        // Mapping it the other way ended a Settings scroll after two swipes with canScrollMore=false.
+        // Mapping it the other way ends a scroll early with canScrollMore=false.
         const r = await execScript(client, session, 'mobile: scrollGesture', [{ ...area, direction, percent: 0.8 }], 20_000);
         canScrollMore = asBool(r.data.value);
       } catch {
@@ -1958,8 +2076,8 @@ export const ANDROID_KEYCODES: Record<string, number> = {
 
 // iOS physical buttons: XCUITest `mobile: pressButton` name → SeeTest deviceAction label.
 // mobile: pressButton supports only home / volumeup / volumedown on a real device ("The button 'power' is not
-// supported", iPhone 13 mini / iOS 17.6). POWER is handled separately below with
-// mobile: lock / unlock (both returned OK on the same device); the Grid's deviceAction("Lock") stays as its fallback.
+// supported"). POWER is handled separately below with
+// mobile: lock / unlock; the Grid's deviceAction("Lock") stays as its fallback.
 const IOS_BUTTONS: Record<string, { w3c: string | null; grid: string }> = {
   HOME: { w3c: 'home', grid: 'Home' },
   VOLUME_UP: { w3c: 'volumeup', grid: 'Volume Up' },
@@ -2021,10 +2139,10 @@ export async function pressKey(
   const code = keycode ?? (key ? ANDROID_KEYCODES[key] : undefined);
   if (code == null) throw new Error('Provide a named key or an Android keycode.');
 
-  // The Grid routes the legacy press_keycode endpoint.
+  // the Grid routes the legacy press_keycode endpoint.
   const jwp = () =>
     client.post(`/session/${sid}/appium/device/press_keycode`, { keycode: code }, { timeout: 15_000 });
-  // isLongPress: a long HOME opens Google Assistant on a Galaxy S21 (Android 12).
+  // isLongPress: a long HOME opens the assistant on Android.
   const w3c = () => execScript(client, session, 'mobile: pressKey', [longPress ? { keycode: code, isLongPress: true } : { keycode: code }]);
   if (longPress) {
     await w3c();
@@ -2118,7 +2236,7 @@ export async function appControl(
   const idArg = (pkg: string) => (isIos ? { bundleId: pkg } : { appId: pkg });
 
   switch (action) {
-    // Appium Server (Galaxy Note 20 / iPhone 13 Pro Max): backgroundApp returns after the
+    // Appium Server: backgroundApp returns after the
     // seconds elapse and the app is in the foreground again (queryAppState 4); isAppInstalled → true/false;
     // getCurrentActivity/getCurrentPackage (Android) and activeAppInfo (iOS); `mobile: installApp {appPath: "cloud:…"}`
     // installs from the Digital.ai repository mid-session (the `app` key is rejected: "required parameter appPath").
@@ -2177,7 +2295,7 @@ export async function appControl(
       if (!packageName) throw new Error('terminate requires packageName (Android) or bundleIdentifier (iOS).');
       if (isW3c) {
         // timeout: how long the driver waits for the process to disappear before answering false (UiAutomator2 default
-        // 500 ms — a slow-exiting app was reported "was not running"); 2000 works.
+        // 500 ms — a slow-exiting app was reported "was not running").
         const args = isIos ? { bundleId: packageName } : { appId: packageName, timeout: 3000 };
         const res = await execScript(client, session, 'mobile: terminateApp', [args]);
         return res.data.value
@@ -2231,10 +2349,20 @@ export async function appControl(
       if (isW3c) {
         const args: Record<string, unknown> = { url };
         // Android: the handler package. iOS: the bundle id of the app that should open it — com.apple.mobilesafari
-        // opens a web URL straight in Safari with no "Open in …?" prompt (iOS 26.6), so no
+        // opens a web URL straight in Safari with no "Open in …?" prompt, so no
         // address-bar typing is needed.
         if (packageName) args[isIos ? 'bundleId' : 'package'] = packageName;
-        await execScript(client, session, 'mobile: deepLink', [args]);
+        try {
+          await execScript(client, session, 'mobile: deepLink', [args]);
+        } catch (e) {
+          // The bare "status code 500" hid the driver's reason. Opening a URL in a named app needs iOS 16.4+ (a
+          // run on iOS 16.2 failed this way), so an older phone is named as the likely cause.
+          const ver = parseFloat(session.deviceVersion ?? '');
+          const old = isIos && packageName && ver > 0 && ver < 16.4
+            ? ` This phone runs iOS ${session.deviceVersion}: opening a URL in a named app needs iOS 16.4 or later. Use a newer iPhone, or leave packageName out to let iOS choose the app.`
+            : '';
+          throw new Error(`deep_link failed: ${describeWdError(e)}${old}`);
+        }
         return `Opened deep link ${url}.`;
       }
       // Best-effort on the Grid: seetest:client.launch accepts URLs but depends
@@ -2352,7 +2480,7 @@ export async function resetGeolocation(handle: string): Promise<void> {
   session.geolocationSet = false;
 }
 
-/** Alert text and, on iOS Appium Server, its button labels (`mobile: alert getButtons` → ["Yes","No"]). */
+/** Alert text and, on iOS Appium Server, its button labels (`mobile: alert getButtons` → e.g. ["Yes","No"]). */
 export async function getAlertInfo(handle: string): Promise<{ text: string; buttons: string[] | null }> {
   const session = requireSession(handle);
   if (session.sessionFormat === 'jwp') {
@@ -2380,6 +2508,59 @@ export async function getAlertInfo(handle: string): Promise<{ text: string; butt
   return { text, buttons };
 }
 
+/**
+ * An iOS system alert (location, notifications, an account prompt) open over the app. Such alerts belong to the
+ * system and can be missing from the app's page source, so get_element_tree shows the screen under them and a tap by
+ * label finds nothing. Appium Server only (the Grid has no alert routes); null when none is open or it cannot be asked.
+ */
+export async function openSystemAlert(handle: string): Promise<{ text: string; buttons: string[] } | null> {
+  const session = requireSession(handle);
+  if (session.platform !== 'ios' || session.sessionFormat !== 'w3c' || isWebviewContext(session)) return null;
+  const info = await getAlertInfo(handle).catch(() => null);
+  if (!info || (!info.text && !info.buttons?.length)) return null;
+  return { text: info.text, buttons: info.buttons ?? [] };
+}
+
+/** What an inspection answer says about an open system alert: its buttons and how to press one. */
+export function systemAlertNote(alert: { text: string; buttons: string[] }): string {
+  const text = alert.text.replace(/\s+/g, ' ').trim().slice(0, 200);
+  const first = alert.buttons[0];
+  return `⚠️ A system alert is open over the app${text ? `: "${text}"` : ''}. It is not in the page source, so the elements ` +
+    `listed may be covered and a tap by its label finds nothing.` +
+    (alert.buttons.length ? ` Buttons: ${alert.buttons.map((b) => `"${b}"`).join(', ')}.` : '') +
+    ` Press one with device_control action "accept_alert"${first ? ` and buttonLabel "${first}"` : ''} (XCUITest mobile: alert), ` +
+    `or "dismiss_alert"; never tap it by coordinates. Choose the button the user wants (for a permission, "Allow Once" / ` +
+    `"Don't Allow" leave nothing granted for good).`;
+}
+
+/**
+ * An installed app's version. Android: `dumpsys package` through the shell (versionName / versionCode). iOS on Appium
+ * Server: `mobile: listApps` (CFBundleShortVersionString / CFBundleVersion). Throws with the reason when the session
+ * cannot read it (the Grid has no shell and no listApps).
+ */
+export async function installedAppVersion(handle: string, appId: string): Promise<{ name?: string; code?: string; source: string }> {
+  const session = requireSession(handle);
+  if (session.sessionFormat !== 'w3c') {
+    throw new Error('the app version cannot be read on an Appium Grid session (no shell, no app list). get_application_info shows the version of a repository build; on the phone, the app\'s own About / Settings screen shows it.');
+  }
+  if (session.platform === 'android') {
+    const out = await adbShell(handle, 'dumpsys', ['package', appId], 30_000);
+    if (!/versionName=|versionCode=/.test(out)) throw new Error(`${appId} is not installed on this device (dumpsys package shows no version).`);
+    return { ...installedVersion(out), source: 'dumpsys package' };
+  }
+  const client = makeClient();
+  let apps: unknown;
+  try {
+    apps = (await execScript(client, session, 'mobile: listApps', [{ applicationType: 'User' }], 30_000)).data.value;
+  } catch (e) {
+    throw new Error(`the app version is unavailable on this iOS session (mobile: listApps failed: ${describeWdError(e)}).`);
+  }
+  const rec = apps && typeof apps === 'object' ? (apps as Record<string, Record<string, unknown>>)[appId] : undefined;
+  if (!rec) throw new Error(`${appId} is not in the device's list of user apps (mobile: listApps).`);
+  const str = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
+  return { name: str(rec.CFBundleShortVersionString), code: str(rec.CFBundleVersion), source: 'mobile: listApps' };
+}
+
 export async function handleAlert(
   handle: string,
   action: 'accept' | 'dismiss',
@@ -2387,7 +2568,7 @@ export async function handleAlert(
 ): Promise<void> {
   const session = requireSession(handle);
   if (session.sessionFormat === 'jwp') {
-    // All alert routes answer 501 on the Grid.
+    // all alert routes 501 on the Grid.
     throw new Error(
       'Alert handling is not supported on Appium Grid sessions (the Grid returns 501 Not Implemented). ' +
       'On Android, dialogs are regular UI elements — use get_element_tree to find the button and tap_element to dismiss it.'
@@ -2482,7 +2663,7 @@ export async function mockAuthentication(
       : ({ success: 'AUTHENTICATION_SUCCEEDED', failed: 'AUTHENTICATION_FAILED', cancel: 'ERROR_CANCELED', clear: 'CLEAR_MOCK' } as const)[reply];
 
   // The platform rejects delay 0 ("Parameter delay must be a number greater than 0") on both platforms — so a zero
-  // default would make EVERY call fail. 1 ms is the smallest accepted value.
+  // default would make every call fail. 1 ms is the smallest accepted value.
   const delay = Math.max(1, Math.floor(delayMs));
 
   try {
@@ -2507,8 +2688,8 @@ export async function mockAuthentication(
 
 // ─── Session capture: HAR + device log into the file repository ──────────────
 // seetest:client.startHarRecording("cloud:<name>.har") / stopHarRecording(), startLoggingDevice("cloud:<name>.log") /
-// stopLoggingDevice() — work on Appium Server Android + iOS and on the Grid (the 0-arg
-// stops run inline there, see execScript). The HAR lands as a ZIP that contains `har.json`; with NV tunneling on (this tenant) the platform
+// stopLoggingDevice() run on Appium Server (Android and iOS) and on the Grid (the 0-arg
+// stops run inline there, see execScript). The HAR lands as a ZIP that contains `har.json`; with NV tunneling on the platform
 // records no entries, so the ZIP is ~290 bytes — the tool says so instead of handing over an empty capture.
 
 export type CaptureKind = 'har' | 'device_log';
@@ -2557,10 +2738,9 @@ export async function sessionCapture(
     // listing is best-effort
   }
   if (kind === 'har' && repositoryFile && repositoryFile.size < 400) {
-    note = 'The HAR holds no entries: the platform does not record HTTP traffic while NV tunneling is on for the device (platform docs), and this tenant tunnels every device. Use a performance transaction for network byte counts instead.';
+    note = 'The HAR holds no entries: the platform does not record HTTP traffic while NV tunneling is on for the device (platform docs). Use a performance transaction for network byte counts instead.';
   }
-  // A device-log file with no log lines holds only the platform's header and footer, 104 bytes (e.g.
-  // a 4 s window on Android while get_device_log on the same session had 3,571 lines).
+  // A device-log file with no log lines holds only the platform's header and footer (about 104 bytes).
   if (kind === 'device_log' && repositoryFile && repositoryFile.size <= DEVICE_LOG_EMPTY_BYTES) {
     note = 'The capture is EMPTY: the file holds only the platform header and footer, no log lines. A short window can come back like this; ' +
       'capture for longer with app activity in between, or read the log of this session directly with get_device_log.';
@@ -2570,7 +2750,7 @@ export async function sessionCapture(
 
 // ─── Network connection / conditions ─────────────────────────────────────────
 // seetest:client.getNetworkConnection(kind) → boolean and setNetworkConnection(kind, enabled) for wifi / mobile_data /
-// airplane_mode / bluetooth — on a Galaxy Note 20 (get all four; set bluetooth off/on). iOS
+// airplane_mode / bluetooth. iOS
 // answered get wifi → true; set is Android-only per the platform docs. setNetworkConditions(profile, durationMs) applies
 // an NV profile WITHOUT a transaction (0 = until changed); docs restrict it to Project Admin and above.
 
@@ -2649,15 +2829,14 @@ export async function clearWebCache(handle: string): Promise<void> {
 // Android `mobile: deviceInfo` (apiVersion, brand, model, locale, timeZone, realDisplaySize,
 // displayDensity, carrierName, networks), `batteryInfo` {level, state}, `getSystemBars`, `getDisplayDensity`,
 // `getDeviceTime`, `isLocked`, `getUiMode`/`setUiMode {mode:'night', value:'yes'|'no'}` (dark mode; getNotifications
-// fails to parse on Samsung — not exposed). iOS `deviceInfo` (currentLocale, timeZone, userInterfaceStyle, thermalState,
+// is not exposed). iOS `deviceInfo` (currentLocale, timeZone, userInterfaceStyle, thermalState,
 // isSimulator, model), `batteryInfo`, `deviceScreenInfo` {statusBarSize, scale, screenSize}, `get/setAppearance
 // {style:'dark'|'light'}`, `performAccessibilityAudit` (XCTest audit — array of findings), `isLocked`.
-// NEVER use the "-image" locator strategy: a single find stopped the agent's Appium process on both platforms (every
-// later command "Connection refused"); the image plugin is not loaded on the cloud agents.
+// Do not use the "-image" locator strategy: it is not supported on the cloud agents.
 
 /**
  * `mobile: batteryInfo` answers a 0–1 fraction and a numeric state ({"level":1,"state":5} on a full Android phone, which
- * an agent read as 1 %). The raw fields are kept; percent and stateName are added. States: iOS
+ * an agent can misread as 1 %). The raw fields are kept; percent and stateName are added. States: iOS
  * UIDeviceBatteryState (0 unknown, 1 unplugged, 2 charging, 3 full); Android BatteryManager (1 unknown, 2 charging,
  * 3 discharging, 4 not charging, 5 full).
  */
@@ -2710,7 +2889,7 @@ export async function setAppearance(handle: string, style: 'dark' | 'light'): Pr
   if (session.sessionFormat !== 'w3c') throw new Error('appearance is Appium Server only (mobile: setAppearance / setUiMode).');
   const client = makeClient();
   // Remember the appearance the session started with, so the tool reminds the caller to restore it only when the
-  // device is left different (restoring light used to still say "set it back").
+  // device is left different.
   if (session.originalAppearance === undefined) {
     try {
       const before = session.platform === 'ios'
@@ -2763,7 +2942,7 @@ export async function adbShell(handle: string, command: string, args: string[] =
 // Appium Server: ExperiBank iOS exposes "WEBVIEW_<pid>.1" (its balance page) once logged
 // in; Chrome on Android exposes "WEBVIEW_chrome" with page titles/urls via `mobile: getContexts`, which also waits for
 // a webview to appear (`waitForWebviewMs`) — GET /contexts immediately after an app switch listed none. An "OCR"
-// context (plugin) is listed on Appium Server too. The Grid lists NATIVE_APP only (switching there is unverified).
+// context (plugin) is listed on Appium Server too. The Grid lists NATIVE_APP only.
 
 export interface ContextInfo { id: string; title?: string; url?: string; bundleId?: string; package?: string }
 
@@ -2802,9 +2981,9 @@ export async function listContexts(handle: string, waitMs = 3000): Promise<Conte
 
 /**
  * No WEBVIEW context, but is a web view on screen in the native tree? Then the content exists and is not exposed for
- * inspection — a different cause from "no web content here". Seen with ExperiBank iOS, Appium 3.5.2: an
- * iPhone showed the XCUIElementTypeWebView but listed NATIVE_APP only because the session had been started without
- * the app (fixed in createInspectionSession with additionalWebviewBundleIds). What remains: a build that does not allow
+ * inspection — a different cause from "no web content here". A session started without the app
+ * used to list NATIVE_APP only even with an XCUIElementTypeWebView on screen
+ * (handled in createInspectionSession with additionalWebviewBundleIds). What remains: a build that does not allow
  * web inspection. Null when it cannot tell (not in the native context, or the lookup failed).
  */
 export async function nativeWebViewOnScreen(handle: string): Promise<boolean | null> {
@@ -2821,8 +3000,8 @@ export async function nativeWebViewOnScreen(handle: string): Promise<boolean | n
 export const WEBVIEW_NOT_EXPOSED =
   'A web view IS on screen in the native tree, but it is not exposed as a WEBVIEW context, so its HTML cannot be ' +
   'inspected here. The usual cause is a build that does not allow web inspection (iOS 16.4+: WKWebView.isInspectable; ' +
-  'Android: WebView.setWebContentsDebuggingEnabled(true)) — release builds usually do not. On iOS, a session that started ' +
-  'without the app and was started by an MCP older than 2.3.3 also hides it: start a new session. Meanwhile the native ' +
+  'Android: WebView.setWebContentsDebuggingEnabled(true)) — release builds usually do not. ' +
+  'Meanwhile the native ' +
   'tree (get_element_tree) shows the web view\'s text.';
 
 export async function switchContext(
@@ -2869,8 +3048,8 @@ export async function switchContext(
 
 // ─── Device log (in-session) ─────────────────────────────────────────────────
 // GET /log/types → Android: logcat, bugreport, server (Grid: logcat); iOS: syslog, crashlog, performance,
-// safariConsole, safariNetwork, server. POST /log {type} returns every line captured so far (3 580 logcat / 9 548
-// syslog lines seen), so the tail is cut here and `contains` filters before anything is returned.
+// safariConsole, safariNetwork, server. POST /log {type} returns every line captured so far (often thousands of lines),
+// so the tail is cut here and `contains` filters before anything is returned.
 
 export async function getDeviceLog(
   handle: string,
@@ -2916,7 +3095,7 @@ export function registerSession(session: InspectionSession): void {
  * The Android activity in the foreground right now, or null when it cannot be read (iOS has no equivalent; a
  * failure here is never fatal). Used by start_inspection_session: with noReset=true (the default) an app that was
  * already running resumes on its LAST screen, not the activity the caller named — an agent that assumed the
- * login screen then wasted three calls on "No element found".
+ * login screen then wastes calls on "No element found".
  */
 export async function getForegroundActivity(handle: string): Promise<string | null> {
   const session = requireSession(handle);
@@ -2925,6 +3104,22 @@ export async function getForegroundActivity(handle: string): Promise<string | nu
     const res = await makeClient().get(`/session/${session.gridSessionId}/appium/device/current_activity`, { timeout: 15_000 });
     const activity = res.data?.value;
     return typeof activity === 'string' && activity ? activity : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The iOS bundle id in the foreground right now (`mobile: activeAppInfo`, Appium Server), or null when it cannot be read —
+ * always null on the Grid, which has no equivalent (never fatal).
+ */
+export async function getForegroundBundleId(handle: string): Promise<string | null> {
+  const session = requireSession(handle);
+  if (session.platform !== 'ios' || session.sessionFormat !== 'w3c') return null;
+  try {
+    const r = await execScript(makeClient(), session, 'mobile: activeAppInfo');
+    const id = (r.data?.value as { bundleId?: string } | null)?.bundleId;
+    return typeof id === 'string' && id ? id : null;
   } catch {
     return null;
   }
@@ -2959,9 +3154,9 @@ export function requireSession(handle: string): InspectionSession {
       `No active inspection session "${handle}". Use list_inspection_sessions to see active sessions.`
     );
   // Track idle gaps — a session ends after its idle limit (newCommandTimeout) without a command,
-  // so the gap preceding a failure is the key diagnostic (v36).
+  // so the gap preceding a failure is the key diagnostic.
   // A tool and the API function it calls both look the session up; the second lookup, milliseconds later, must not
-  // replace the real gap with ~0 (a 320 s idle desktop session lost its idle explanation that way).
+  // replace the real gap with ~0.
   // Only a lookup within 1 s of the last MEASUREMENT keeps it: a chain of quick commands must not carry an old idle gap
   // forward indefinitely and blame a later failure on it.
   const now = Date.now();

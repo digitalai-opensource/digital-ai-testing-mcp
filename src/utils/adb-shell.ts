@@ -1,6 +1,6 @@
 /**
- * ADB shell on Android Appium Server sessions (`mobile: shell`), e.g. a Galaxy S22, Android 13:
- * ~0.5 s per command, runs as uid 2000 (shell), and the command string reaches a real shell (`echo hi; id` ran both).
+ * ADB shell on Android Appium Server sessions (`mobile: shell`):
+ * the command runs as the shell user and the string reaches a real shell, so operators can chain commands.
  * Cloud devices are shared, so only commands that read state run without confirmation; everything else — including
  * any command with shell operators, which could chain a change onto a read — needs confirmChange: true.
  */
@@ -35,13 +35,13 @@ const READ_ONLY: Record<string, ReadonlySet<string> | null> = {
 };
 
 /**
- * Commands refused outright, with the better route. "logcat -d -t 3" hung 62 s then 500'd through
- * mobile: shell; a bare "dumpsys" (every service) ran 41 s and returned an empty string.
+ * Commands refused outright, with the better route: "logcat" does not return through
+ * mobile: shell, and a bare "dumpsys" (every service) returns no usable output.
  */
 export function shellCommandProblem(command: string): string | null {
   const words = command.trim().split(/\s+/);
-  if (words[0] === 'logcat') return 'logcat hangs through mobile: shell — use get_device_log (it tails and filters the device log).';
-  if (words[0] === 'dumpsys' && words.length === 1) return 'a bare "dumpsys" dumps every service and comes back empty — name one, e.g. "dumpsys battery", "dumpsys activity activities", "dumpsys window", "dumpsys meminfo <package>".';
+  if (words[0] === 'logcat') return 'logcat is not supported through mobile: shell; use get_device_log (it tails and filters the device log).';
+  if (words[0] === 'dumpsys' && words.length === 1) return 'a bare "dumpsys" dumps every service and returns no usable output; name one, e.g. "dumpsys battery", "dumpsys activity activities", "dumpsys window", "dumpsys meminfo <package>".';
   return null;
 }
 

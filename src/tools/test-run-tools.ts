@@ -183,7 +183,7 @@ export function registerTestRunTools(server: McpServer): void {
         const human =
           `🚀 Test run ${run.testRunId} submitted (${request.executionType}, ${request.runningType}).\n` +
           (run.reporterLink ? `Reporter: ${run.reporterLink}\n` : '') +
-          `Track it with get_test_run_status(testRunId: "${run.testRunId}", waitSeconds: 45) — repeat until finished. A one-flow Maestro run on one device took ~75 s in testing.`;
+          `Track it with get_test_run_status(testRunId: "${run.testRunId}", waitSeconds: 45) — repeat until finished. A one-flow Maestro run on one device usually takes a minute or two.`;
         return respond(args.outputFormat, { testRunId: run.testRunId, reporterLink: run.reporterLink, executionType: request.executionType }, human);
       } catch (e) {
         return { content: [{ type: 'text', text: `Error: ${(e as Error).message}` }], isError: true };
@@ -198,7 +198,7 @@ export function registerTestRunTools(server: McpServer): void {
     'elapses (max 50 — MCP clients time tool calls out at ~60 s; call again to keep waiting). Counts can briefly be unknown mid-run. ' +
     'Also takes a Playwright run id (a UUID from execute_playwright_run): state (QUEUED / RUNNING / FINISHED / CANCELED), browser ' +
     'counts and the queue reason; once finished, passed/failed/skipped from the run\'s Reporter records. A run can show RUNNING for several ' +
-    'minutes before its first test (container start and npm install). logsPath saves that run\'s logs zip.',
+    'minutes before its first test while the run environment is prepared. logsPath saves that run\'s logs zip.',
     {
       testRunId: z.string().describe('The Test Run Id returned by execute_test_run or execute_playwright_run.'),
       waitSeconds: z.number().int().min(0).max(50).optional().describe('Poll every 10 s for up to this many seconds (max 50) until the run finishes. Default 0 (single check).'),
@@ -264,7 +264,7 @@ export function registerTestRunTools(server: McpServer): void {
           return respond(outputFormat, { ...s, platformAnswer: answer }, `🛑 Cancel requested${/already canceled/i.test(answer) ? ' — the run was already canceled' : ''}.\n${formatStatus(s)}`);
         }
         await cancelTestRun(testRunId);
-        // The state flips within seconds (verified: Starting → Cancelled in < 5 s).
+        // The state changes within a few seconds of the cancel request.
         await new Promise((r) => setTimeout(r, 3000));
         const s = await getTestRunStatus(testRunId);
         return respond(outputFormat, s, `🛑 Cancel requested.\n${formatStatus(s)}`);
@@ -365,7 +365,7 @@ export function registerTestRunTools(server: McpServer): void {
   );
 
   // ── generate_maestro_flow ───────────────────────────────────────────────────
-  // Same selector rule as get_test_boilerplate: a flow for a real app is only emitted while a live Android inspection
+  // Selector rule: a flow for a real app is only emitted while a live Android inspection
   // session exists, or when the caller asserts the selectors were captured elsewhere (confirmSelectorsVerified).
   server.tool(
     'generate_maestro_flow',
@@ -375,7 +375,7 @@ export function registerTestRunTools(server: McpServer): void {
     'or visible text — never guessed IDs. Without a live Android inspection session the tool returns NO flow unless ' +
     'confirmSelectorsVerified is true. Android only.',
     {
-      appId: z.string().describe('Android package name, e.g. "com.experitest.ExperiBank".'),
+      appId: z.string().describe('Android package name, e.g. "com.example.app".'),
       flowName: z.string().optional().describe('Flow name (also the file name, e.g. "Login smoke" → flows/login_smoke.yaml).'),
       tags: z.array(z.string()).optional().describe('Maestro tags, e.g. ["smoke"].'),
       steps: z
@@ -388,6 +388,8 @@ export function registerTestRunTools(server: McpServer): void {
             direction: z.enum(['UP', 'DOWN', 'LEFT', 'RIGHT']).optional().describe('scrollUntilVisible (default DOWN) / swipe.'),
             value: z.string().optional().describe('pressKey: key name ("Enter", "Home"); takeScreenshot: file name; eraseText: character count.'),
             optional: z.boolean().optional().describe('Continue the flow if this step fails.'),
+            state: z.object({ enabled: z.boolean().optional(), checked: z.boolean().optional(), focused: z.boolean().optional(), selected: z.boolean().optional() }).strict().optional()
+              .describe('assertVisible / assertNotVisible only: the element must also be in these states, e.g. {"enabled": false} for a disabled button, {"checked": true} for a ticked box.'),
           })
         )
         .min(1)

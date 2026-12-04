@@ -15,15 +15,34 @@ export function stripAnsi<T extends string | null | undefined>(text: T): T {
   return (typeof text === 'string' ? text.replace(ANSI_RE, '') : text) as T;
 }
 
+/** A stack frame or a driver's native frame ("at …", "#0 0x55d1… <unknown>", "0x1234 …"): not what failed. */
+const FRAME_RE = /^(?:at\s|#\d+\s|0x[0-9a-f]+\b|\(No symbol\)|<unknown>|$)/i;
+
 /**
- * The informative part of a cause: colour codes removed; for a pytest traceback, its "E   …" lines (what failed, not
- * the source around it); for a wrapped Appium error, what follows "Original error:". Whitespace collapsed.
+ * Selenium writes an exception with no message as "Message: " followed by "Stacktrace:" and the stack, so the cause
+ * starts with an empty lead-in. Returns the text without it: the exception class (when one precedes "Message:") and the
+ * first line of the stack that is not a frame (e.g. "NoSuchElementError: no such element: …"). null when the cause has
+ * no such lead-in.
+ */
+function withoutEmptySeleniumMessage(text: string): string | null {
+  const m = /^\s*(?:([\w.$]+(?:Exception|Error)):\s*)?Message:[ \t]*(?:\r?\n\s*)?Stacktrace:[ \t]*([\s\S]*)$/i.exec(text);
+  if (!m) return null;
+  const first = m[2].split(/\r?\n/).map((l) => l.trim()).find((l) => !FRAME_RE.test(l));
+  return [m[1], first].filter(Boolean).join(': ') || 'error with no message';
+}
+
+/**
+ * The informative part of a cause: colour codes removed; Selenium's empty "Message: Stacktrace:" lead-in skipped; for
+ * a pytest traceback, its "E   …" lines (what failed, not the source around it); for a wrapped Appium error, what
+ * follows "Original error:". Whitespace collapsed.
  */
 export function causeText(cause: string | null | undefined): string {
   if (!cause) return '';
-  const text = stripAnsi(cause);
-  const eLines = text.split(/\r?\n/).filter((l) => /^E\s{1,}\S/.test(l)).map((l) => l.replace(/^E\s+/, ''));
-  const flat = (eLines.length ? eLines.join(' ') : text).replace(/\s+/g, ' ').trim();
+  const raw = stripAnsi(cause);
+  const eLines = raw.split(/\r?\n/).filter((l) => /^E\s{1,}\S/.test(l)).map((l) => l.replace(/^E\s+/, ''));
+  const picked = eLines.length ? eLines.join('\n') : raw;
+  const text = withoutEmptySeleniumMessage(picked) ?? picked;
+  const flat = text.replace(/\s+/g, ' ').trim();
   return /Original error:\s*(\S.*)$/i.exec(flat)?.[1]?.trim() ?? flat;
 }
 
@@ -35,6 +54,13 @@ export function causeGroupKey(cause: string | null | undefined): string {
   const t = causeText(cause);
   if (!t) return '(no cause recorded)';
   return t
+    // Driver decoration around the same failure: a "no such element - " prefix, a "(Session info: …)" / "(Driver info: …)"
+    // tail, and the build of the browser that reported it.
+    .replace(/^no such element\s*-\s*/i, '')
+    .replace(/\s*\((Session|Driver) info:[^)]*\)?.*$/i, '')
+    // A port after a host or address (a connection refused to 172.18.2.36:<port>), and dotted build numbers (158.0.8127.42).
+    .replace(/\b((?:\d{1,3}\.){3}\d{1,3}|localhost|[\w-]+(?:\.[\w-]+)+):\d{2,5}\b/g, '$1:…')
+    .replace(/\b\d+(?:\.\d+){2,}\b/g, (v) => (v.split('.').some((p) => Number(p) > 255) || v.split('.').length >= 5 ? '…' : v))
     .replace(/CLOUD-SID:[\w:.-]+/gi, 'CLOUD-SID:…')
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '…')
     .replace(/\b\d{4}-\d{2}-\d{2}(?:[ T_]\d{1,2}[:-]\d{2}(?:[:-]\d{2})?(?:\.\d+)?Z?)?\b/g, '…')

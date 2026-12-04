@@ -16,10 +16,9 @@ on:
   # Dispatched by auto-release.yml (via `gh workflow run`, not a reusable
   # `workflow_call`) — releases created there with GITHUB_TOKEN don't emit a
   # `release: published` event (GitHub recursion prevention), so it triggers
-  # this workflow_dispatch directly instead. A nested workflow_call was tried
-  # first but did not propagate id-token permission to the npm job (confirmed
-  # live: ENEEDAUTH, OIDC exchange never attempted) — a top-level
-  # workflow_dispatch run gets its own full permission set with no such gap.
+  # this workflow_dispatch directly instead. A nested workflow_call does not
+  # reliably pass id-token permission to the npm job (npm then fails with
+  # ENEEDAUTH); a top-level workflow_dispatch run gets its own full permission set.
 
 jobs:
   docker:
@@ -129,8 +128,8 @@ jobs:
         run: npm install -g npm@latest
 
       # Published under `staging`, NOT the release channel: the registry lists a new version minutes before its tarball
-      # can be downloaded, and a channel moved at publish time sent every `npx …@latest` to a 404 for several
-      # minutes. `latest`/`next` move below, once the file can really be downloaded.
+      # can be downloaded, and a channel moved at publish time would send `npx …@latest` to a 404 in that gap.
+      # `latest`/`next` move below, once the file can really be downloaded.
       - name: Publish to npm (staging tag)
         id: publish
         run: npm publish --provenance --access public --tag staging
@@ -147,8 +146,7 @@ jobs:
       - name: Wait until the new version can be downloaded
         run: node .github/scripts/wait-for-npm.mjs "${{ steps.ver.outputs.version }}"
 
-      # Trusted Publishing may move dist-tags when "Allow npm dist-tag" is turned on for the package's
-      # trusted publisher — no token.
+      # Trusted Publishing moves dist-tags ("Allow npm dist-tag" must be enabled on the package's trusted publisher); no token.
       - name: Move npm ${{ steps.ver.outputs.channel }} to this release
         id: channel
         run: npm dist-tag add "digital-ai-testing-mcp@${{ steps.ver.outputs.version }}" "${{ steps.ver.outputs.channel }}"

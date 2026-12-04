@@ -2,14 +2,13 @@
  * Letter case in test report values.
  *
  * The platform stores what each client sent: a tenant holds "ANDROID" and "Android", "Chrome" and "chrome", and its
- * `=` filter matches one spelling only (browserName = "chrome" 1,243 runs, = "Chrome" 809, = "CHROME"
- * 0). A person asking for "Chrome runs" means all of them, so by default a filter value and a group value are matched
+ * `=` filter matches one spelling only ("chrome" does not match "Chrome"). A person asking for "Chrome runs" means all of them, so by default a filter value and a group value are matched
  * whatever their case.
  *
- * How, in one request: the platform's `contains` filter ignores case (checked on 16 report keys), so an
+ * How, in one request: the platform's `contains` filter ignores case, so an
  * equality filter is sent as `contains`, the key is added to the grouping, and only the groups whose value EQUALS the
  * wanted one (case aside) are kept. `contains` treats "_" and "%" as wildcards; that only widens what comes back, and
- * the equality check here decides. No other operator ignores case (ilike, equalsIgnoreCase … → 400).
+ * the equality check here decides. No other operator ignores case.
  */
 
 export type GroupRow = Record<string, unknown>;
@@ -62,18 +61,24 @@ export function loosePlan<F extends ReporterFilter>(groupBy: string[] | undefine
  * field). With `ignoreCase`, values that differ only in case are one group, shown in the spelling most runs have
  * (the platform column always as Android / iOS). `merged` lists, per field, the spellings that became one group.
  * `exactFields` are never folded: they name things (a project), not a value a test client spelled.
- * With `ignoreCase` an empty value is "no value" too: a grouping by browser had a row for "" (1,759 runs) beside the one
- * for none (1,651 runs), two rows for the same thing.
+ * With `ignoreCase` an empty value is "no value" too: otherwise "" and a missing value would be two rows for the
+ * same thing. `emptyMerged` names, per field, the runs that had "" and the runs that had no value, so the answer can
+ * say that one null row holds both.
  */
-export function mergeGroupRows(rows: GroupRow[], fields: string[], ignoreCase: boolean, exactFields: string[] = []): { rows: GroupRow[]; merged: Record<string, string[][]> } {
+export function mergeGroupRows(rows: GroupRow[], fields: string[], ignoreCase: boolean, exactFields: string[] = []): { rows: GroupRow[]; merged: Record<string, string[][]>; emptyMerged: Record<string, { empty: number; missing: number }> } {
   const weight = (r: GroupRow) => (typeof r['_count_'] === 'number' ? (r['_count_'] as number) : 1);
   const folds = (f: string) => ignoreCase && !exactFields.includes(f);
   const fold = (f: string, v: unknown) => (v == null || (folds(f) && v === '') ? null : folds(f) && typeof v === 'string' ? v.toLowerCase() : v);
   // Per field and folded value: the runs behind each stored spelling.
   const spellings = new Map<string, Map<string, Map<string, number>>>();
   const out = new Map<string, GroupRow>();
+  const blanks: Record<string, { empty: number; missing: number }> = {};
   for (const row of rows) {
     const key = JSON.stringify(fields.map((f) => fold(f, row[f])));
+    for (const f of fields) if (folds(f) && (row[f] == null || row[f] === '')) {
+      const b = (blanks[f] ??= { empty: 0, missing: 0 });
+      if (row[f] === '') b.empty += weight(row); else b.missing += weight(row);
+    }
     if (ignoreCase) for (const f of fields) {
       const v = row[f];
       if (typeof v !== 'string' || v === '' || !folds(f)) continue;
@@ -100,5 +105,6 @@ export function mergeGroupRows(rows: GroupRow[], fields: string[], ignoreCase: b
       if (several.length) merged[f] = several;
     }
   }
-  return { rows: [...out.values()], merged };
+  const emptyMerged = Object.fromEntries(Object.entries(blanks).filter(([, b]) => b.empty > 0));
+  return { rows: [...out.values()], merged, emptyMerged };
 }

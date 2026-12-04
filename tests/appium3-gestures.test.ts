@@ -1,5 +1,5 @@
 /**
- * Appium 3 removed the legacy /touch/perform route (Appium Server 3.8.0 answers 404). Gestures on W3C
+ * Appium 3 removed the legacy /touch/perform route. Gestures on W3C
  * sessions use /actions and only fall back to /touch/perform on an unknown-command error. When both fail, the error
  * must show WHY /actions failed — previously only the fallback's "not found" surfaced.
  */

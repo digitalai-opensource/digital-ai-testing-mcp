@@ -1,7 +1,7 @@
 /**
  * Repository tool handlers against a stub API (tests/api/repository.test.ts covers the live API itself).
  * Regression target: GET /api/v1/files ignores uniqueName / projectName /
- * projectId — every filter returns every file — so list_repository_files filters client-side.
+ * projectId — every filter returned all 210 files — so list_repository_files filters client-side.
  */
 import { describe, it, beforeAll, afterAll } from 'vitest';
 import assert from 'node:assert/strict';

@@ -1,7 +1,7 @@
 /**
  * Maestro flow builder — pure, no network, no fs. Turns structured steps into a flow YAML the Test Run API runs
- * (executionType MAESTRO, a .zip with flows/<name>.yaml). The syntax mirrors a working flow
- * (ExperiBank login, Galaxy S10): appId header, `---`, then a list of commands.
+ * (executionType MAESTRO, a .zip with flows/<name>.yaml). The syntax:
+ * appId header, `---`, then a list of commands.
  *
  * Strings are emitted as JSON-quoted scalars, which are valid YAML double-quoted strings — no hand-rolled escaping.
  */
@@ -40,7 +40,14 @@ export interface MaestroStep {
   value?: string;
   /** Mark a step optional (Maestro continues if it fails). */
   optional?: boolean;
+  /** assertVisible / assertNotVisible: the element must also be in these states (Maestro selector fields). */
+  state?: MaestroState;
 }
+
+/** Maestro's selector states: `enabled`, `checked`, `focused`, `selected` (each true or false). */
+export const MAESTRO_STATES = ['enabled', 'checked', 'focused', 'selected'] as const;
+export type MaestroState = Partial<Record<(typeof MAESTRO_STATES)[number], boolean>>;
+const takesState: ReadonlySet<MaestroAction> = new Set(['assertVisible', 'assertNotVisible']);
 
 export interface MaestroFlowSpec {
   appId: string;
@@ -68,6 +75,8 @@ export function validateMaestroFlow(spec: MaestroFlowSpec): string[] {
     if (s.action === 'swipe' && !s.direction) errors.push(`${at}: needs direction.`);
     if (s.action === 'eraseText' && s.value != null && !/^\d+$/.test(s.value)) errors.push(`${at}: value must be a character count.`);
     // The emitter only writes `optional: true` for commands in mapping form; refuse it elsewhere rather than drop it silently.
+    if (s.state && Object.keys(s.state).length && !takesState.has(s.action)) errors.push(`${at}: state is only for assertVisible / assertNotVisible.`);
+    for (const k of Object.keys(s.state ?? {})) if (!(MAESTRO_STATES as readonly string[]).includes(k)) errors.push(`${at}: unknown state "${k}" (${MAESTRO_STATES.join(', ')}).`);
     if (s.optional && !supportsOptional.has(s.action)) errors.push(`${at}: optional is not supported for ${s.action} (only ${[...supportsOptional].join(', ')}).`);
   });
   return errors;
@@ -81,7 +90,10 @@ export function bareIdWarnings(spec: MaestroFlowSpec): string[] {
 }
 
 function selector(s: MaestroStep, indent: string): string[] {
-  return s.id ? [`${indent}id: ${q(s.id)}`] : [`${indent}text: ${q(s.text ?? '')}`];
+  const states = takesState.has(s.action)
+    ? MAESTRO_STATES.filter((k) => typeof s.state?.[k] === 'boolean').map((k) => `${indent}${k}: ${s.state![k]}`)
+    : [];
+  return [s.id ? `${indent}id: ${q(s.id)}` : `${indent}text: ${q(s.text ?? '')}`, ...states];
 }
 
 function stepYaml(s: MaestroStep): string[] {

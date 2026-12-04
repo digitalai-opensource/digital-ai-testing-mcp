@@ -9,7 +9,7 @@ import { setAccessLevelOverrideForTests } from '../src/utils/access-level.js';
 import { registerMetaTools } from '../src/tools/meta-tools.js';
 import { startStubApi, connectTools, accountInfo, type StubApi, type ToolClient } from './helpers/offline.js';
 
-const PROFILE_VARS = ['DAI_PROFILE_ADMIN_URL', 'DAI_PROFILE_ADMIN_KEY', 'DAI_PROFILE_GRIDUSER_URL', 'DAI_PROFILE_GRIDUSER_KEY', 'DAI_PROFILE_USER_URL', 'DAI_PROFILE_USER_KEY'];
+const PROFILE_VARS = ['DAI_PROFILE_ADMIN_URL', 'DAI_PROFILE_ADMIN_KEY', 'DAI_PROFILE_GRIDUSER_URL', 'DAI_PROFILE_GRIDUSER_KEY', 'DAI_PROFILE_USER_URL', 'DAI_PROFILE_USER_KEY', 'DAI_PROFILE_TRIAL_URL', 'DAI_PROFILE_TRIAL_KEY'];
 const ORIGINAL = Object.fromEntries(PROFILE_VARS.map((k) => [k, process.env[k]]));
 let api: StubApi;
 let tools: ToolClient;
@@ -19,6 +19,8 @@ beforeAll(async () => {
   api = await startStubApi((req) => {
     if (req.path !== '/api/v1/users/my-account-info') return undefined;
     const sent = `${req.headers.authorization ?? ''} ${req.headers['x-api-key'] ?? ''}`;
+    if (sent.includes('grid_user')) return accountInfo('User', 'Mobile-Grid-Test');
+    if (sent.includes('trial_user')) return accountInfo('User', 'Demo Project');
     return sent.includes('project_admin') ? accountInfo('ProjectAdmin', 'Mobile QA') : accountInfo('User', 'Mobile QA');
   });
   // A profile literally named "admin" (as in the dev .env), holding a Project Admin key, and two Project User profiles.
@@ -28,6 +30,9 @@ beforeAll(async () => {
   process.env.DAI_PROFILE_GRIDUSER_KEY = 'aut_1_grid_user_key';
   process.env.DAI_PROFILE_USER_URL = api.baseUrl;
   process.env.DAI_PROFILE_USER_KEY = 'aut_1_plain_user_key';
+  // A project whose own name holds a word people add when they ask ("project").
+  process.env.DAI_PROFILE_TRIAL_URL = api.baseUrl;
+  process.env.DAI_PROFILE_TRIAL_KEY = 'aut_1_trial_user_key';
   tools = await connectTools(registerMetaTools);
 });
 afterAll(async () => {
@@ -39,6 +44,9 @@ afterAll(async () => {
 });
 afterEach(() => setAccessLevelOverrideForTests(null));
 
+/** The profile names a "Multiple project profiles found: …" answer lists, sorted. */
+const listed = (text: string) => { assert.match(text, /^Multiple project profiles found: /); return [...text.split("?")[0].matchAll(/"([^"]+)"/g)].map((m) => m[1]).sort(); };
+
 describe('switch_environment', () => {
   it('"admin" matching a same-named Project Admin profile says so', async () => {
     setAccessLevelOverrideForTests('project-admin');
@@ -48,7 +56,30 @@ describe('switch_environment', () => {
   });
 });
 
-describe('switch_environment to the profile already active (intake 2026-10-19)', () => {
+describe('switch_environment by project name', () => {
+  it('"my Mobile-Grid-Test profile" switches to the one profile on that project; a project two profiles share is asked', async () => {
+    setAccessLevelOverrideForTests(null);
+    const one = await tools.call('switch_environment', { profileName: 'my Mobile-Grid-Test profile' });
+    assert.match(one.text, /"griduser"/);
+    assert.doesNotMatch(one.text, /not found/);
+    const two = await tools.call('switch_environment', { profileName: 'mobile qa' });
+    assert.match(two.text, /Several profiles work on project Mobile QA: "admin" .*"user"/);
+    const none = await tools.call('switch_environment', { profileName: 'Nowhere' });
+    assert.match(none.text, /not found.*project Mobile-Grid-Test/);
+  });
+
+  it('a project whose own name holds "project" is found by its name, by the name without the word, and with filler words', async () => {
+    setAccessLevelOverrideForTests(null);
+    for (const asked of ['Demo Project', 'demo', 'the Demo Project profile', 'my demo project']) {
+      const r = await tools.call('switch_environment', { profileName: asked });
+      assert.match(r.text, /"trial"/, `${asked}: ${r.text}`);
+      assert.doesNotMatch(r.text, /not found/, asked);
+      await tools.call('switch_environment', { profileName: 'griduser' });
+    }
+  });
+});
+
+describe('switch_environment to the profile already active', () => {
   it('answers "Already on" instead of "Switched from X to X"', async () => {
     setAccessLevelOverrideForTests('project-admin');
     await tools.call('switch_environment', { profileName: 'admin' });
@@ -67,11 +98,12 @@ describe('switch_environment role aliases narrow by the DETECTED role', () => {
     assert.doesNotMatch(admin.text, /griduser/);
 
     const users = await tools.call('switch_environment', { profileName: 'project user' });
-    assert.match(users.text, /Multiple project profiles found: "griduser", "user"/);
+    // The order follows how the OS lists environment variables (sorted on Windows, as set on Linux): compare as sets.
+    assert.deepEqual(listed(users.text), ["griduser", "trial", "user"]);
     assert.doesNotMatch(users.text, /"admin"/);
 
     const any = await tools.call('switch_environment', { profileName: 'project' });
-    assert.match(any.text, /Multiple project profiles found: "admin", "griduser", "user"/);
+    assert.deepEqual(listed(any.text), ["admin", "griduser", "trial", "user"]);
   });
 });
 
@@ -88,5 +120,21 @@ describe('check_connectivity example prompts (a bare list was summarised away)',
     resetConnectivityExamplesForTests();
     assert.doesNotMatch(connectivityExamples('User').join('\n'), /usage summary/);
     resetConnectivityExamplesForTests();
+  });
+});
+
+describe('adding a profile is described for THIS install', () => {
+  it('local installs get the setup add command; Docker gets the environment variables', async () => {
+    const { addProfileHint, addAdminProfileHint } = await import('../src/api/client.js');
+    const saved = process.env.MCP_DEPLOYMENT_MODE;
+    try {
+      process.env.MCP_DEPLOYMENT_MODE = 'local';
+      assert.match(addAdminProfileHint(), /setup add admin`.*asks for the key/);
+      assert.doesNotMatch(addAdminProfileHint(), /\.env|DAI_PROFILE_/);
+      process.env.MCP_DEPLOYMENT_MODE = 'docker';
+      assert.match(addProfileHint('qa-user'), /DAI_PROFILE_QA_USER_URL \/ DAI_PROFILE_QA_USER_KEY/);
+    } finally {
+      if (saved === undefined) delete process.env.MCP_DEPLOYMENT_MODE; else process.env.MCP_DEPLOYMENT_MODE = saved;
+    }
   });
 });

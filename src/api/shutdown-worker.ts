@@ -1,8 +1,8 @@
 /**
  * Detached shutdown worker. The exiting server spawns this with the open sessions and the active profile's credentials
  * in its environment, then exits at once: MCP clients end the server's input and kill it ~2 s later (the SDK's stdio
- * client: stdin end → 2 s → SIGTERM, a hard kill on Windows), which is shorter than quitting a cloud session
- * (in-process, the report delete never ran). A detached child is not killed with its parent, so the full
+ * client: stdin end → 2 s → SIGTERM, a hard kill on Windows), which is shorter than quitting a cloud session.
+ * A detached child is not killed with its parent, so the full
  * quit — stop captures, reset a simulated location, end the session, delete the inspection report — completes.
  *
  * Environment (set by shutdown.ts, never written to disk): DIGITAL_AI_BASE_URL / DIGITAL_AI_ACCESS_KEY (the profile

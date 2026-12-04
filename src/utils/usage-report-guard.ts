@@ -16,8 +16,8 @@ interface ReportCapabilities {
   /**
    * Literal object-type path segment the backend expects.
    *
-   * For "Users Statistics", a since-superseded internal note suggested the wire
-   * value was misspelled "Users Stastistics". Live testing against this tenant
+   * For "Users Statistics", one might expect the wire
+   * value was misspelled "Users Stastistics". Testing
    * disproved that: the correctly-spelled "Users Statistics" returns real data
    * (200, per-user click/screen-time telemetry) and the misspelled variant 500s
    * consistently, at every projectId/date-range combination tried. If a future
@@ -35,8 +35,8 @@ export const USAGE_REPORT_TYPES: Record<UsageReportType, ReportCapabilities> = {
   'License Usage': { supportsProject: false, supportsUser: false, wireValue: 'License Usage' },
 };
 
-// For example, one unfiltered month of License Usage was ~27 MB;
-// one unfiltered week of Device Reservations was ~6.4 MB. Beyond this many days
+// An unfiltered month of License Usage can reach tens of MB;
+// a week of Device Reservations several MB. Beyond this many days
 // with no project/user narrowing, require explicit confirmation.
 export const MAX_UNSCOPED_RANGE_DAYS = 31;
 
@@ -54,11 +54,8 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 /**
  * Converts a "YYYY-MM-DD" calendar day to its UTC epoch-ms boundary.
  *
- * The backend filters on raw epoch ms with no timezone awareness of its own —
- * requesting the same calendar month two ways: our own
- * example encoding (Pacific-Time midnight) vs. literal UTC midnight returned
- * DIFFERENT byte-for-byte data, with the Pacific version missing the first
- * 7-8 hours of the UTC day. Always anchor to UTC here so results are
+ * The backend filters on raw epoch ms with no timezone awareness of its own: a local-time
+ * midnight would shift the range by the timezone offset. Always anchor to UTC here so results are
  * reproducible regardless of the caller's or server's local timezone.
  */
 export function usageReportUtcMs(dateStr: string, boundary: 'start' | 'end'): number {
@@ -117,8 +114,8 @@ export function checkUsageReportSizeGuard(params: UsageReportParams): string | n
   return (
     `⚠️  Large export guard triggered.\n\n` +
     `"${params.reportType}" for ${rangeDays} days with no project/user filter is likely to be very large ` +
-    `(for example, an unfiltered month of License Usage was ~27 MB; an unfiltered week of Device Reservations ` +
-    `was ~6.4 MB). A multi-month or full-year unfiltered export can run into the hundreds of MB and take minutes.\n\n` +
+    `(an unfiltered month of License Usage can reach tens of MB; a single week of Device Reservations can be ` +
+    `several MB). A multi-month or full-year unfiltered export can run into the hundreds of MB and take minutes.\n\n` +
     `${narrowingAdvice}\n\n` +
     `Ask the user before going further: offer to narrow the request, or tell them the export may be very large and ` +
     `slow and ask whether to proceed. Set confirmLargeExport: true ONLY after the user explicitly agrees to the large ` +

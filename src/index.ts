@@ -28,6 +28,8 @@ import { registerTransactionTools } from './tools/transaction-tools.js';
 import { registerCoverageTools } from './tools/coverage-tools.js';
 import { registerDebugTools } from './tools/debug-tools.js';
 import { registerInspectionTools } from './tools/inspection-tools.js';
+import { registerExplorationTools } from './tools/exploration-tools.js';
+import { registerTestDebugTools } from './tools/test-debug-tools.js';
 import { registerWebInspectionTools } from './tools/web-inspection-tools.js';
 import { registerPerformanceTools } from './tools/performance-tools.js';
 import { registerUsageReportTools } from './tools/usage-report-tools.js';
@@ -35,15 +37,21 @@ import { registerTestRunTools } from './tools/test-run-tools.js';
 import { registerRemediationTools } from './tools/remediation-tools.js';
 import { registerReportTools, setReportRootsProvider, setLocalClientProvider } from './tools/report-tools.js';
 import { declaresUi, setUiCapabilityProvider } from './utils/report-view.js';
+import { setFrameworkContext, LANGUAGE_LABELS } from './utils/framework-choice.js';
+import { setExplorationRootsProvider } from './tools/exploration-tools.js';
+import { getMyAccountInfo } from './api/users.js';
+import { getActiveUrl } from './api/client.js';
 import { isDebugMode, startRemediationSession, getRemediationSession, onDebugModeChange, instrumentHandler, debugInstructions, remediationDir, canWriteLocally } from './utils/remediation.js';
 import { registerMetaTools, TOOL_COUNT } from './tools/meta-tools.js';
 import { makeToolsetTools } from './tools/toolset-tools.js';
-import { captureRegistrations, parseToolsetSelection, registerWithToolsets, TOOLSETS, type RegisterFn, type ToolsetController } from './utils/toolsets.js';
+import { captureRegistrations, parseToolsetSelection, registerWithToolsets, TOOLSETS, INTERNAL_TOOLS, type RegisterFn, type ToolsetController } from './utils/toolsets.js';
 import { setToolCatalog } from './utils/tool-catalog.js';
-import { computeWorkflowReadiness } from './utils/tool-registry.js';
+import { computeWorkflowReadiness, setLiveServer } from './utils/tool-registry.js';
 import { getServerVersion } from './utils/version.js';
 import { getDeploymentMode } from './utils/deployment-mode.js';
-import { isUpdateCheckEnabled, updateSteps, withUpdateNotice } from './utils/update-check.js';
+import { isUpdateCheckEnabled, setInstalledUpdate, updateSteps, withUpdateNotice } from './utils/update-check.js';
+import { markRunning, readPointer, runningManagedRoot, unmarkRunning } from './utils/managed-install.js';
+import { runManagedUpdate } from './api/managed-update.js';
 import { withReportNotice } from './utils/report-jobs.js';
 import { withReportPointer } from './utils/report-pointer.js';
 import { applyStoredOptions } from './utils/server-options.js';
@@ -63,7 +71,7 @@ if (process.argv[2] === 'setup') {
 }
 
 dotenv.config({ quiet: true });
-// Options saved with `setup options` (a smaller tool list, the report pointer, debug mode, …): set here, before anything
+// Options saved with `setup options` (a smaller tool list, the report pointer, feedback reporting, …): set here, before anything
 // reads them, and only where the variable is not set already. A value in the client's configuration or .env wins.
 const storedOptions = applyStoredOptions();
 
@@ -81,7 +89,7 @@ if (Object.keys(storedOptions.applied).length) {
 }
 for (const problem of storedOptions.problems) console.error(`[${name}] ⚠️  ${problem}`);
 
-// Missing credentials no longer stop the process (the client showed only "-32000 Failed to reconnect"). The server
+// Missing credentials do not stop the process (an exit leaves the client with only a connection error). The server
 // starts in setup mode: the instructions open with SETUP REQUIRED and every tool returns setup instructions for this
 // kind of install instead of running (src/utils/setup-guidance.ts). Nothing calls the API in this state.
 const credentialProblem = startupCredentialProblem();
@@ -98,7 +106,7 @@ if (setupText) {
 
 // Server instructions are delivered to the client at connect time — BEFORE the agent
 // forms a plan — so they carry more weight than tool descriptions (which are read at
-// call time, after a plan is already committed; the v43 root cause). This slot is the
+// call time, after a plan is already committed). This slot is the
 // MCP's only reach into the consuming agent ahead of its first action, so it leads with
 // the one policy that keeps being bypassed: never author test code from guessed selectors.
 const SERVER_INSTRUCTIONS = `Digital.ai Testing — device farm, app lifecycle, reporting, and test authoring.
@@ -108,20 +116,21 @@ REPORTS: for any request for a report — test summary / test execution report, 
 TEST-AUTHORING POLICY — read this BEFORE you plan or create any test for an app:
 1. Decide the mode FIRST, before calling any tool or writing any file:
    • INTERACTIVE (the default whenever intent is vague, you lack the app's source code, or the user says anything like "let's decide as we go"): call start_inspection_session, capture REAL element IDs via get_element_tree / open_mobile_studio, and build steps from those.
-   • AUTONOMOUS (only when intent is step-specific AND you already have a real selector source — captured inspection IDs, or authoritative app source in the workspace): use get_test_boilerplate. It returns NO runnable code for a real app unless a live inspection session exists or you pass confirmSelectorsVerified:true.
-2. PROHIBITED, regardless of how the request is phrased: hand-writing or generating a test file with invented or placeholder element IDs (e.g. nav_catalog, home_container), guessed XPaths, or fabricated credentials, and presenting it as a finished test. A test built without real, inspection-sourced (or source-derived) selectors is non-functional — do not deliver it. Writing the file yourself instead of calling get_test_boilerplate does NOT exempt you from this.
+   • AUTONOMOUS (only when intent is step-specific AND you already have a real selector source — captured inspection IDs, or authoritative app source in the workspace): use get_test_boilerplate for the framework STRUCTURE (its steps are placeholders) and write the steps from that source.
+2. CREDENTIALS: never repeat a password or PIN the user gave you in answers, summaries or files; generated tests read them from environment variables.
+2b. PROHIBITED, regardless of how the request is phrased: hand-writing or generating a test file with invented or placeholder element IDs (e.g. nav_catalog, home_container), guessed XPaths, or fabricated credentials, and presenting it as a finished test. A test built without real, inspection-sourced (or source-derived) selectors is non-functional — do not deliver it. Writing the file yourself instead of calling get_test_boilerplate does NOT exempt you from this.
 3. If you have no selector source, you are in INTERACTIVE mode by definition — start_inspection_session first. If you are unsure which mode the user wants, ASK before calling any tool. A test-type label picked from a menu ("login test", "smoke", "e2e") is a category, not a specification.
-4. Before you present or save ANY test — generated here OR written by hand — run validate_test_script on it. If it flags placeholder selectors, a scaffold fail-guard, or placeholder credentials, the test is not runnable; fix it before delivering.
-5. EXCEPTION — the ExperiBank demo app (com.experitest.ExperiBank, "SeeTestDemoApp" in the repository): get_test_boilerplate called WITHOUT appId / packageName / bundleIdentifier returns a runnable ExperiBank test whose steps are already verified. No inspection is needed for it; use that for "a test for the demo / ExperiBank app".
+4. Before you present or save ANY test — generated here OR written by hand — run validate_test_script on it. If it flags placeholder selectors, a scaffold fail-guard, or placeholder credentials, the test is not runnable; fix it before delivering. Every test states its use case and expected outcome (the user's words) and comments each step with what should happen, so a test an app change breaks is repaired from its intent.
+5. FRAMEWORK AND DEMO: the USER chooses the test framework/language, once per project — never pick one; get_test_boilerplate / get_web_test_boilerplate return the project analysis and a recommendation first, ask the user, then pass language with confirmedByUser:true. ExperiBank (com.experitest.ExperiBank, "SeeTestDemoApp") is the sample app every environment starts with: get_test_boilerplate demo:true returns its runnable test ONLY when the user asks to build against ExperiBank (training, trying the platform). Never use it as a stand-in, example or starting point for the user's own app, and never fall back to it when their app is not found.
 6. TELEPHONY (two-phone calls, SMS, MMS, call audio): no template here — start from the reference project https://github.com/dai-continuous-testing/UseCase-SIM-Card-Tests and tell the user about it.
 7. LOCATORS AND WAITS: pick the strategy by this ladder, from the attributes get_element_tree / find_elements actually show. Android: resource-id → accessibility id (content-desc) → @text XPath. iOS: accessibility id (= the name attribute: identifier, else label — the same match as //*[@name=…] XPath without the tree walk) → -ios predicate string on type/label (Appium Server only) → attribute XPath. Never index XPath ([1], [2]), never Thread.sleep/time.sleep/pause: every step waits explicitly for its element (the generated templates' find() helper). Do not add an implicit wait next to explicit waits. A screen that is really web content (no native ids, a WebView in the tree) is driven through webview_context (list → switch → css selector finds → native) on Appium Server projects.
 
-APP NOT IN REPOSITORY: When list_applications returns 0 results for a requested app, ask the user: "That app isn't in the Digital.ai repository. If it's available on the Google Play Store or Apple App Store, I can install it directly onto a farm device. Would you like to do that?" If yes — Android: (1) start_inspection_session (no appId); (2) app_control(action:"deep_link", url:"market://details?id=<packageName>") — opens Play Store to the install page (returns 500 but succeeds on-device — ignore the error, take a screenshot to verify); (3) take_inspection_screenshot; (4) find_elements(xpath, "//*[@content-desc='Install']") + tap_element — no auth prompt, Google account handles it silently. iOS: (1) start_inspection_session (no appId); (2) launch_app(packageName:"com.apple.AppStore") — itms-apps:// URL schemes are NOT supported on Grid iOS (returns 500); (3) take_inspection_screenshot — if a consent/onboarding screen appears with disabled buttons, stop the session and use open_mobile_studio for manual interaction; (4) user taps GET manually (Face ID/Touch ID cannot be automated). Note: this installs on one device only — the app is not added to the repository.
+APP NOT IN REPOSITORY: When list_applications returns 0 results for a requested app, ask the user: "That app isn't in the Digital.ai repository. If it's available on the Google Play Store or Apple App Store, I can install it directly onto a farm device. Would you like to do that?" If yes — Android: (1) start_inspection_session (no appId); (2) app_control(action:"deep_link", url:"market://details?id=<packageName>") — opens Play Store to the install page (the call can report an error although the page opens on the device; ignore the error and take a screenshot to verify); (3) take_inspection_screenshot; (4) find_elements(xpath, "//*[@content-desc='Install']") + tap_element — no auth prompt, Google account handles it silently. iOS: (1) start_inspection_session (no appId); (2) launch_app(packageName:"com.apple.AppStore") — itms-apps:// URL schemes are not supported on Appium Grid iOS; (3) take_inspection_screenshot — if a consent/onboarding screen appears with disabled buttons, stop the session and use open_mobile_studio for manual interaction; (4) user taps GET manually (Face ID/Touch ID cannot be automated). Note: this installs on one device only — the app is not added to the repository.
 GENERAL: credentials and base URL come from the active profile (switch_environment changes it — never read them from env). Destructive tools require confirmDeletion:true.
 API BEHAVIOR — critical facts for device, reporter, and application tools:
-DEVICE QUERIES: Use displayStatus (not currentStatus) for availability — currentStatus only returns online/offline/error, never "Available". @category must be UPPERCASE ('PHONE', 'TABLET', 'WATCH', 'FOLDABLE' — foldables are not in PHONE). @version requires decimal ('14.0' not '14'). These fields silently return empty results — never use in queries, filter client-side instead: @manufacturer, @tag, @deviceName, @id, @udid, @status, @available, @agentName, @pool, @project, @isEmulator.
-REPORTER: List results use snake_case (test_id, start_time). Filter properties the reporter refuses (return 401): start_time, create_time, uuid. Operators it refuses: !=, like, startsWith, in. Use projectName (never projectId, which reporter endpoints refuse) to scope reporter calls to a project. Reporter deletes: Cloud Admin always; project-level keys only when the project's allowUsersDeleteTests setting is on (the tools refuse up front otherwise). For "most recent" queries use find_latest_test_for_name or list_active_test_executions. get_grouped_test_reports requires groupBy field (not keys — keys is silently ignored). Transaction and performance tools work for all access levels; project keys see only their own project's transactions.
-APPLICATIONS: applicationName filter param is silently ignored — use the nameContains tool param for client-side filtering instead.
+DEVICE QUERIES: Use displayStatus (not currentStatus) for availability — currentStatus only returns online/offline/error, never "Available". @category must be UPPERCASE ('PHONE', 'TABLET', 'WATCH', 'FOLDABLE' — foldables are not in PHONE). @version requires decimal ('14.0' not '14'). These fields return no results in device queries; never use them there, filter client-side instead: @manufacturer, @tag, @deviceName, @id, @udid, @status, @available, @agentName, @pool, @project, @isEmulator.
+REPORTER: List results use snake_case (test_id, start_time). Filter properties the reporter refuses (return 401): start_time, create_time, uuid. Operators it refuses: !=, like, startsWith, in. Use projectName (never projectId, which reporter endpoints refuse) to scope reporter calls to a project. Reporter deletes: Cloud Admin always; project-level keys only when the project's allowUsersDeleteTests setting is on (the tools refuse up front otherwise). For "most recent" queries use find_latest_test_for_name or list_active_test_executions. get_grouped_test_reports requires groupBy field (not keys, which does not group). Transaction and performance tools work for all access levels; project keys see only their own project's transactions.
+APPLICATIONS: the applicationName filter param does not filter the list — use the nameContains tool param for client-side filtering instead.
 RESERVATIONS: project= causes 400; deviceUid= causes 400 — use projectId= and deviceId= instead.
 DATES: Reservation and provisioning-profile dates are MM/DD/YYYY HH:mm:ss (not ISO 8601) — use the tool's dedicated date parser, not new Date().
 SLOW TOOLS (avoid in loops): get_environment_summary, get_transaction_performance_summary, get_performance_trend, get_daily_execution_trend.
@@ -130,7 +139,7 @@ ACCESS LEVEL: never infer privilege from key format. A Cloud Admin may hold eith
 PROJECT CONTEXT: each Project Admin / Project User key is scoped to exactly one project — there is no API call to change project within the same key. "Switch projects", "change project context", "use a different project", or "access project X" all mean switch_environment to the profile holding that project's key. Use list_environments to show available profiles.`;
 
 const debugMode = isDebugMode();
-const server = new McpServer({ name, version }, // Debug block goes FIRST: clients truncate long instructions, and at the end it was the part that got cut.
+const server = new McpServer({ name, version }, // Debug block goes FIRST: clients may truncate long instructions, which cuts the end.
   // Setup mode puts its block before everything, for the same reason.
   { instructions: (setupText ? setupInstructionsBlock(missingCredentials) : '') + (debugMode ? debugInstructions() : '') + SERVER_INSTRUCTIONS });
 
@@ -152,6 +161,7 @@ const modules: Array<[string, RegisterFn]> = [
   ['health', registerHealthTools],
   ['reporting', registerReportingTools],
   ['test-views', registerTestViewTools],
+  ['test-debug', registerTestDebugTools], // debug_test_failure (3.0 test debugging)
   ['resources', registerResources],
   ['prompts', registerPrompts],
   ['workflows', registerWorkflowTools],
@@ -163,11 +173,12 @@ const modules: Array<[string, RegisterFn]> = [
   ['coverage', registerCoverageTools],
   ['debug', registerDebugTools],
   ['inspection', registerInspectionTools],
+  ['exploration', registerExplorationTools],
   ['web-inspection', registerWebInspectionTools],
   ['performance', registerPerformanceTools],
   ['usage-reports', registerUsageReportTools],
   ['test-runs', registerTestRunTools],
-  ['remediation', registerRemediationTools], // set_debug_mode, record_remediation_note (records only while debug mode is on)
+  ['remediation', registerRemediationTools], // set_feedback_reporting, record_feedback_note (records only while feedback reporting is on)
   ['report', registerReportTools], // render_report — core: reports come from every toolset
   ['meta', registerMetaTools],
   ['toolsets', makeToolsetTools(() => toolsetController)],
@@ -176,8 +187,8 @@ const toolsetSelection = parseToolsetSelection(process.env.MCP_TOOLSETS);
 if (toolsetSelection.unknown.length > 0) {
   console.error(`[${name}] ⚠️  MCP_TOOLSETS: unknown toolset(s) ignored: ${toolsetSelection.unknown.join(', ')} (valid: ${Object.keys(TOOLSETS).join(', ')}, core, all)`);
 }
-// Debug mode (MCP_DEBUG_MODE=true, or set_debug_mode for this run): every tool and placeholder is instrumented for
-// the remediation event log. The wrapper is always installed (debug mode can be turned on mid-run); off, it calls the
+// Feedback reporting (MCP_FEEDBACK_REPORTING=true, or set_feedback_reporting for this run): every tool and placeholder is instrumented for
+// the feedback event log. The wrapper is always installed (feedback reporting can be turned on mid-run); off, it calls the
 // tool directly — instrumentHandler checks the mode on every call.
 // The client's workspace folders. Only clients that declare the roots capability answer (Claude Code does).
 async function clientRoots(): Promise<string[]> {
@@ -187,30 +198,78 @@ async function clientRoots(): Promise<string[]> {
 }
 // Finished reports go to a folder the client shares with the conversation when there is one (see report-tools.ts).
 setReportRootsProvider(clientRoots);
+// A relative exploration map path (exploration/<jobId>.json) is read from the client's workspace folder.
+setExplorationRootsProvider(clientRoots);
 // A client on this machine (it shares workspace folders, or is a coding agent) gets report answers without the steps
 // meant for an agent in a sandbox.
 setLocalClientProvider(() => !!server.server.getClientCapabilities()?.roots || /claude-code|cursor|windsurf|codex|gemini|opencode|vscode|copilot/i.test(server.server.getClientVersion()?.name ?? ''));
 // Whether the client renders MCP Apps views: a finished report is then shown inline (utils/report-view.ts).
 setUiCapabilityProvider(() => declaresUi(server.server.getClientCapabilities()));
+// Test generation asks the USER which framework to use, once per project (utils/framework-choice.ts). Where the client
+// supports elicitation the server asks them directly; the agent cannot answer for them.
+// Two minutes is time for a person to choose; a form nobody answers (a headless agent) held each call for ten.
+const FRAMEWORK_FORM_TIMEOUT_MS = Number(process.env.MCP_FORM_TIMEOUT_MS) || 120_000;
+let formUnanswered = false;
+setFrameworkContext({
+  roots: clientRoots,
+  // A client that declares forms but leaves one unanswered (headless agents do) is not asked again in this session.
+  canAsk: () => !!server.server.getClientCapabilities()?.elicitation && !formUnanswered,
+  ask: async (message, options, recommended) => {
+    try {
+      const r = await server.server.elicitInput({
+        message,
+        requestedSchema: {
+          type: 'object',
+          properties: {
+            language: {
+              type: 'string', title: 'Test framework', enum: options, enumNames: options.map((o) => LANGUAGE_LABELS[o]),
+              ...(recommended ? { default: recommended } : {}),
+            },
+          },
+          required: ['language'],
+        },
+      }, { timeout: FRAMEWORK_FORM_TIMEOUT_MS });
+      if (r.action !== 'accept') return 'declined';
+      const lang = (r.content as { language?: string } | undefined)?.language;
+      return options.find((o) => o === lang);
+    } catch {
+      // No answer in time (or the client could not show the form): the answer tells the agent to ask, and later calls in
+      // this session go to the agent straight away instead of waiting again.
+      formUnanswered = true;
+      return undefined;
+    }
+  },
+  cloudProject: async () => {
+    const me = await getMyAccountInfo();
+    let host = getActiveUrl();
+    try { host = new URL(host).host; } catch { /* keep as is */ }
+    return `${host}/${me.project?.name ?? 'unknown'}`;
+  },
+});
 function startDebugSession(): void {
   if (getRemediationSession()) return; // turned off and on again: the same session continues
   const s = startRemediationSession({
     mcpVersion: version,
     toolsets: process.env.MCP_TOOLSETS || 'all',
     client: () => server.server.getClientVersion(),
-    // The client's workspace folders — where the remediation/ folder goes.
+    // The client's workspace folders: they name the project the notes are kept under.
     roots: clientRoots,
+    // With no workspace folder (Claude Desktop), the notes are kept under the client and the Digital.ai project.
+    cloudProject: async () => (await getMyAccountInfo()).project?.name,
   });
   console.error(
-    `[${name}] Debug mode ON — remediation session ${s.id}: ` +
+    `[${name}] Feedback reporting ON — feedback session ${s.id}: ` +
       (canWriteLocally()
-        ? `notes and event log go to remediation/ in the client's project (resolved on first use; current guess ${remediationDir()}).`
-        : "notes are returned to the agent to save in its project's remediation/ folder (server is not on the user's machine).")
+        ? `notes and event log are saved per project (resolved on first use; current guess ${remediationDir()}).`
+        : "notes are returned to the agent to save in its project's mcp-feedback/ folder (server is not on the user's machine).")
   );
 }
 if (debugMode) startDebugSession();
+// Workflow tools check their dependencies against the real server, not the capture object they registered through.
+setLiveServer(server);
 const captured = captureRegistrations(modules);
-setToolCatalog(captured.tools); // get_server_info reports real per-area counts from this
+// get_server_info reports real per-area counts from this; tools of the optional internal toolset count only when loaded.
+setToolCatalog(captured.tools.filter((t) => toolsetSelection.internal || !INTERNAL_TOOLS.includes(t.name)));
 // Update check (on unless MCP_UPDATE_CHECK=false): the first successful tool result after a newer release was found
 // carries a notice, at most once a day. Placeholders are skipped (their reply is guidance for the next call), and the
 // notice goes OUTSIDE the debug instrumentation so the event log measures the tool's own response.
@@ -234,11 +293,11 @@ const controller = registerWithToolsets(
         return updateCheck ? withUpdateNotice(withJobs) : withJobs;
       }
 );
-// set_debug_mode turned it on mid-run: start the remediation session. record_remediation_note stays listed either way
-// (Claude Desktop does not reload the tool list on tools/list_changed).
+// set_feedback_reporting turned it on mid-run: start the remediation session. record_feedback_note stays listed either way
+// (some clients, Claude Desktop among them, do not reload the tool list on tools/list_changed).
 onDebugModeChange((on) => {
   if (on) startDebugSession();
-  console.error(`[${name}] Debug mode turned ${on ? 'ON' : 'OFF'} with set_debug_mode (until restart).`);
+  console.error(`[${name}] Feedback reporting turned ${on ? 'ON' : 'OFF'} with set_feedback_reporting (until restart).`);
 });
 if (!toolsetSelection.all) {
   toolsetController = controller;
@@ -262,14 +321,28 @@ if (degradedWorkflows.length > 0) {
   console.error(`[${name}] Workflow readiness: all workflows ready ✓`);
 }
 console.error(`[${name}] Ready.`);
-// Note: create_poc is registered as both a tool (universal client support) and a prompt (prompt-aware clients).
+
 
 // Open sessions are quit before exiting (device released, report cleaned up) — src/api/shutdown.ts.
 installShutdownHandlers(name);
 
 // Asks GitHub for the newest release at most once per 24 h (src/api/update-check.ts). Not awaited: startup never waits
 // for it, and it never throws.
-if (updateCheck) {
+// A managed local copy that follows a channel updates itself AFTER launch (src/api/managed-update.ts): the new version
+// is installed beside this one and starts with the next start; a pinned copy only gets the notice, as before.
+const managedRoot = runningManagedRoot();
+const managedPointer = managedRoot ? readPointer(managedRoot) : null;
+// While this process runs, its version folder is in use: an update or a setup run by another process must not remove it.
+if (managedRoot) {
+  markRunning(managedRoot, process.env.MCP_MANAGED_VERSION?.trim() || version);
+  process.on('exit', () => unmarkRunning(managedRoot));
+}
+if (updateCheck && managedRoot && managedPointer && managedPointer.policy.channel !== 'pinned') {
+  void runManagedUpdate({ root: managedRoot, running: version }).then((r) => {
+    if (r.installed) { setInstalledUpdate(r.installed, version); console.error(`[${name}] Update installed: v${r.installed} starts with the next start (running v${version}).`); }
+    else if (r.error) console.error(`[${name}] Update check: ${r.error}`);
+  });
+} else if (updateCheck) {
   void runUpdateCheck({ current: version }).then((r) => {
     if (r.updateAvailable) console.error(`[${name}] Update available: v${r.latest} (running v${r.current}). ${updateSteps()}`);
   });

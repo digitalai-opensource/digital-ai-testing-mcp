@@ -1,10 +1,10 @@
 import { apiGet } from './client.js';
 
 // GET /api/v2/test-requests/running — the platform's own list of running test requests (Appium/Selenium sessions,
-// inspection sessions included). It answers 200 for Cloud Admin, Project Admin and Project User. The
-// LIST is scoped to what the caller may see (a project key saw none of another project's sessions) while
-// totalRunningTestRequest counts every running request on the platform — so only the list is reported.
-// Neighbouring /api/v2/test-requests/key returns the caller's access key: never call or expose it.
+// inspection sessions included). Available to Cloud Admin, Project Admin and Project User. The
+// LIST is scoped to what the caller may see while
+// totalRunningTestRequest is not scoped the same way — so only the list is reported.
+// Only the /running list is used here; no other test-requests route is called or exposed.
 
 export interface RunningTestRequest {
   id: number;

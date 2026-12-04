@@ -16,7 +16,7 @@ public class LoginScreen extends BaseScreen {
 
     public DashboardScreen login(String user, String pass) {
         type(username, user);
-        type(password, pass);
+        type(password, pass);  // the report records typed text: use a test-only account
         tap(loginButton);
         return new DashboardScreen(driver);
     }

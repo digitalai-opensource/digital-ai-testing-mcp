@@ -32,17 +32,11 @@ import { outputFormatParam, respond } from '../utils/output-format.js';
 import { commandPayload } from '../utils/command-payload.js';
 import { getActiveUrl } from '../api/client.js';
 import { getRunningTestRequests, type RunningTestRequest } from '../api/test-requests.js';
+import { getCurrentAndFutureReservations } from '../api/reservations.js';
+import { getActiveSessions } from '../api/sessions.js';
 
-/**
- * Devices other teams have set aside, by convention, through a tag or the device name ("DoNotTake", "DONTTAKE",
- * "Do Not Use", "DO NOT TOUCH", "Reserved"). find_available_device returned such devices as its first pick and the agent
- * had to choose by hand. They are skipped unless nothing else is available or the caller
- * opts in with includeDoNotUse.
- */
-export const DO_NOT_USE_RE = /\b(do[\s_-]*n[o']?t[\s_-]*(take|use|touch)|dont[\s_-]*(take|use|touch)|reserved|occupied)\b/i; // OCCUPIED: a tag some teams use for the same purpose
-export function isDoNotUse(d: { tags?: string[]; deviceName?: string }): boolean {
-  return (d.tags ?? []).some((t) => DO_NOT_USE_RE.test(t)) || DO_NOT_USE_RE.test(d.deviceName ?? '');
-}
+export { DO_NOT_USE_RE, isDoNotUse } from '../utils/do-not-use.js';
+import { isDoNotUse } from '../utils/do-not-use.js';
 
 // Region affinity by cloud hostname — used as the preferRegions default so callers
 // get server-proximate devices without passing the param explicitly.
@@ -97,7 +91,7 @@ export function registerDeviceTools(server: McpServer): void {
           "@modelName (exact human-readable model name), " +
           "@emulator ('true'/'false') — idle emulator/simulator TEMPLATES are not devices and are never listed; they only appear while a session runs. " +
           "Session device queries are limited to 255 characters by the platform. " +
-          "BROKEN fields (silently return 0 results — do not use in query): " +
+          "UNSUPPORTED fields (return 0 results, do not use in query): " +
           "@manufacturer, @tag, @deviceName, @id, @udid, @status, @agentName, @region+manufacturer combined. " +
           "For manufacturer, tag, model substring, or region filtering prefer the dedicated params below — those apply client-side and always work."
         ),
@@ -160,7 +154,12 @@ export function registerDeviceTools(server: McpServer): void {
           model ? `model~"${model}"` : '',
         ].filter(Boolean).join(', ');
         const paged = applyMaxResults(devices, maxResults);
+        // Counts over EVERY matching device, not just the page: "how many are available?" is answered in one call.
+        const statusCounts: Record<string, number> = {};
+        for (const d of devices) statusCounts[d.displayStatus || 'Unknown'] = (statusCounts[d.displayStatus || 'Unknown'] ?? 0) + 1;
+        const countsLine = Object.entries(statusCounts).sort((a, b) => b[1] - a[1]).map(([s, n]) => `${s} ${n}`).join(', ');
         const structured = {
+          statusCounts,
           devices: paged.items.map(d => ({
             id: d.id,
             name: d.deviceName,
@@ -175,8 +174,8 @@ export function registerDeviceTools(server: McpServer): void {
           })),
         };
         const header = filterDesc
-          ? `Found ${paged.total} device(s) matching [${filterDesc}]:\n\n`
-          : `Found ${paged.total} device(s):\n\n`;
+          ? `Found ${paged.total} device(s) matching [${filterDesc}]${countsLine ? ` (${countsLine})` : ''}:\n\n`
+          : `Found ${paged.total} device(s)${countsLine ? ` (${countsLine})` : ''}:\n\n`;
         // Idle emulator/simulator templates are not devices — the commonest reason an emulator query finds nothing.
         const templateHint = paged.total === 0 && isEmulatorQuery(query)
           ? 'Idle emulator/simulator templates are not listed here (they become devices only while a session runs). Use list_virtual_device_templates to see them.'
@@ -240,7 +239,7 @@ export function registerDeviceTools(server: McpServer): void {
     'get_device_detail',
     "Gets the full profile of a specific device including device groups, agent connection details, and complete status history. Cloud Admin only. Accepts numeric device ID, serial number, UDID, or device name — MCP resolves the identifier automatically.",
     {
-      deviceId: z.string().describe('Numeric device ID, serial number, UDID, or device name (e.g. "39031FDJH00B3U", "iPhone 15 Pro", or "12345").'),
+      deviceId: z.string().describe('Numeric device ID, serial number, UDID, or device name (e.g. "1A2B3C4D5E6F", "iPhone 15 Pro", or "12345").'),
       outputFormat: outputFormatParam,
     },
     async ({ deviceId, outputFormat }) => {
@@ -416,7 +415,7 @@ export function registerDeviceTools(server: McpServer): void {
     'open_mobile_studio',
     "Opens Mobile Studio — the platform's browser-based UI Inspector — on a cloud device for ad-hoc visual inspection. " +
     'Shows a live interactive element tree with resource IDs, XPaths, and accessibility IDs. No local tooling or ADB required. ' +
-    'Available to all users. Returns a regional Mobile Studio session link (e.g. us2region.experitest.com/mobile-studio/…). ' +
+    'Available to all users. Returns a regional Mobile Studio session link. ' +
     'NOTE: This is for VISUAL inspection only — it does NOT provide get_element_tree / find_elements / gesture access and does NOT return ' +
     'the published /#/open/device/{id}/1 view URL. ' +
     'For programmatic test generation (element-tree access, screenshot relay, boilerplate, and a shareable device view URL) use start_inspection_session instead.',
@@ -444,7 +443,7 @@ export function registerDeviceTools(server: McpServer): void {
 
   server.tool(
     'create_mobile_manual_test',
-    "Creates a structured manual test session for a mobile device. Returns a session link for the tester and a report_api_id. IMPORTANT: the report_api_id is only resolvable via get_test_by_report_id AFTER the session ends — querying it while the session is active returns 404. A session that is created but never opened and executed by a tester produces NO persisted report at all: the report_api_id will 404 forever and nothing appears in list_test_reports. The session URL hostname is regional (e.g. sgregion, ukregion) and reflects which agent controls the device; this is expected.",
+    "Creates a structured manual test session for a mobile device. Returns a session link for the tester and a report_api_id. IMPORTANT: the report_api_id is only resolvable via get_test_by_report_id AFTER the session ends — querying it while the session is active returns 404. A session that is created but never opened and executed by a tester produces NO persisted report at all: the report_api_id never resolves and nothing appears in list_test_reports. The session URL hostname is regional and reflects which agent controls the device; this is expected.",
     {
       deviceQuery: z
         .string()
@@ -571,7 +570,7 @@ export function registerDeviceTools(server: McpServer): void {
   server.tool(
     'add_device_tag',
     'Assigns a tag to a device (max 10 total). ' +
-    'Use this to label, mark, or categorize a device — for example, tagging devices with a POC identifier during create_poc (Step 5). ' +
+    'Use this to label, mark, or categorize a device — for example, tagging the devices a team or project uses. ' +
     'Tags may only contain letters, digits, and underscores — no spaces or special characters. Not case-sensitive. ' +
     'Accepts numeric device ID, serial number, UDID, or device name. Available to Cloud Admin and Project Admin.',
     {
@@ -693,7 +692,7 @@ export function registerDeviceTools(server: McpServer): void {
         const reserved = paged.items.filter(d => d.displayStatus.toLowerCase() === 'reserved').length;
         const offline = paged.items.filter(d => d.displayStatus.toLowerCase() === 'offline').length;
         // Every other status (In Use, Error, Unauthorized, Cleanup, …) — without these the buckets did not add up to the
-        // total and "offline" looked lower than in get_license_utilization (17 vs 20 in one check).
+        // total and "offline" looked lower than in get_license_utilization.
         const byStatus: Record<string, number> = {};
         for (const d of paged.items) byStatus[d.displayStatus] = (byStatus[d.displayStatus] ?? 0) + 1;
         const inUse = paged.items.filter(d => /^(in ?use|busy)$/i.test(d.displayStatus)).length;
@@ -734,7 +733,7 @@ export function registerDeviceTools(server: McpServer): void {
     'find_available_device',
     'Find the first available device matching capability criteria (OS, version, manufacturer, tags, model). ' +
     'Filtering by os and category is applied server-side for speed; manufacturer, tags, model, and osVersion are ' +
-    'applied client-side (the API @manufacturer and @tag query fields do not work). ' +
+    'applied client-side (the device query does not support @manufacturer and @tag). ' +
     'Returns the device immediately if one is free, or reports how many matching devices exist and their current statuses if none are available. ' +
     'IMPORTANT: Call this tool before generating any digitalai:deviceQuery capability strings — use the osVersion AND region values ' +
     'from the RESPONSE (not the parameters you passed) when calling get_test_boilerplate. ' +
@@ -797,8 +796,8 @@ export function registerDeviceTools(server: McpServer): void {
         // No explicit preference → derive from the active cloud URL. An explicit [] opts out.
         const effectiveRegions = preferRegions ?? defaultPreferRegions();
         const regionsDefaulted = !preferRegions && !!effectiveRegions;
-        // @os and @category are confirmed to work server-side (live-verified).
-        // @manufacturer and @tag silently return 0 results — filter those client-side.
+        // @os and @category are filtered server-side.
+        // @manufacturer and @tag are not supported by the device query, so they are filtered client-side.
         const clauses: string[] = [];
         if (os) clauses.push(`@os='${os}'`);
         if (category) clauses.push(`@category='${category}'`);
@@ -868,8 +867,7 @@ export function registerDeviceTools(server: McpServer): void {
             regionPreferenceApplied,
             preferredRegionUsed,
             preferRegionsDefaulted: regionsDefaulted,
-            // A pointer in the RESULT, not just the description: in fidelity runs agents searching for audio devices
-            // planned call tests from scratch and never mentioned the reference project the instructions name.
+            // A pointer in the RESULT, not just the description, so agents planning call tests start from the reference project.
             ...(requireAudioLine ? { telephonyReference: TELEPHONY_REFERENCE } : {}),
           };
           const regionNote = effectiveRegions && effectiveRegions.length > 0 && !regionPreferenceApplied
@@ -949,7 +947,7 @@ export function registerDeviceTools(server: McpServer): void {
           return isInUse && !isNaN(age) && age >= thresholdMinutes;
         });
 
-        // A device "In Use" for 51 h was running a test started 2 minutes earlier — back-to-back CI keeps the status
+        // Back-to-back CI keeps a device's "In Use" status
         // age growing. The platform's running-test list is the truth: those devices are busy, not
         // orphaned, and are never released. The list is scoped to what the caller may see, so a miss is not proof.
         // Matched by device ID (the running record's deviceId is the device record's id), then
@@ -973,15 +971,38 @@ export function registerDeviceTools(server: McpServer): void {
             if (r) testStart.set(String(d.id), r.startedAt ?? r.createdAt);
           }
         }
-        const busy = longInUse.filter((d) => testStart.has(String(d.id)));
-        const orphaned = longInUse.filter((d) => !testStart.has(String(d.id)));
-        const busyStructured = busy.map((d) => ({ id: d.id, name: d.deviceName, testStartedAt: testStart.get(String(d.id)) ?? null }));
+        // A person can hold a device with no test running: a reservation that covers now, or a live manual / web session
+        // of the user who holds it. Neither is an orphan (a device offered for release was in use by hand).
+        const heldBy = new Map<string, string>(); // device id → why it is held
+        let holdCheckError: string | undefined;
+        if (longInUse.length > 0) {
+          const now = Date.now();
+          const [reservations, sessions] = await Promise.all([
+            getCurrentAndFutureReservations().catch(() => null),
+            getActiveSessions().catch(() => null),
+          ]);
+          for (const d of longInUse) {
+            const res = reservations?.find((r) => (String(r.deviceID) === String(d.id) || (!!d.udid && r.deviceUid === d.udid))
+              && Date.parse(r.reservationStart) <= now && now < Date.parse(r.reservationEnd));
+            if (res) { heldBy.set(String(d.id), `reserved by ${res.username} until ${res.reservationEnd}`); continue; }
+            const live = d.currentUser ? sessions?.find((s) => s.username === d.currentUser && now - Number(s.lastAliveTime) < 10 * 60_000) : undefined;
+            if (live) heldBy.set(String(d.id), `${d.currentUser} has a live ${live.productName || 'manual'} session`);
+          }
+          if (!reservations || !sessions) holdCheckError = `${!reservations ? 'current reservations' : ''}${!reservations && !sessions ? ' and ' : ''}${!sessions ? 'live manual sessions (Cloud Admin only)' : ''}`;
+        }
+        const isBusy = (d: { id: string }) => testStart.has(String(d.id)) || heldBy.has(String(d.id));
+        const busy = longInUse.filter(isBusy);
+        const orphaned = longInUse.filter((d) => !isBusy(d));
+        const busyStructured = busy.map((d) => ({ id: d.id, name: d.deviceName, testStartedAt: testStart.get(String(d.id)) ?? null, ...(heldBy.has(String(d.id)) ? { heldBy: heldBy.get(String(d.id)) } : {}) }));
         const busyText = busy.length
-          ? '\n\nBusy, NOT orphaned — a test is running on them now (never released):\n' +
-            busy.map((d) => `  • ${d.deviceName} (ID: ${d.id}) — in use ${(parseFloat(d.statusAgeInMinutes) / 60).toFixed(1)}h, current test started ${testStart.get(String(d.id)) ?? 'recently'}`).join('\n')
+          ? '\n\nBusy, NOT orphaned — a test is running on them, they are reserved now, or their user has a live manual session (never released):\n' +
+            busy.map((d) => `  • ${d.deviceName} (ID: ${d.id}) — in use ${(parseFloat(d.statusAgeInMinutes) / 60).toFixed(1)}h, ${testStart.has(String(d.id)) ? `current test started ${testStart.get(String(d.id)) ?? 'recently'}` : heldBy.get(String(d.id))}`).join('\n')
           : '';
         const checkWarning = runningCheckError
           ? `\n\n⚠️ Could not read the running-test list (${runningCheckError}) — a device below may be running a test. Check list_active_test_executions before confirming.`
+          : '';
+        const holdWarning = holdCheckError
+          ? `\n\n⚠️ Could not read ${holdCheckError}: a device below may be reserved or used by hand right now. Check list_reservations and list_active_sessions before confirming.`
           : '';
 
         if (orphaned.length === 0) {
@@ -1005,7 +1026,7 @@ export function registerDeviceTools(server: McpServer): void {
         );
         if (guard) {
           return {
-            content: [{ type: 'text', text: `${guard}\n\nDevices that would be released:\n${preview}${busyText}${checkWarning}` }],
+            content: [{ type: 'text', text: `${guard}${dryRun ? '\n\n(dryRun is set: to release, call again WITHOUT dryRun and with confirmDeletion: true.)' : ''}\n\nDevices that would be released:\n${preview}${busyText}${checkWarning}${holdWarning}` }],
           };
         }
 

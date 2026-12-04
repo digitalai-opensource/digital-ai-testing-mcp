@@ -1,6 +1,6 @@
 /**
  * docs/examples.md is what users copy, and agents learn from it too. These checks stop it from teaching a misuse the
- * MCP was fixed to prevent — two such examples were found on 2026-10-09 ("Speed Index target is 2 seconds", and
+ * MCP was fixed to prevent — two such examples were found ("Speed Index target is 2 seconds", and
  * "full report for test ID … including step detail").
  */
 import { describe, it } from 'vitest';
@@ -14,7 +14,7 @@ import { registerPrompts } from '../src/tools/prompt-tools.js';
 const lines = readFileSync(join(__dirname, '..', 'docs', 'examples.md'), 'utf8').split(/\r?\n/);
 
 describe('docs/examples.md', () => {
-  it('never frames Speed Index as a duration (it is a composite score — the v42 misreading)', () => {
+  it('never frames Speed Index as a duration', () => {
     const bad = lines.filter((l) => /speed\s*index/i.test(l) && /\b\d+(\.\d+)?\s*(ms|milliseconds|s|sec|seconds?)\b/i.test(l) && !/not a duration|composite/i.test(l));
     assert.deepEqual(bad, []);
   });

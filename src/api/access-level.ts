@@ -33,13 +33,14 @@ import {
   type AccessLevel,
 } from '../utils/access-level.js';
 
-const PROBE_TIMEOUT_MS = parseProbeTimeout(process.env.ACCESS_PROBE_TIMEOUT_MS);
+// Read per call: a value stored with setup options is put into the environment after this module loads.
+const probeTimeoutMs = () => parseProbeTimeout(process.env.ACCESS_PROBE_TIMEOUT_MS);
 
 async function probeStatus(url: string, key: string, path: string): Promise<{ status: number; data: unknown } | undefined> {
   try {
     const res = await axios.get(url.replace(/\/$/, '') + path, {
       headers: authHeadersFor(key),
-      timeout: PROBE_TIMEOUT_MS,
+      timeout: probeTimeoutMs(),
       validateStatus: () => true,
     });
     return { status: res.status, data: res.data };
@@ -165,8 +166,8 @@ export async function resolveProfileAccess(profileName: string): Promise<AccessI
  * Gate for reporter DELETES. Cloud Admin (and an undeterminable level) always proceeds.
  *
  * Project-level roles are refused up front ONLY when the project the delete will actually hit has a
- * readable `allowUsersDeleteTests === false`: with it false, Cloud Admin deletes fine
- * while ProjectAdmin and User both get 403 "You have no permission to delete tests". A ProjectAdmin key
+ * readable `allowUsersDeleteTests === false`: with it false, Cloud Admin deleted fine
+ * while ProjectAdmin and User both got 403 "You have no permission to delete tests". A ProjectAdmin key
  * can read its own project's flag via GET /reporter/api/projects; a User key sees an empty list.
  *
  * Which project is "the one the delete will hit":
@@ -211,7 +212,7 @@ export async function checkDeleteAllowed(projectName?: string): Promise<string |
 /**
  * True unless the platform has already refused server-side sort for the ACTIVE credential. Sort is
  * attempted for every role and falls back automatically (see listTests) — role is deliberately NOT
- * consulted, because which roles may sort is a platform behavior that has changed before.
+ * consulted, because the platform decides which roles may sort.
  */
 export function serverSortAvailable(): boolean {
   return !isServerSortRefused(getActiveUrl(), getActiveAccessKey());

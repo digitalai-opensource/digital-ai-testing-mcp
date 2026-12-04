@@ -42,7 +42,7 @@ describe('classifyShellCommand', () => {
     assert.match(classifyShellCommand('reboot').reason, /not on the read-only list/);
   });
 
-  it('refuses logcat and a bare dumpsys with the better route (both failed live 2026-11-12)', () => {
+  it('refuses logcat and a bare dumpsys with the better route', () => {
     assert.match(shellCommandProblem('logcat -d -t 3') ?? '', /get_device_log/);
     assert.match(shellCommandProblem('dumpsys') ?? '', /name one/);
     assert.equal(shellCommandProblem('dumpsys battery'), null);

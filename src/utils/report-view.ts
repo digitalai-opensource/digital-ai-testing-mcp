@@ -4,7 +4,7 @@
  *
  * Why: the agent of Claude Desktop works in a cloud sandbox. A file this server saves on the user's machine reaches the
  * chat only when the agent copies it out of a folder added to the conversation, or writes the whole HTML out again
- * (~1 min, ~6,000 output tokens for 20 KB). Every earlier route depended on the agent following text. A view is rendered
+ * (slow, and paid for in output tokens). A view is rendered
  * by the client itself: the report tools name a ui:// resource, the client loads it in a sandboxed frame and passes the
  * tool result to it.
  *
@@ -237,26 +237,26 @@ export function noteViewRead(): void { reads++; lastReadAt = Date.now(); }
 
 /**
  * The client shows reports inline: it declared MCP Apps. Claude Desktop renders the view in a task with tools loaded on
- * demand (report drawn, tabs, Full screen, Download dialog).
- * A first version also required that the client had already fetched the view, so that a declaration alone could not claim a view
- * that is not there. But Desktop fetches the view only when the first result arrives, so the first report after every
- * server start took the old route although the view was drawn: with a report folder the agent gave the path and an
- * "add the folder" tip, and without one it wrote the whole file out again (1 min 24 s) under a report already on screen.
- * The first report of a session is the usual case, so the declaration decides; the answer keeps one line for a user who
- * says they see nothing.
+ * demand. The declaration alone decides: a client may fetch the view only when the first result arrives, so also
+ * requiring an earlier fetch would send the first report of each session down the text route although the view is
+ * drawn. The answer keeps one line for a user who says they see nothing.
  */
 export function viewActive(): boolean {
   try { return reportViewHtml() != null && uiCapability(); } catch { return false; }
 }
 
-/** One line for get_server_info / check_connectivity. */
+/**
+ * One line for get_server_info / check_connectivity. A client may keep the view it fetched earlier (Claude Desktop
+ * draws reports from a cached view), so a read count of 0 does not mean the view is missing: it is named only when
+ * this server has served the view, and nothing is ever called "not loaded".
+ */
 export function reportViewStatusLine(): string {
   const why = reportViewUnavailable();
   if (why) return `Inline report view: off (${why})`;
   let declared = false;
   try { declared = uiCapability(); } catch { /* not connected yet */ }
-  const fetched = reads ? `view loaded ${reads} time${reads === 1 ? '' : 's'}, last ${Math.round((Date.now() - lastReadAt) / 1000)} s ago` : 'view not loaded yet';
-  return `Inline report view: ${declared ? 'this client supports MCP Apps' : 'this client did not declare MCP Apps support'}; ${fetched}`;
+  const fetched = reads ? `; view fetched ${reads} time${reads === 1 ? '' : 's'} by this server, last ${Math.round((Date.now() - lastReadAt) / 1000)} s ago` : '';
+  return `Inline report view: ${declared ? 'this client supports MCP Apps (reports are shown inline)' : 'this client did not declare MCP Apps support'}${fetched}`;
 }
 
 export function resetReportViewForTests(): void { reads = 0; lastReadAt = 0; uiCapability = () => false; }

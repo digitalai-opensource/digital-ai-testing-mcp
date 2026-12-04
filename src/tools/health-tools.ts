@@ -100,7 +100,7 @@ export function registerHealthTools(server: McpServer): void {
 
         const iosDevices = devices.filter((d) => d.deviceOs === 'iOS');
         // displayStatus, NOT currentStatus — the latter only holds online/offline/error,
-        // which made this tool report available: 0 / ready: false permanently (v36 bug).
+        // so counting on it would never find an available device.
         const available = iosDevices.filter(
           (d) => d.displayStatus.toLowerCase() === 'available'
         );
@@ -248,7 +248,7 @@ export function registerHealthTools(server: McpServer): void {
   server.tool(
     'list_active_sessions',
     'List currently active browser/Selenium test sessions on the platform. Shows session owner, agent, product, and project. ' +
-    'This is the authoritative source for active sessions — unlike list_active_test_executions which uses a heuristic (null duration), ' +
+    'This is the authoritative source for active sessions — unlike list_active_test_executions, which lists running test executions, ' +
     'this queries the actual session registry. Cloud Admin only.',
     {
       username: z.string().optional().describe('Filter by session owner (client-side, partial match).'),
@@ -401,8 +401,8 @@ export function registerHealthTools(server: McpServer): void {
         // Device utilization
         const inUse     = devices.filter(d => d.displayStatus.toLowerCase() === 'in use' || d.displayStatus.toLowerCase() === 'reserved').length;
         const available = devices.filter(d => d.displayStatus.toLowerCase() === 'available').length;
-        // Offline only, as in get_device_health_summary: this bucket used to hold Error devices too (31 against 26 in the
-        // same minute) and left an Unauthorized device in no bucket, so the three did not add up to the total.
+        // Offline only, as in get_device_health_summary; every other status is counted under `other`,
+        // so the buckets add up to the total.
         const offline   = devices.filter(d => d.displayStatus.toLowerCase() === 'offline').length;
         const byOtherStatus: Record<string, number> = {};
         for (const d of devices) {

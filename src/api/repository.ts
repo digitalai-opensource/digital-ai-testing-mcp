@@ -6,8 +6,8 @@ import { apiGet, apiDelete, apiPostForm, apiDownload, getActiveUrl, getActiveAcc
 import type { ApiResponse, RepositoryFile, RepositoryFileFilters } from '../types/digital-ai.js';
 
 /**
- * GET /api/v1/files ignores uniqueName / projectName / projectId (a made-up value of each
- * still returns every file), so every filter is applied here. Both name matches are exact, case-insensitive.
+ * GET /api/v1/files does not filter by uniqueName / projectName / projectId, so every filter is applied here.
+ * Both name matches are exact, case-insensitive.
  */
 export function filterRepositoryFiles(files: RepositoryFile[], filters: { projectName?: string; uniqueName?: string }): RepositoryFile[] {
   const eq = (a: string | null | undefined, b: string) => (a ?? '').toLowerCase() === b.toLowerCase();
@@ -19,7 +19,7 @@ export function filterRepositoryFiles(files: RepositoryFile[], filters: { projec
 
 /**
  * Short-lived cache of the full list. The platform ignores every filter, so each list_repository_files call fetched the
- * whole repository (often hundreds of files) — an agent filtering the same repository several times in a row paid
+ * whole repository — an agent filtering the same repository several times in a row paid
  * for it each time. Keyed by credential (a profile switch never sees another key's files). Cleared by this MCP's own
  * upload / update / delete. Files created elsewhere (another user, a generated upload command, a HAR/log/audio capture)
  * can be up to REPOSITORY_CACHE_TTL_MS old — which is why a uniqueName lookup that misses always re-fetches once, and

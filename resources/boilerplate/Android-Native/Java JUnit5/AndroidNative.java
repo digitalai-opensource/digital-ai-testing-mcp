@@ -24,10 +24,11 @@ public class LocalAndroidTest {
         dc.setCapability("digitalai:testName", "[Enter Test Name here]");
         dc.setCapability("digitalai:accessKey", accessKey);
         dc.setCapability("digitalai:deviceQuery", "@os='android' and @category='[Enter PHONE/TABLET here]'");
-        dc.setCapability(MobileCapabilityType.APP, "cloud:com.experitest.ExperiBank/.LoginActivity");
-        dc.setCapability(AndroidMobileCapabilityType.APP_PACKAGE, "com.experitest.ExperiBank");
-        dc.setCapability(AndroidMobileCapabilityType.APP_ACTIVITY, ".LoginActivity");
+        dc.setCapability(MobileCapabilityType.APP, "[APP_CLOUD_REF]");
+        dc.setCapability(AndroidMobileCapabilityType.APP_PACKAGE, "[APP_PACKAGE]");
+        dc.setCapability(AndroidMobileCapabilityType.APP_ACTIVITY, "[APP_ACTIVITY]");
         dc.setCapability("autoDismissAlerts", true);
+        // Grants every permission the app declares at install; remove it to test the permission prompts themselves.
         dc.setCapability("autoGrantPermissions", true);
         // System-level overlays (charging dialog, USB prompt) are outside the app hierarchy and are
         // NOT caught by autoDismissAlerts. If they block tests, call after driver init:
@@ -35,7 +36,7 @@ public class LocalAndroidTest {
         //   _args.put("command", "am");
         //   _args.put("args", java.util.Arrays.asList("broadcast","-a","android.intent.action.CLOSE_SYSTEM_DIALOGS"));
         //   driver.executeScript("mobile: shell", _args);
-        // "Detected dialect: OSS" at startup is expected — the platform uses the legacy JSON Wire Protocol.
+        // "Detected dialect: OSS" at startup is expected on Appium Grid (JSON Wire Protocol); an Appium Server project reports W3C.
         driver = new AndroidDriver<>(new URL("[Enter Instance here]/wd/hub"), dc);
     }
 
@@ -46,19 +47,21 @@ public class LocalAndroidTest {
     }
 
     @Test
-    public void quickStartAndroidNativeDemo() {
+    public void [TEST_METHOD]() {
         // [BEGIN_DEMO_STEPS]
+        // Use case: log in to the ExperiBank sample app and send a payment to Switzerland.
+        // Expected outcome: the payment is confirmed and the app is back on its home screen.
         driver.rotate(ScreenOrientation.PORTRAIT);
-        find(By.id("com.experitest.ExperiBank:id/usernameTextField")).sendKeys("company");
-        find(By.id("com.experitest.ExperiBank:id/passwordTextField")).sendKeys("company");
-        find(By.id("com.experitest.ExperiBank:id/loginButton")).click();
-        find(By.id("com.experitest.ExperiBank:id/makePaymentButton")).click();
-        find(By.id("com.experitest.ExperiBank:id/phoneTextField")).sendKeys("0501234567");
-        find(By.id("com.experitest.ExperiBank:id/nameTextField")).sendKeys("John Snow");
-        find(By.id("com.experitest.ExperiBank:id/amountTextField")).sendKeys("50");
-        find(By.id("com.experitest.ExperiBank:id/countryTextField")).sendKeys("'Switzerland'");
-        find(By.id("com.experitest.ExperiBank:id/sendPaymentButton")).click();
-        find(By.id("android:id/button1")).click();
+        find(By.id("com.experitest.ExperiBank:id/usernameTextField")).sendKeys("company");  // Enter the user name -> expect: the field holds it
+        find(By.id("com.experitest.ExperiBank:id/passwordTextField")).sendKeys("company");  // Enter the password (the report records typed text: use a test-only account) -> expect: the field holds it
+        find(By.id("com.experitest.ExperiBank:id/loginButton")).click();  // Log in -> expect: the home screen with Make Payment
+        find(By.id("com.experitest.ExperiBank:id/makePaymentButton")).click();  // Open Make Payment -> expect: the payment form
+        find(By.id("com.experitest.ExperiBank:id/phoneTextField")).sendKeys("0501234567");  // Enter the phone number -> expect: the field holds it
+        find(By.id("com.experitest.ExperiBank:id/nameTextField")).sendKeys("John Snow");  // Enter the payee name -> expect: the field holds it
+        find(By.id("com.experitest.ExperiBank:id/amountTextField")).sendKeys("50");  // Enter the amount -> expect: the field holds it
+        find(By.id("com.experitest.ExperiBank:id/countryTextField")).sendKeys("'Switzerland'");  // Enter the country -> expect: the field holds it
+        find(By.id("com.experitest.ExperiBank:id/sendPaymentButton")).click();  // Send the payment -> expect: a confirmation dialog
+        find(By.id("android:id/button1")).click();  // Confirm the payment -> expect: back on the home screen
         // [END_DEMO_STEPS]
     }
 

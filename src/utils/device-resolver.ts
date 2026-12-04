@@ -17,7 +17,7 @@ export interface ResolvedDevice {
  *
  * Accepts any of:
  *   - numeric ID string (e.g. "12345")      → used as-is, no lookup
- *   - serial number / UDID (e.g. "39031FDJH00B3U") → searched via @serialNumber query
+ *   - serial number / UDID (e.g. "ABC123DEF456") → searched via @serialNumber query
  *   - device name (partial, case-insensitive) → searched across all devices
  *
  * Throws if no match or ambiguous match is found.

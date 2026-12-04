@@ -98,11 +98,9 @@ export async function setProjectTokens(
 }
 
 // ─── v1 per-setting endpoints ─────────────────────────────────────────────────
-// Every v1 project SETTER reads its value from the QUERY STRING —
+// Every v1 project SETTER reads its value from the QUERY STRING:
 // a JSON body is rejected with 400 "Required <type> parameter '<name>' is not present". The GETTERS wrap the value in a
-// one-key object of STRINGS ({ webCleanupMode: "false" }, { maxQueuedTests: "50" }), not the bare value. Before this
-// fix every update_project_settings / set_telephony_status write 400'd, get_project_settings 404'd on the misspelled
-// web-hook-cleanup path, and the getters returned objects typed as numbers.
+// one-key object of STRINGS ({ webCleanupMode: "false" }, { maxQueuedTests: "50" }), not the bare value.
 
 function settingValue(data: unknown, key: string): string | undefined {
   if (data != null && typeof data === 'object') {
@@ -138,7 +136,7 @@ export async function setWebCleanup(id: number, enable: boolean): Promise<void> 
   }
 }
 
-// Path is webhook-cleanup — the previous web-hook-cleanup 404s.
+// Path is webhook-cleanup (not web-hook-cleanup).
 export async function getWebhookCleanup(id: number): Promise<boolean> {
   try {
     return asBool(await getSetting(id, 'webhook-cleanup', 'webHookCleanupMode'));
@@ -270,7 +268,7 @@ export async function setTelephonyStatus(
   }
 }
 
-/** -1 = unlimited. The parameter/key is maxSeleniumSessions (the old body field "max" was never read). */
+/** -1 = unlimited. The parameter/key is maxSeleniumSessions. */
 export async function getMaxConcurrentBrowserSessions(id: number): Promise<number | null> {
   try {
     return asNum(await getSetting(id, 'max-concurrent-browser', 'maxSeleniumSessions'));

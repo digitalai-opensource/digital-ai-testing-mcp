@@ -30,11 +30,26 @@ describe('failure causes', () => {
     assert.equal(causeText('driver = <x>\ndef test_a(driver): login'), 'driver = <x> def test_a(driver): login', 'no E lines: the text as it is');
   });
 
+  it('Selenium\'s empty "Message: Stacktrace:" lead-in is skipped for the first line that says what failed', () => {
+    const js = 'Message: \nStacktrace:\nNoSuchElementError: no such element: Unable to locate element: {"method":"css selector","selector":"#go"}\n    at Object.throwDecodedError (/app/node_modules/selenium-webdriver/lib/error.js:521:15)';
+    assert.equal(causeText(js), 'NoSuchElementError: no such element: Unable to locate element: {"method":"css selector","selector":"#go"}');
+    assert.doesNotMatch(causeQuote(js), /^Message/);
+    const py = 'selenium.common.exceptions.TimeoutException: Message: \nStacktrace:\n#0 0x55d1c2a4 <unknown>\n#1 0x55d1c2b5 <unknown>';
+    assert.equal(causeText(py), 'selenium.common.exceptions.TimeoutException');
+    assert.equal(causeText('Message: \nStacktrace:\n#0 0x55 <unknown>'), 'error with no message');
+    assert.equal(causeText('Message: Stacktrace: NoSuchElementError: gone'), 'NoSuchElementError: gone');
+  });
+
   it('causes that differ only in a session id, a UUID, a time or a long number are one group', () => {
     const a = 'Could not start appium test. The test request with the provided session id: CLOUD-SID:2026-11-23_15-01-46-a1b2 timed out';
     const b = 'Could not start appium test. The test request with the provided session id: CLOUD-SID:2026-11-23_14-59-45-c3d4 timed out';
     assert.equal(causeGroupKey(a), causeGroupKey(b));
     assert.equal(causeGroupKey('Session 7f9c2b1e-1d2a-4c3b-9e8f-0a1b2c3d4e5f not found'), causeGroupKey('Session 00000000-1111-2222-3333-444444444444 not found'));
+    // A port, a browser build, a driver's prefix and tail: the same failure.
+    assert.equal(causeGroupKey('HttpHostConnectException: Connect to http://10.0.0.7:32313 failed: Connection refused'), causeGroupKey('HttpHostConnectException: Connect to http://10.0.0.7:32276 failed: Connection refused'));
+    assert.equal(causeGroupKey("Unable to locate element: //*[text()='India'] (Chrome 158.0.8127.42)"), causeGroupKey("Unable to locate element: //*[text()='India'] (Chrome 158.0.8127.92)"));
+    assert.equal(causeGroupKey("no such element - Unable to locate element: //*[@data-auto='transfer-funds']"), causeGroupKey("Unable to locate element: //*[@data-auto='transfer-funds'] (Session info: chrome=158.0.8127.42)"));
+    assert.notEqual(causeGroupKey('Connect to http://10.0.0.7:80 failed'), causeGroupKey('Connect to http://10.0.0.8:80 failed'), 'another host is another cause');
     assert.equal(causeGroupKey('Run 20261125211403 failed at 21:14:03'), causeGroupKey('Run 20261124090000 failed at 09:00:00'));
     assert.notEqual(causeGroupKey('Element not found: pay_button'), causeGroupKey('Element not found: login_button'));
     assert.equal(causeGroupKey(null), '(no cause recorded)');

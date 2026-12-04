@@ -6,7 +6,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { runSetupCli, type SetupIO } from '../src/cli/setup.js';
@@ -14,6 +14,7 @@ import { verifyCredential, type CredentialCheck } from '../src/api/access-level.
 import { clearAccessInfoCache } from '../src/utils/access-level.js';
 import { keychainAccount, setKeychainForTests, type Keychain } from '../src/utils/credential-store.js';
 import { startStubApi, accountInfo, reply } from './helpers/offline.js';
+import { resolveAppLogin } from '../src/utils/app-logins.js';
 
 const KEY = 'aut_1_setupCliTestKey';
 const KEY2 = 'aut_1_setupCliSecondKey';
@@ -56,8 +57,8 @@ function scripted(s: Script = {}) {
     err: (t) => void err.push(t),
     ask: async (q) => {
       asked.push(q);
-      // The optional report-folder question of the guided add: skipped unless a test scripts an answer for it.
-      if (answers.length === 0 && /^Report folder/.test(q)) return '';
+      // The optional data-folder question of the guided add: skipped unless a test scripts an answer for it.
+      if (answers.length === 0 && /^Data folder/.test(q)) return '';
       if (answers.length === 0) throw new Error(`unexpected question: ${q}`);
       return answers.shift()!;
     },
@@ -83,13 +84,21 @@ const saved: Record<string, string | undefined> = {};
 // The store sits at its DEFAULT location (APPDATA / XDG_CONFIG_HOME pointed at a temp folder), as for a customer, so
 // keychain accounts are plain profile names. The MCP_CREDENTIAL_STORE_DIR naming has its own test.
 const storeFile = () => join(dir, 'digital-ai-testing', 'profiles.json');
-const readFile = () => JSON.parse(readFileSync(storeFile(), 'utf8'));
+// The creation stamp is checked by its own test; the shape tests compare the rest.
+const unstamp = (o: Record<string, unknown> | undefined) => {
+  if (!o || typeof o !== 'object') return o;
+  for (const e of Object.values(o)) if (e && typeof e === 'object') { delete (e as Record<string, unknown>).createdAt; delete (e as Record<string, unknown>).createdBy; }
+  return o;
+};
+const readFileStamped = () => JSON.parse(readFileSync(storeFile(), 'utf8'));
+const readFile = () => { const d = readFileStamped(); unstamp(d.profiles); unstamp(d.appLogins); return d; };
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'dai-setup-cli-'));
-  for (const k of ['MCP_CREDENTIAL_STORE', 'MCP_CREDENTIAL_STORE_DIR', 'APPDATA', 'XDG_CONFIG_HOME']) saved[k] = process.env[k];
+  for (const k of ['MCP_CREDENTIAL_STORE', 'MCP_CREDENTIAL_STORE_DIR', 'APPDATA', 'XDG_CONFIG_HOME', 'MCP_EXPLORATION_DIR']) saved[k] = process.env[k];
   process.env.MCP_CREDENTIAL_STORE = 'on';
   delete process.env.MCP_CREDENTIAL_STORE_DIR;
+  delete process.env.MCP_EXPLORATION_DIR; // vitest sets it (a setting from before 3.0 that doctor would name)
   process.env.APPDATA = dir;
   process.env.XDG_CONFIG_HOME = dir;
   mkdirSync(dirname(storeFile()), { recursive: true });
@@ -109,6 +118,40 @@ const add = (args: string[], s: Script = {}) => {
   const t = scripted({ stdin: KEY, ...s });
   return runSetupCli(['add', ...args], t.io).then((code) => ({ code, ...t }));
 };
+
+describe('setup cleanup and the creation stamp', () => {
+  const listing = (extra: Record<string, string>) => { Object.assign(kc.entries, extra); kc.list = () => Object.keys(kc.entries); };
+  it('stamps entries setup saves, and a replaced entry keeps its first date', async () => {
+    await add(['team', '--url', URL_A, '--key-stdin']);
+    const first = readFileStamped().profiles.team;
+    expect(first.createdBy).toBe('setup');
+    expect(Date.parse(first.createdAt)).toBeGreaterThan(0);
+    await add(['team', '--url', URL_A, '--key-stdin', '--yes']);
+    expect(readFileStamped().profiles.team.createdAt).toBe(first.createdAt);
+  });
+  it('doctor names keychain entries no profiles file accounts for; cleanup removes them one by one, never a known one', async () => {
+    await add(['team', '--url', URL_A, '--key-stdin']);
+    listing({ 'old-profile': 'x', 'app-login:shop@c:\\gone\\store': 'y' });
+    const doc = scripted();
+    await runSetupCli(['doctor', '--offline'], doc.io);
+    expect(doc.all()).toMatch(/WARNING: 2 OS keychain entries .*"old-profile".*"app-login:shop@c:\\gone\\store".*cleanup/);
+    expect(doc.all().split('\n').find((l) => l.includes('WARNING'))).not.toMatch(/"team"/);
+    const t = scripted({ interactive: true, answers: ['y', 'n'] });
+    expect(await runSetupCli(['cleanup'], t.io)).toBe(0);
+    expect(Object.keys(kc.entries).sort()).toEqual(['app-login:shop@c:\\gone\\store', 'team']);
+    expect(t.all()).toMatch(/1 removed, 1 kept/);
+    expect(t.all()).not.toMatch(/\bx\b|\by\b(?!\])/);
+  });
+  it('says so when the keychain cannot list its entries, and when there is nothing to remove', async () => {
+    const none = scripted();
+    expect(await runSetupCli(['cleanup'], none.io)).not.toBe(0);
+    expect(none.all()).toMatch(/cannot list its entries/);
+    kc.list = () => [];
+    const empty = scripted();
+    expect(await runSetupCli(['cleanup'], empty.io)).toBe(0);
+    expect(empty.all()).toMatch(/No leftover entries/);
+  });
+});
 
 describe('setup add', () => {
   it('saves the key in the OS keychain by default, makes the first profile the default, never prints the key', async () => {
@@ -135,7 +178,7 @@ describe('setup add', () => {
       'Digital.ai Testing URL (e.g. https://yourcompany.experitest.com): ',
       'Access key (input hidden): ',
       'Profile name [mobile-qa]: ',
-      'Report folder (full path; Enter to skip): ',
+      'Data folder (full path; Enter to skip): ',
     ]);
     expect(readFile()).toMatchObject({ default: 'mobile-qa', profiles: { 'mobile-qa': { url: URL_A, keyStore: 'os' } } });
     expect(r.out).toContain('OK — Project User of project "Mobile QA".');
@@ -207,7 +250,7 @@ describe('setup add', () => {
     const r = await add(['second', '--url', URL_A], { interactive: true, secrets: [KEY2], answers: ['n'] });
     expect(r.code).toBe(0);
     expect(r.asked.at(-2)).toBe('Make "second" the profile the server starts on (now "first")? [y/N] ');
-    expect(r.asked.at(-1)).toBe('Report folder (full path; Enter to skip): ');
+    expect(r.asked.at(-1)).toBe('Data folder (full path; Enter to skip): ');
     expect(readFile().default).toBe('first');
     expect(r.all()).toContain('Default:  no — the server still starts on "first"; switch with switch_environment("second")');
     expect((await add(['third', '--url', URL_A, '--key-stdin', '--default'])).code).toBe(0);
@@ -360,51 +403,132 @@ describe('setup list / default / remove / test / path', () => {
   });
 });
 
-describe('setup reports (the report folder)', () => {
-  it('sets, shows and removes the folder; creates it; refuses a relative path; keeps the profiles', async () => {
+describe('the data folder holds reports (a report folder of its own is from before 3.0)', () => {
+  const withReportDir = (folder: string) => writeFileSync(storeFile(), JSON.stringify({ ...readFile(), reportDir: folder }, null, 2));
+
+  it('"setup reports <folder>" no longer sets one: it names the data-folder commands and changes nothing', async () => {
     await add(['admin', '--url', URL_A, '--key-stdin']);
     const folder = join(dir, 'My Reports');
+    const t = scripted();
+    expect(await runSetupCli(['reports', folder], t.io)).toBe(2);
+    expect(t.all()).toContain(`options data-dir "${folder}"`);
+    expect(t.all()).toContain('options reports-in-data-dir on');
+    expect(readFile().reportDir).toBeUndefined();
+    expect(readFile().options).toBeUndefined();
+  });
+
+  it('a report folder from before 3.0 is shown as such, and "setup reports off" still clears it', async () => {
+    await add(['admin', '--url', URL_A, '--key-stdin']);
+    withReportDir(join(dir, 'old-reports'));
     let t = scripted();
-    expect(await runSetupCli(['reports', folder], t.io)).toBe(0);
-    expect(existsSync(folder)).toBe(true);
-    expect(readFile().reportDir).toBe(folder);
-    expect(readFile().profiles.admin).toEqual({ url: URL_A, keyStore: 'os' });
-    expect(t.all()).toContain(`Saved the report folder: ${folder}`);
-    expect(t.all()).toMatch(/instead of the AI writing each one out/);
-    expect(t.all()).toMatch(/Claude Desktop: also add this folder to a conversation/);
-    t = scripted();
     expect(await runSetupCli(['reports'], t.io)).toBe(0);
-    expect(t.out[0]).toBe(`Report folder: ${folder}`);
-    expect(await runSetupCli(['reports', 'relative/dir'], scripted().io)).toBe(2);
-    expect(readFile().reportDir).toBe(folder);
+    expect(t.out[0]).toMatch(/set before 3\.0: .* doctor --migrate/);
     t = scripted();
     expect(await runSetupCli(['reports', 'off'], t.io)).toBe(0);
     expect(readFile().reportDir).toBeUndefined();
-    expect(t.all()).toContain('Removed the report folder');
   });
 
-  it('the guided add offers the folder, asks again after a bad path, and "skip" skips', async () => {
-    const folder = join(dir, 'reports');
+  it('the guided add offers the data folder, asks again after a bad path, and saves it with reports on', async () => {
+    const folder = join(dir, 'dai-data');
     let t = scripted({ interactive: true, answers: [URL_A, 'admin', 'not a path', folder], secrets: [KEY] });
     expect(await runSetupCli([], t.io)).toBe(0);
-    expect(t.asked.filter((q) => q.startsWith('Report folder')).length).toBe(2);
+    expect(t.asked.filter((q) => q.startsWith('Data folder')).length).toBe(2);
     expect(t.all()).toContain('"not a path" is not a full folder path');
-    expect(readFile().reportDir).toBe(folder);
+    expect(readFile().options).toEqual({ MCP_DATA_DIR: folder, MCP_REPORTS_IN_DATA_DIR: 'true' });
+    expect(existsSync(join(folder, 'reports'))).toBe(true);
+    expect(t.all()).toMatch(/instead of the AI writing each one out/);
     // Already set: not asked again.
     t = scripted({ interactive: true, answers: [URL_A, 'qa', 'n'], secrets: [KEY] });
     expect(await runSetupCli([], t.io)).toBe(0);
-    expect(t.asked.some((q) => q.startsWith('Report folder'))).toBe(false);
+    expect(t.asked.some((q) => q.startsWith('Data folder'))).toBe(false);
   });
 
-  it('doctor names the folder, or says it is not set', async () => {
+  it('doctor names the report folder in the data folder, or says it is not set; its own environment is untouched', async () => {
     await add(['admin', '--url', URL_A, '--key-stdin']);
     let t = scripted();
     await runSetupCli(['doctor', '--offline'], t.io);
     expect(t.all()).toMatch(/Report folder: not set/);
-    await runSetupCli(['reports', join(dir, 'r')], scripted().io);
+    await runSetupCli(['options', 'data-dir', join(dir, 'd')], scripted().io);
+    await runSetupCli(['options', 'reports-in-data-dir', 'on'], scripted().io);
     t = scripted();
     await runSetupCli(['doctor', '--offline'], t.io);
-    expect(t.all()).toContain(`Report folder: ${join(dir, 'r')}`);
+    expect(t.all()).toContain(`Report folder: ${join(dir, 'd', 'reports')}`);
+    expect(t.all()).toContain(`Data folder: ${join(dir, 'd')} (MCP_DATA_DIR)`);
+    // The update-check file the server uses with that data folder, not the one in the temp folder.
+    expect(t.all()).toContain(`update check ${join(dir, 'd', 'update-check.json')}`);
+    expect(process.env.MCP_DATA_DIR).toBeUndefined();
+  });
+});
+
+describe('settings from before 3.0: doctor names them, doctor --migrate replaces them', () => {
+  // Cursor counts as installed when its folder exists in the test's empty home.
+  const cursorFile = () => join(dir, 'home', '.cursor', 'mcp.json');
+  const writeCursor = (env: Record<string, string>) => {
+    mkdirSync(dirname(cursorFile()), { recursive: true });
+    writeFileSync(cursorFile(), JSON.stringify({ mcpServers: { 'digital-ai-testing': { command: 'node', args: ['x'], env }, mine: { command: 'x' } } }, null, 2));
+  };
+  const withCursor = (s: Script = {}) => scripted(s);
+  const cursorEnv = () => JSON.parse(readFileSync(cursorFile(), 'utf8')).mcpServers['digital-ai-testing'].env;
+
+  it('nothing from before 3.0: doctor says nothing about it, migrate has nothing to do', async () => {
+    await add(['admin', '--url', URL_A, '--key-stdin']);
+    let t = scripted();
+    await runSetupCli(['doctor', '--offline'], t.io);
+    expect(t.all()).not.toContain('Settings from before 3.0');
+    t = scripted();
+    expect(await runSetupCli(['doctor', '--migrate'], t.io)).toBe(0);
+    expect(t.all()).toContain('nothing to migrate');
+  });
+
+  it('moves values, folders and files; never overwrites; cleans only our entry; asks first', async () => {
+    await add(['admin', '--url', URL_A, '--key-stdin']);
+    const maps = join(dir, 'old-maps');
+    const reports = join(dir, 'old-reports');
+    const data = join(dir, 'data');
+    mkdirSync(maps, { recursive: true });
+    mkdirSync(reports, { recursive: true });
+    writeFileSync(join(maps, 'map-abc123.json'), '{}');
+    writeFileSync(join(reports, 'test-summary-20261201-0930.html'), '<html>');
+    writeFileSync(join(reports, 'notes.html'), 'the user\'s own file');
+    mkdirSync(join(data, 'reports'), { recursive: true });
+    writeFileSync(join(reports, 'usage-summary-20261201-1000.html'), 'old');
+    writeFileSync(join(data, 'reports', 'usage-summary-20261201-1000.html'), 'already there');
+    writeFileSync(storeFile(), JSON.stringify({ ...readFile(), options: { debug: 'true' } }, null, 2));
+    writeCursor({ MCP_EXPLORATION_DIR: maps, MCP_REPORT_DIR: reports, MCP_TOOLSETS: 'core' });
+
+    // doctor names each one
+    let t = withCursor();
+    await runSetupCli(['doctor', '--offline'], t.io);
+    expect(t.all()).toContain('Settings from before 3.0');
+    expect(t.all()).toMatch(/WARNING: MCP_EXPLORATION_DIR = .*old-maps in Cursor/);
+    expect(t.all()).toMatch(/WARNING: MCP_REPORT_DIR = .*old-reports in Cursor/);
+    expect(t.all()).toMatch(/WARNING: option "debug" in the profiles file → feedback-reporting/);
+    expect(t.all()).toContain('doctor --migrate');
+
+    // outside a terminal without --yes: nothing changes
+    t = withCursor();
+    expect(await runSetupCli(['doctor', '--migrate', '--data-dir', data], t.io)).toBe(2);
+    expect(existsSync(join(maps, 'map-abc123.json'))).toBe(true);
+    expect(readFile().options).toEqual({ debug: 'true' });
+
+    t = withCursor();
+    expect(await runSetupCli(['doctor', '--migrate', '--data-dir', data, '--yes'], t.io)).toBe(0);
+    expect(readFile().options).toEqual({ MCP_FEEDBACK_REPORTING: 'true', MCP_DATA_DIR: data, MCP_REPORTS_IN_DATA_DIR: 'true' });
+    expect(existsSync(join(data, 'maps', 'map-abc123.json'))).toBe(true);
+    expect(existsSync(join(maps, 'map-abc123.json'))).toBe(false);
+    expect(existsSync(join(data, 'reports', 'test-summary-20261201-0930.html'))).toBe(true);
+    expect(existsSync(join(reports, 'notes.html'))).toBe(true); // not one of the server's files
+    expect(readFileSync(join(data, 'reports', 'usage-summary-20261201-1000.html'), 'utf8')).toBe('already there');
+    expect(existsSync(join(reports, 'usage-summary-20261201-1000.html'))).toBe(true);
+    expect(t.all()).toMatch(/Left in place: .*usage-summary-20261201-1000\.html \(a file with that name is already there\)/);
+    expect(cursorEnv()).toEqual({ MCP_TOOLSETS: 'core' });
+    expect(existsSync(`${cursorFile()}.digital-ai-testing.bak`)).toBe(true);
+    expect(JSON.parse(readFileSync(cursorFile(), 'utf8')).mcpServers.mine).toEqual({ command: 'x' });
+
+    // done: doctor is quiet about it
+    t = withCursor();
+    await runSetupCli(['doctor', '--offline'], t.io);
+    expect(t.all()).not.toContain('Settings from before 3.0');
   });
 });
 
@@ -413,7 +537,7 @@ describe('setup options (server options, so no client configuration file is edit
     const t = scripted();
     expect(await runSetupCli(['options'], t.io)).toBe(0);
     const text = t.all();
-    for (const name of ['toolsets', 'report-pointer', 'update-check', 'debug', 'idle-timeout']) expect(text).toContain(name);
+    for (const name of ['toolsets', 'report-pointer', 'update-check', 'reports-in-data-dir', 'feedback-reporting', 'idle-timeout']) expect(text).toContain(name);
     expect(text).toMatch(/toolsets\s+\(MCP_TOOLSETS\)\s+not set; the server uses all/);
     expect(text).toMatch(/options <name> <value>/);
     expect(text).toMatch(/options <name> default/);
@@ -440,8 +564,11 @@ describe('setup options (server options, so no client configuration file is edit
     expect(await runSetupCli(['options', 'report-pointer', 'default'], scripted().io)).toBe(0);
     expect(readFile().options).toBeUndefined();
     t = scripted();
-    expect(await runSetupCli(['options', 'debug', 'default'], t.io)).toBe(0);
-    expect(t.all()).toContain('debug was not set. The server uses false.');
+    expect(await runSetupCli(['options', 'debug', 'default'], t.io)).toBe(2);
+    expect(t.all()).toContain('"debug" is the name before 3.0: use feedback-reporting (MCP_FEEDBACK_REPORTING).');
+    t = scripted();
+    expect(await runSetupCli(['options', 'MCP_REPORT_DIR', 'C:\\x'], t.io)).toBe(2);
+    expect(t.all()).toMatch(/MCP_REPORT_DIR is a setting from before 3\.0: use data-dir with reports-in-data-dir on/);
   });
 
   it('refuses a value that cannot be used, an unknown option and a second value, and changes nothing', async () => {
@@ -450,7 +577,7 @@ describe('setup options (server options, so no client configuration file is edit
     expect(t.all()).toMatch(/toolsets: unknown toolset: reports \(valid: devices, apps, reporting,.*core, all\)\. Nothing was changed\./);
     t = scripted();
     expect(await runSetupCli(['options', 'DIGITAL_AI_ACCESS_KEY', 'aut_1_x'], t.io)).toBe(2);
-    expect(t.all()).toMatch(/"DIGITAL_AI_ACCESS_KEY" is not a server option\. Options: toolsets, report-pointer, update-check, debug, idle-timeout\./);
+    expect(t.all()).toMatch(/"DIGITAL_AI_ACCESS_KEY" is not a server option\. Options: toolsets, report-pointer, update-check, data-dir, reports-in-data-dir, feedback-reporting, inspection-maps, framework-choice, idle-timeout, request-timeout, .*, orchestrator-jar-sha256\./);
     expect(t.all()).not.toContain('aut_1_x');
     expect(await runSetupCli(['options', 'idle-timeout', '30'], scripted().io)).toBe(2);
     expect(await runSetupCli(['options', 'debug', 'true', 'false'], scripted().io)).toBe(2);
@@ -531,7 +658,7 @@ describe('setup repair / reset', () => {
     expect(readFileSync(`${storeFile()}.before-repair`, 'utf8')).toBe('{broken');
   });
 
-  it('a file broken after ONE save can be repaired (live 2026-11-18: there was no backup until the second save)', async () => {
+  it('a file broken after ONE save can be repaired', async () => {
     await add(['a', '--url', URL_A, '--key-stdin']);
     writeFileSync(storeFile(), readFileSync(storeFile(), 'utf8') + '{ broken\n');
     const list = scripted();
@@ -628,14 +755,15 @@ describe('setup clients add — importing the profiles of an entry it replaces',
     expect(r.all()).toContain('Restart the AI clients');
   });
 
-  it('an entry that sets MCP_REPORT_DIR: the folder is kept as the report folder for every client', async () => {
+  it('an entry that sets MCP_REPORT_DIR (from before 3.0): named, with the migrate command; no report folder is saved', async () => {
     const folder = join(dir, 'entry-reports');
     await add(['cloud', '--url', URL_A, '--key-stdin']);
     writeEntry({ DIGITAL_AI_BASE_URL: URL_A, DIGITAL_AI_ACCESS_KEY: KEY, MCP_REPORT_DIR: folder });
     const r = await clientsAdd([], { interactive: true, answers: ['y'] });
     expect(r.code).toBe(0);
-    expect(readFile().reportDir).toBe(folder);
-    expect(r.all()).toContain(`sets MCP_REPORT_DIR=${folder}: saved it as the report folder for every AI client`);
+    expect(readFile().reportDir).toBeUndefined();
+    expect(r.all()).toContain(`sets MCP_REPORT_DIR=${folder}, a setting from before 3.0`);
+    expect(r.all()).toContain('doctor --migrate');
   });
 
   it('profiles the store already holds (same URL and key, any name) are not asked about', async () => {
@@ -760,4 +888,82 @@ describe('setup through the entry point (child process)', () => {
       await api.close();
     }
   }, 60_000);
+});
+
+describe('setup app-login (test logins for App Exploration)', () => {
+  const NL = String.fromCharCode(10);
+  const PASS = 'appLoginTestPassword9';
+
+  it('saves the user name in the file and the password in the keychain, never prints the password', async () => {
+    const t = scripted({ interactive: true, answers: ['tester'], secrets: [PASS] });
+    expect(await runSetupCli(['app-login', 'DaiBank'], t.io)).toBe(0);
+    expect(readFile().appLogins).toEqual({ daibank: { username: 'tester', keyStore: 'os' } });
+    expect(kc.entries).toEqual({ 'app-login:daibank': PASS });
+    expect(t.all()).not.toContain(PASS);
+    const r = resolveAppLogin('daibank', 'setup');
+    expect(r).toEqual({ username: 'tester', password: PASS });
+  });
+
+  it('--key-stdin reads the user name and the password on two lines; list shows names only; remove deletes both', async () => {
+    const t = scripted({ stdin: ['tester', PASS, ''].join(NL) });
+    expect(await runSetupCli(['app-login', 'shop', '--key-stdin'], t.io)).toBe(0);
+    const l = scripted();
+    expect(await runSetupCli(['app-login'], l.io)).toBe(0);
+    expect(l.all()).toContain('user tester');
+    expect(l.all()).not.toContain(PASS);
+    const rm = scripted();
+    expect(await runSetupCli(['app-login', 'shop', 'remove'], rm.io)).toBe(0);
+    expect(kc.entries).toEqual({});
+    expect(readFile().appLogins).toBeUndefined();
+  });
+
+  it('keeps profiles readable and refuses a bad name or a missing password', async () => {
+    await add(['--url', URL_A, '--key-stdin']);
+    await runSetupCli(['app-login', 'shop', '--key-stdin'], scripted({ stdin: ['tester', PASS].join(NL) }).io);
+    expect(readFile().profiles.admin).toEqual({ url: URL_A, keyStore: 'os' });
+    expect(await runSetupCli(['app-login', 'bad name!'], scripted().io)).toBe(2);
+    expect(await runSetupCli(['app-login', 'x', '--key-stdin'], scripted({ stdin: 'only-a-user' }).io)).toBe(2);
+    expect(await runSetupCli(['app-login', 'x'], scripted({ interactive: false }).io)).toBe(2);
+  });
+
+  it('doctor names an unfinished install folder of the local copy', async () => {
+    const { installRoot } = await import('../src/utils/managed-install.js');
+    const leftover = join(installRoot(), 'versions', '2.5.0.partial');
+    mkdirSync(leftover, { recursive: true });
+    const old = new Date(Date.now() - 2 * 3_600_000);
+    utimesSync(leftover, old, old);
+    const t = scripted();
+    await runSetupCli(['doctor', '--offline'], t.io);
+    expect(t.all()).toMatch(/Unfinished install folder \(an install that stopped\): 2\.5\.0\.partial/);
+  });
+
+  it('doctor lists the saved test logins by name and whether each password is in the keychain, never the password', async () => {
+    const none = scripted();
+    await runSetupCli(['doctor', '--offline'], none.io);
+    expect(none.all()).toMatch(/Test logins: none saved/);
+    await runSetupCli(['app-login', 'shop', '--key-stdin'], scripted({ stdin: ['tester', PASS].join(NL) }).io);
+    await runSetupCli(['app-login', 'bank', '--key-stdin'], scripted({ stdin: ['teller', PASS].join(NL) }).io);
+    delete kc.entries['app-login:bank'];
+    const t = scripted();
+    expect(await runSetupCli(['doctor', '--offline'], t.io)).toBe(1);
+    expect(t.all()).toMatch(/Test logins \(2\):/);
+    expect(t.all()).toMatch(/shop: password in the OS keychain/);
+    expect(t.all()).toMatch(/bank: PROBLEM .*no password in the OS keychain/);
+    expect(t.all()).not.toContain(PASS);
+    expect(t.all()).not.toContain('tester');
+  });
+
+  it('reset removes the app-login passwords from the keychain too', async () => {
+    await runSetupCli(['app-login', 'shop', '--key-stdin'], scripted({ stdin: ['tester', PASS].join(NL) }).io);
+    expect(await runSetupCli(['reset', '--yes'], scripted().io)).toBe(0);
+    expect(kc.entries).toEqual({});
+  });
+
+  it('the server explains a missing login with the command that fixes it, never a secret', () => {
+    const r = resolveAppLogin('nothere', 'npx -y digital-ai-testing-mcp setup');
+    expect(r.password).toBeUndefined();
+    expect(r.reason).toContain('npx -y digital-ai-testing-mcp setup app-login nothere');
+    kc.entries['app-login:orphan'] = PASS;
+    expect(resolveAppLogin('orphan', 'setup').reason).toContain('no saved test login');
+  });
 });

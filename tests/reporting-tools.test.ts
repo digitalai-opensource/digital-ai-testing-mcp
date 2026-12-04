@@ -46,6 +46,19 @@ const GROUPED_BY_OS_STATUS = [
   { 'device.os': 'Android', status: 'Passed', _count_: 900 }, { 'device.os': 'IOS', status: 'Passed', _count_: 5 }, { 'device.os': null, status: 'Passed', _count_: 7 },
 ];
 
+// One test on both platforms, the OS stored in two spellings each; Android has 2 runs with no verdict.
+const DIVERGENCE_ROWS = [
+  { name: 'login', 'device.os': 'ANDROID', _count_: 6, passedCount: 2, failedCount: 2, incompleteCount: 2 },
+  { name: 'login', 'device.os': 'Android', _count_: 4, passedCount: 2, failedCount: 2 },
+  { name: 'login', 'device.os': 'IOS', _count_: 5, passedCount: 5 },
+  { name: 'login', 'device.os': 'iOS', _count_: 5, passedCount: 5 },
+];
+// A browser column holding "" for some runs and nothing for others, and two spellings of one browser.
+const BROWSER_ROWS = [
+  { browserName: 'chrome', _count_: 5 }, { browserName: '', _count_: 3 }, { browserName: null, _count_: 4 },
+  { browserName: 'Safari', _count_: 9 }, { browserName: 'Chrome', _count_: 2 }, { browserName: 'Edge', _count_: 1 },
+];
+
 // Attachment ZIPs by report UUID: only a device log (common on mobile), none (browser reports), and two logs.
 const zipOf = (files: Record<string, string>) => {
   const z = new AdmZip();
@@ -68,7 +81,9 @@ beforeAll(async () => {
     if (req.path === '/reporter/api/projects') return reporterProjectsFixture;
     if (req.path === '/reporter/api/tests/grouped') {
       const groupBy: string[] = req.json.groupBy ?? [];
-      // As on the platform: web reports have no "user" value; a digitalai:user filter finds them (live 2026-11-22).
+      if (groupBy.join() === 'name,device.os') return { count: DIVERGENCE_ROWS.length, data: DIVERGENCE_ROWS };
+      if (groupBy.join() === 'browserName') return { count: BROWSER_ROWS.length, data: BROWSER_ROWS };
+      // As on the platform: web reports have no "user" value; a digitalai:user filter finds them.
       const userKey = (req.json.filter ?? []).find((f: { property: string }) => f.property === 'user' || f.property === 'digitalai:user')?.property;
       const project = req.query.get('projectName');
       // The reporter's answer for a project it does not have.
@@ -111,7 +126,7 @@ beforeAll(async () => {
           ? { count: 1, data: [{ test_id: 77, name: 'own_project', status: 'Passed', start_time: new Date(NOW - HOUR).toISOString(), project_id: 1 }] }
           : { count: 0, data: [] };
       }
-      // As on the platform: mobile reports carry the user in "user", web reports in "digitalai:user" (live 2026-11-22).
+      // As on the platform: mobile reports carry the user in "user", web reports in "digitalai:user".
       const userProp = (req.json.filter ?? []).find((f: { property: string }) => f.property === 'user' || f.property === 'digitalai:user')?.property;
       if (userProp === 'user') return { count: 1, data: [{ test_id: 61, name: 'mobile', status: 'Failed', start_time: new Date(NOW).toISOString(), ...((req.json.keys ?? []).includes('user') && { user: 'me@x.io' }) }] };
       if (userProp === 'digitalai:user') {
@@ -134,8 +149,12 @@ beforeAll(async () => {
       const r = FAILURES.find((x) => String(x.test_id) === detail[1])!;
       return { id: r.test_id, name: r.name, status: r.status, startTime: r.start_time, keyValuePairs: { errorClassification: r.errorClassification, errorCategory: r.errorCategory } };
     }
+    // A report asked for by its id: get_test_log turns it into the uuid first.
+    if (req.path === '/reporter/api/tests/854727') return { id: 854727, uuid: 'only-device', name: 'by id', status: 'Failed' };
     const zipFor = req.path.match(/^\/reporter\/api\/reports\/([\w-]+)\/attachments$/);
     if (zipFor && ATTACHMENT_ZIPS[zipFor[1]]) return reply(200, [ATTACHMENT_ZIPS[zipFor[1]]]);
+    // The uuid route carries the sharing setting the id route leaves out; 854727's uuid route does not answer.
+    if (req.path === '/reporter/api/reports/3ed64d18-1146-4e95-9e67-cc7c20a4d559') return { uuid: '3ed64d18-1146-4e95-9e67-cc7c20a4d559', id: 742904, name: 'health_check', status: 'Failed', sharingEnabled: true };
     if (req.path === '/reporter/api/tests/742904') {
       return {
         uuid: '3ed64d18-1146-4e95-9e67-cc7c20a4d559', id: 742904, name: 'health_check', startTime: new Date(NOW).toISOString(),
@@ -164,7 +183,7 @@ describe('device.os case folding', () => {
   });
 });
 
-describe('web reports keep the user in digitalai:user (bug report 2026-11-21)', () => {
+describe('web reports keep the user in digitalai:user', () => {
   const userFailed = [{ property: 'user', operator: '=', value: 'me@x.io' }, { property: 'status', operator: '=', value: 'Failed' }];
   const listBodies = () => api.requests.filter((r) => r.path === '/reporter/api/tests/list').map((r) => r.json);
 
@@ -304,8 +323,8 @@ describe('get_grouped_test_reports totals', () => {
 });
 
 describe('reporter projectId is the REPORTER id, sent as its name', () => {
-  // A numeric projectId param is not accepted and a project_id filter only filters inside the current context,
-  // so the id used to be dropped silently — the call answered for the default project.
+  // A numeric projectId param is not accepted and a project_id filter only filters inside the current context, so the
+  // reporter id is sent as the project's name; without that the call would answer for the default project.
   it('maps a reporter projectId to projectName on the request', async () => {
     api.requests.length = 0;
     await tools.callJson('get_grouped_test_reports', { groupBy: ['status'], projectId: 89 });
@@ -343,7 +362,7 @@ describe('reporter projectId is the REPORTER id, sent as its name', () => {
 
 describe('delete_test_reports preview reads the records from the project the delete runs in', () => {
   // GET /tests/{id} always answers from the default scope; the same id is a different record in another project
-  // (one id can name two different tests). The preview must show what will actually be deleted.
+  //. The preview must show what will actually be deleted.
   it('with a projectId, previews through the project-scoped list — never the default-scope GET', async () => {
     api.requests.length = 0;
     const r = await tools.call('delete_test_reports', { ids: [501], projectId: 89 });
@@ -399,6 +418,53 @@ describe('get_daily_execution_trend when maxRecords caps the window', () => {
   });
 });
 
+describe('get_cross_platform_divergence', () => {
+  it('reads the OS case-blind and counts the runs behind the pass rate', async () => {
+    const r = await tools.callJson('get_cross_platform_divergence', { minRunsPerPlatform: 3 });
+    const t = (r.divergentTests as Array<Record<string, unknown>>)[0];
+    assert.equal(t.name, 'login');
+    assert.equal(t.androidPassRate, 50);
+    assert.equal(t.androidRuns, 8, 'runs with a verdict: the denominator of the rate');
+    assert.equal(t.androidRunsAll, 10);
+    assert.equal(t.iosRuns, 10);
+    assert.equal(t.iosPassRate, 100);
+    const text = (await tools.call('get_cross_platform_divergence', { outputFormat: 'human' })).text;
+    assert.match(text, /50% pass of 8 runs with a verdict \(10 in all\)/);
+  });
+});
+
+describe('get_grouped_test_reports sortBy and blank values', () => {
+  it('sortBy count puts the most runs first; value sorts A to Z with no value last; default keeps the platform order', async () => {
+    const byCount = (await tools.callJson('get_grouped_test_reports', { groupBy: ['browserName'], sortBy: 'count' })).data as Array<Record<string, unknown>>;
+    assert.deepEqual(byCount.map((x) => x.browserName), ['Safari', 'chrome', null, 'Edge']);
+    const byValue = (await tools.callJson('get_grouped_test_reports', { groupBy: ['browserName'], sortBy: 'value' })).data as Array<Record<string, unknown>>;
+    assert.deepEqual(byValue.map((x) => x.browserName), ['chrome', 'Edge', 'Safari', null]);
+    const asIs = (await tools.callJson('get_grouped_test_reports', { groupBy: ['browserName'] })).data as Array<Record<string, unknown>>;
+    assert.deepEqual(asIs.map((x) => x.browserName), ['chrome', null, 'Safari', 'Edge']);
+  });
+
+  it('says that empty and missing values became one null row', async () => {
+    const r = await tools.callJson('get_grouped_test_reports', { groupBy: ['browserName'] });
+    assert.deepEqual(r.emptyMerged, { browserName: { empty: 3, missing: 4 } });
+    assert.match(String(r.caseNote), /Empty and missing values were merged into one null row \(browserName: 3 run\(s\) with an empty value \+ 4 with none\)/);
+    const exact = await tools.callJson('get_grouped_test_reports', { groupBy: ['browserName'], exactCase: true });
+    assert.equal(exact.emptyMerged, undefined);
+  });
+});
+
+describe('get_daily_execution_trend partial bucket', () => {
+  it('marks the oldest day as partial when maxRecords stopped the scan inside it', async () => {
+    const r = await tools.callJson('get_daily_execution_trend', { lookbackDays: 14, maxRecords: 100 });
+    const buckets = r.buckets as Array<{ date: string; partial?: boolean }>;
+    assert.equal(buckets[0].partial, true);
+    assert.equal(r.partialBucket, buckets[0].date);
+    assert.ok(buckets.slice(1).every((b) => !b.partial));
+    assert.match((await tools.call('get_daily_execution_trend', { lookbackDays: 14, maxRecords: 100, outputFormat: 'human' })).text, /\(partial\) \d{4}-\d\d-\d\d: the scan stopped at maxRecords inside it/);
+    const full = await tools.callJson('get_daily_execution_trend', { lookbackDays: 2, maxRecords: 5000 });
+    assert.equal(full.partialBucket, undefined);
+  });
+});
+
 describe('get_test_report', () => {
   it('has no invented status_code/project_id and counts the attachment files', async () => {
     const r = await tools.callJson('get_test_report', { testId: 742904 });
@@ -406,6 +472,16 @@ describe('get_test_report', () => {
     assert.equal('project_id' in r, false);
     assert.equal(r.projectName, 'Default');
     assert.equal(r.attachment_count, 2);
+  });
+
+  it('a lookup by id reads sharingEnabled through the uuid on the record, and a Failed report without a cause points to the logs', async () => {
+    const r = await tools.callJson('get_test_report', { testId: 742904 });
+    assert.equal(r.sharingEnabled, true);
+    assert.equal(r.cause, null);
+    assert.match(String(r.causeNote), /get_test_log .*debug_test_failure/);
+    const other = await tools.callJson('get_test_report', { testId: 854727 });
+    assert.equal(other.sharingEnabled, undefined);
+    assert.match(String(other.sharingNote), /unknown on this route/);
   });
 });
 
@@ -451,7 +527,7 @@ describe('list_test_reports keys', () => {
     assert.deepEqual(bodies.map((b) => !!b.sort), [true, false], 'sorted first, then the unsorted retry');
   });
 
-  it("an empty result for a project_id filter says the filter cannot reach another project (intake 2026-11-14)", async () => {
+  it("an empty result for a project_id filter says the filter cannot reach another project", async () => {
     const other = [{ property: 'project_id', operator: '=', value: 89 }];
     const json = await tools.call('list_test_reports', { filter: other, limit: 1, outputFormat: 'json' });
     const body = JSON.parse(json.text) as { reports: unknown[]; total: number; note?: string };
@@ -480,7 +556,7 @@ describe('list_test_reports keys', () => {
     assert.deepEqual(lastListBody().keys, ['user', 'digitalai:user']);
   });
 
-  it('fields: "compact" keeps the six core columns plus requested keys; full stays the default (intake 2026-11-12)', async () => {
+  it('fields: "compact" keeps the six core columns plus requested keys; full stays the default', async () => {
     listFixture = 'incomplete';
     const full = await tools.callJson('list_test_reports', { limit: 5 });
     const fullKeys = Object.keys((full.reports as Array<Record<string, unknown>>)[0]);
@@ -553,9 +629,9 @@ describe('list_active_test_executions — platform live list', () => {
       assert.equal(fresh.possiblyStale, undefined);
       assert.ok((fresh.runningMinutes as number) <= 3);
       assert.equal(j.staleCount, 1);
-      assert.match(String(j.note), /1 of these has been "Running" for more than 4 hours .* probably stuck/);
+      assert.match(String(j.note), /1 of these has been "Running" for more than 4 hours .* probably no longer running/);
       const human = await tools.call('list_active_test_executions', { outputFormat: 'human' });
-      assert.match(human.text, /probably stuck \(over 4 h\)/);
+      assert.match(human.text, /probably no longer running \(over 4 h\)/);
     } finally {
       runningFixture = undefined;
     }
@@ -638,6 +714,14 @@ describe('summarize_test_failures', () => {
   });
 });
 
+describe('get_test_log by report id', () => {
+  it('takes the report id other report tools take, as well as the uuid', async () => {
+    const { res, text } = await tools.call('get_test_log', { uuid: '854727' });
+    assert.notEqual(res.isError, true, text);
+    assert.match(text, /E\/App: crash/);
+  });
+});
+
 describe('get_test_log when the requested log is missing', () => {
   it('returns the only log a report has and says it fell back', async () => {
     const { res, text } = await tools.call('get_test_log', { uuid: 'only-device' });
@@ -659,7 +743,7 @@ describe('get_test_log when the requested log is missing', () => {
   });
 });
 
-describe('delete_test_reports_by_name preview (intake 2026-10-19)', () => {
+describe('delete_test_reports_by_name preview', () => {
   afterAll(() => { listFixture = 'trend'; });
 
   it('lists the newest matches first and states the exact total', async () => {
@@ -808,7 +892,7 @@ describe('get_grouped_test_reports for a time range (the reporter cannot filter 
     assert.equal(JSON.parse(fine.text).note, undefined);
   });
 });
-describe('get_grouped_test_reports: a time range across every project (Desktop tests 2026-11-26 and 2026-11-27)', () => {
+describe('get_grouped_test_reports: a time range across every project', () => {
   // Three projects with ids of their own: Default ids 1..100 one run an hour, Other ids 1..50 one run every 6 hours,
   // Idle's newest run 60 days ago. The range is found per project by run id; Idle is never asked for counts.
   const startIn: Record<string, (id: number) => number> = {
@@ -901,8 +985,8 @@ describe('get_grouped_test_reports: a time range across every project (Desktop t
   });
 });
 
-describe('letter case is ignored in filters and groups unless exactCase (user decision 2026-11-25)', () => {
-  // As a tenant stores them (live 2026-11-25): browsers and platforms in the spelling each client sent.
+describe('letter case is ignored in filters and groups unless exactCase', () => {
+  // As a tenant stores them: browsers and platforms in the spelling each client sent.
   const RUNS = [
     { browserName: 'chrome', 'test.framework': 'Selenium', 'device.os': null, status: 'Passed', n: 12 },
     { browserName: 'Chrome', 'test.framework': 'Playwright', 'device.os': null, status: 'Passed', n: 8 },
@@ -999,7 +1083,7 @@ describe('letter case is ignored in filters and groups unless exactCase (user de
     assert.match((tool.inputSchema.properties as Record<string, { description?: string }>).exactCase.description!, /Default false: letter case is ignored\./);
   });
 });
-describe('get_grouped_test_reports returns the largest groups when there are too many (live 2026-11-25: 60,208 rows for 30 days by test name)', () => {
+describe('get_grouped_test_reports returns the largest groups when there are too many', () => {
   // 700 test names, one run id each: name n has n runs, so the busiest are the last ones the platform lists.
   // Only the three smallest carry the custom build column: the rows returned after a cut have none.
   const RUNS: Array<Record<string, unknown>> = Array.from({ length: 700 }, (_, k) => ({ name: `Checkout run ${String(k + 1).padStart(4, '0')}`, status: k % 7 === 0 ? 'Failed' : 'Passed',
@@ -1048,7 +1132,7 @@ describe('get_grouped_test_reports returns the largest groups when there are too
     assert.equal(refused.res.isError, true);
   });
 
-  it('a key is judged empty from every group, not from the rows returned (review 2026-11-25)', async () => {
+  it('a key is judged empty from every group, not from the rows returned', async () => {
     // The 5 largest groups have no build; three smaller ones do. Cut to 5 rows the answer said "No run has a value".
     const j = await t.callJson('get_grouped_test_reports', { groupBy: ['name', 'digitalai:build'], maxGroups: 5 });
     const rows = j.data as Array<Record<string, unknown>>;
@@ -1092,7 +1176,7 @@ describe('get_grouped_test_reports returns the largest groups when there are too
     assert.deepEqual([a.split('│').map((c) => c.trim()), b.split('│').map((c) => c.trim())], [['A', '3', '3', ''], ['B', '2', '1', '1']]);
   });
 });
-describe('keysAsWritten: a custom column named like one of the plain words (review 2026-11-25)', () => {
+describe('keysAsWritten: a custom column named like one of the plain words', () => {
   // A tenant whose tests add their own "category" and "platform" columns, next to the built-in ones.
   const RUNS = [
     { category: 'smoke', errorCategory: 'device', platform: 'tablet', 'device.os': 'Android', status: 'Passed', n: 4 },

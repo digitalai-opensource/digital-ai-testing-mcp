@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { metricValue } from '../utils/performance-comparison.js';
 import { osTypeTitle } from '../utils/schema.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { listTransactions, getTransaction } from '../api/transactions.js';
@@ -13,7 +14,7 @@ import type { Transaction } from '../types/digital-ai.js';
 
 // Transaction endpoints work for all access levels. Cloud Admin sees all projects;
 // project-level keys (Project Admin and Project User) see only their own project.
-// The list endpoint does not filter server-side; all filters are applied client-side.
+// The endpoint takes no server-side filters; all filters are applied client-side.
 
 export function registerTransactionTools(server: McpServer): void {
   server.tool(
@@ -197,7 +198,7 @@ export function registerTransactionTools(server: McpServer): void {
       networkProfile: z.string().optional().describe('Scope to a specific network profile.'),
       startDate: z.string().optional().describe('ISO 8601 start of date range.'),
       endDate: z.string().optional().describe('ISO 8601 end of date range.'),
-      // Uncapped, groupBy name/appVersion returned 70–90 groups — among the largest responses seen.
+      // Capped: grouping by name or appVersion can return many groups and a very large response.
       topN: z.number().int().min(1).max(500).optional().default(20)
         .describe('Return at most this many groups (default 20) — the worst Speed Index first. totalGroups / truncated say whether more exist.'),
       minCount: z.number().int().min(1).optional().default(1)
@@ -260,21 +261,25 @@ export function registerTransactionTools(server: McpServer): void {
           .map(([key, group]) => ({
             [groupBy]: key,
             count: group.length,
-            avgSpeedIndex: avg(group.map(t => t.speedIndex)),
-            minSpeedIndex: min(group.map(t => t.speedIndex)),
-            maxSpeedIndex: max(group.map(t => t.speedIndex)),
+            // Not recorded (Speed Index 0 or less; CPU and memory both 0) is left out, as in the reports: averaged in, a
+            // network profile with no Speed Index captured ranked best.
+            avgSpeedIndex: avg(group.map(t => metricValue(t, 'speedIndex'))),
+            minSpeedIndex: min(group.map(t => metricValue(t, 'speedIndex'))),
+            maxSpeedIndex: max(group.map(t => metricValue(t, 'speedIndex'))),
+            speedIndexRecorded: group.filter(t => metricValue(t, 'speedIndex') != null).length,
             avgDurationMs: avg(group.map(t => t.duration)),
             maxDurationMs: max(group.map(t => t.duration)),
-            avgCpuPct: avg(group.map(t => t.cpuAvg)),
-            maxCpuPct: max(group.map(t => t.cpuMax)),
-            avgMemMB: avg(group.map(t => t.memAvg)),
-            maxMemMB: max(group.map(t => t.memMax)),
-            avgBatteryMW: avg(group.map(t => t.batteryAvg)),
+            avgCpuPct: avg(group.map(t => metricValue(t, 'cpuAvg'))),
+            // Peaks follow the same rule: a peak of 0 beside an average "not recorded" contradicted itself.
+            maxCpuPct: max(group.map(t => (metricValue(t, 'cpuAvg') == null ? null : t.cpuMax))),
+            avgMemMB: avg(group.map(t => metricValue(t, 'memAvg'))),
+            maxMemMB: max(group.map(t => (metricValue(t, 'memAvg') == null ? null : t.memMax))),
+            avgBatteryMW: avg(group.map(t => (metricValue(t, 'cpuAvg') == null || !t.batteryAvg ? null : t.batteryAvg))),
             totalUploadedBytes: group.reduce((s, t) => s + t.totalUploadedBytes, 0),
             totalDownloadedBytes: group.reduce((s, t) => s + t.totalDownloadedBytes, 0),
           }))
           // Sort worst Speed Index first so regressions/outliers surface immediately. Groups with no Speed Index (null)
-          // go strictly last — treating null as 0 interleaved them with real 0 values.
+          // go strictly last: treating null as 0 would interleave them with real 0 values.
           .sort((a, b) => {
             if (a.avgSpeedIndex == null && b.avgSpeedIndex == null) return 0;
             if (a.avgSpeedIndex == null) return 1;
@@ -383,10 +388,10 @@ export function registerTransactionTools(server: McpServer): void {
           if (!buckets[key]) buckets[key] = { count: 0, speedIndex: [], duration: [], cpu: [], mem: [] };
           const b = buckets[key];
           b.count++;
-          if (t.speedIndex != null) b.speedIndex.push(t.speedIndex);
+          const si = metricValue(t, 'speedIndex'); if (si != null) b.speedIndex.push(si);
           if (t.duration != null) b.duration.push(t.duration);
-          if (t.cpuAvg != null) b.cpu.push(t.cpuAvg);
-          if (t.memAvg != null) b.mem.push(t.memAvg);
+          const cpu = metricValue(t, 'cpuAvg'); if (cpu != null) b.cpu.push(cpu);
+          const mem = metricValue(t, 'memAvg'); if (mem != null) b.mem.push(mem);
         }
 
         const avgOf = (arr: number[]): number | null =>

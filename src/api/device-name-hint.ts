@@ -2,8 +2,8 @@ import { getAllDevices } from './devices.js';
 
 /**
  * After a session start found no device: when the query pins `@name='…'` and no device has exactly that name, name the
- * devices whose names contain it. Example: `@name='Galaxy S25 Plus LAB-01'` waits out the whole
- * timeout ("No available device matching the query") when the device is "Samsung Galaxy S25 Plus LAB-01". Read only on the
+ * devices whose names contain it. For example, `@name='Galaxy S25 Plus'` waits out the whole
+ * timeout ("No available device matching the query"); the device is named "Samsung Galaxy S25 Plus". Read only on the
  * failure path, never fatal: an empty string when there is nothing to add or the device list cannot be read.
  */
 export async function deviceNameHint(query: string | undefined): Promise<string> {

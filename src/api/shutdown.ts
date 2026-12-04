@@ -8,8 +8,6 @@
  *
  * Clients kill the server ~2 s after ending its input — shorter than a cloud quit — so the work goes to a detached
  * worker (handOffToWorker); the in-process quitAllSessions is the fallback when the worker cannot start.
- * Measured on Android with the SDK stdio client: device held after the client closed — 95 s before (idle timeout),
- * 11 s with the in-process quit (report left behind: the kill came first).
  */
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
@@ -40,7 +38,7 @@ export function handOffToWorker(
         DIGITAL_AI_BASE_URL: getActiveUrl(),
         DIGITAL_AI_ACCESS_KEY: getActiveAccessKey(),
         MCP_CREDENTIAL_STORE: 'off',
-        MCP_DEBUG_MODE: 'false',
+        MCP_FEEDBACK_REPORTING: 'false',
         DAI_SHUTDOWN_SESSIONS: JSON.stringify(sessions),
       },
     });
@@ -51,6 +49,10 @@ export function handOffToWorker(
     return false;
   }
 }
+
+/** Work that must run, synchronously, the moment shutdown begins (exploration-tools saves running maps). */
+const shutdownHooks: Array<(reason: string) => void> = [];
+export function onShutdown(fn: (reason: string) => void): void { shutdownHooks.push(fn); }
 
 export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 8_000;
 
@@ -118,6 +120,7 @@ export function installShutdownHandlers(
       return;
     }
     shuttingDown = (async () => {
+      for (const h of shutdownHooks) { try { h(reason); } catch { /* never block the shutdown */ } }
       cancelAllJobs(); // background reports live in this process; stop them cleanly instead of mid-write
       const sessions = listActiveSessions();
       const open = sessions.length;

@@ -1,7 +1,7 @@
 // Speed Index is a composite visual-progress score (area above the render curve,
 // WebPageTest methodology), NOT elapsed time. A delta of N SI does NOT mean the
 // screen rendered N ms sooner — it means cumulative rendering quality across the
-// whole render window improved. Surface this everywhere the metric appears (v42).
+// whole render window improved. Surface this everywhere the metric appears.
 export const SPEED_INDEX_SEMANTICS =
   'area above the visual-progress curve (WebPageTest methodology); a lower value means content was visible ' +
   'more completely earlier across the render window. A delta is NOT a shift in render-completion time.';
@@ -11,7 +11,7 @@ export const SPEED_INDEX_SEMANTICS_SHORT = 'area above the visual-progress curve
  * Attached to the JSON of every tool that returns Speed Index values. The meaning used to live only in the
  * compare tool's payload and in tool DESCRIPTIONS — so an agent reading list/summary/trend data (or seeing only a
  * placeholder description under MCP_TOOLSETS) had nothing in the data saying "not milliseconds". The fidelity eval
- * caught exactly that: in core mode an agent reported "Avg SI 4,450 ms … Over 2s".
+ * caught exactly that: in core mode an agent reported a Speed Index in milliseconds.
  */
 export const METRIC_SEMANTICS = {
   speedIndex: {

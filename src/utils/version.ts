@@ -35,9 +35,17 @@ export function npxCommand(platform: NodeJS.Platform = process.platform): string
 
 /**
  * The npm spec to start or point people at: `@latest` normally; `@next` when the running version is a prerelease
- * (2.4.0-beta.1) — prereleases are published to npm `next` only (.github/scripts/release-channel.sh), so a beta keeps
+ * (x.y.z-beta.N); prereleases are published to npm `next` only (.github/scripts/release-channel.sh), so a beta keeps
  * its users on the beta channel.
  */
 export function packageSpec(version: string | undefined): string {
   return `${PACKAGE_NAME}@${version && version.includes('-') ? 'next' : 'latest'}`;
+}
+
+/**
+ * The spec a printed `setup` command uses: a prerelease names ITSELF, since "@next" may already be a newer beta than the
+ * one being tested; a stable release uses @latest.
+ */
+export function setupSpec(version: string | undefined): string {
+  return version && version.includes('-') ? `${PACKAGE_NAME}@${version}` : packageSpec(version);
 }

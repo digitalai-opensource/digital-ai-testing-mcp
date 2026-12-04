@@ -7,12 +7,12 @@
  * and TestNG" — so it applies ONLY to the Java templates on Appium Server (OSS) projects.
  *
  * Works with java-client 11.0.0 + selenium-java 4.51.0 (the agent transforms AppiumDriver/AppiumClientConfig
- * of 11.x; Android JUnit 5 Maven run Passed with the agent attached).
- * Also with java-client 8.6.0 + UiAutomator2Options/XCUITestOptions, TestNG and JUnit 5,
- * Gradle and Maven): the agent injected digitalai:testCaseId / runId / retryAttempt, retried a failed test in a fresh
- * session, and stamped buildId/runId on the Reporter records. Its status-sync calls use java.net.http and need a JDK
- * whose truststore holds "SSL.com TLS RSA Root CA 2022" (uscloud's chain root): JDK 21.0.2 lacks it and the sync
- * fails silently, leaving Reporter with the Appium session's status; JDK 25.0.1 has it.
+ * of 11.x).
+ * With java-client 8.6.0 + UiAutomator2Options/XCUITestOptions, TestNG and JUnit 5,
+ * Gradle and Maven, the agent injects digitalai:testCaseId / runId / retryAttempt, retries a failed test in a fresh
+ * session, and stamps buildId/runId on the Reporter records. Its status-sync calls use java.net.http and need a JDK
+ * whose truststore holds "SSL.com TLS RSA Root CA 2022" (the cloud's chain root): JDK 21.0.2 lacks it and the status
+ * sync does not complete, leaving Reporter with the Appium session's status; JDK 25.0.1 has it.
  *
  * Generated wiring is "orchestration-ready": the agent is attached — and the Java 17 compile level applied — only
  * when lib/smart-agent.jar exists AND DIGITAL_AI_ACCESS_KEY is set (the agent's YAML requires cloud.accessKey; it is
@@ -126,11 +126,11 @@ export function buildConfigTemplate(opts: { instanceUrl: string; maxRetryAttempt
     '',
     '  # Run only some tests (empty = all):  ClassName  or  ClassName#methodName',
     '  # testSelection:',
-    '  #   - LocalAndroidTest#quickStartAndroidNativeDemo',
+    '  #   - LocalAndroidTest#loginTest',
     '',
     '  # Fail fast: if a critical test still fails after its retries, remaining queued tests are Skipped.',
     '  # criticalTests:',
-    '  #   - LocalAndroidTest#quickStartAndroidNativeDemo',
+    '  #   - LocalAndroidTest#loginTest',
     '',
   ].join('\n');
 }
@@ -287,5 +287,5 @@ export interface OrchestrationInfo {
 export const JDK_TRUST_NOTE =
   'The agent reports retries and final status to Reporter over HTTPS using the JDK\'s own truststore. ' +
   'Use a current Java 17/21 update: the cloud\'s certificate chains to "SSL.com TLS RSA Root CA 2022", which older ' +
-  'JDK builds (e.g. 21.0.2) do not include — there the sync fails silently and Reporter keeps the Appium session\'s ' +
+  'JDK builds (e.g. 21.0.2) do not include; there the status sync does not complete (the test run shows no error) and Reporter keeps the Appium session\'s ' +
   'status instead of the test\'s real result. Look for "Async cloud API call failed" in smart-agent/<run-id>/*.log.';

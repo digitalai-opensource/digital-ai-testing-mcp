@@ -1,8 +1,7 @@
-# NOTE: This project uses Appium Grid — a legacy Experitest proprietary framework
-# that predates the W3C WebDriver standard. It is NOT standard Appium Server.
+# NOTE: This project uses Appium Grid, which uses the JSON Wire Protocol (JWP) session format
+# rather than W3C WebDriver. It is a different execution mode from Appium Server.
 # The JWP session format, _elem() wrapper, and pinned dependency versions below
 # are required by Appium Grid's protocol and are NOT needed for Appium Server projects.
-# If you can migrate this project to Appium Server, that removes all of these workarounds.
 
 import unittest
 from appium import webdriver
@@ -22,11 +21,12 @@ class LocalAndroidTest(unittest.TestCase):
             'platformName': 'android',
             'digitalai:testName': self.testName,
             'digitalai:accessKey': self.accessKey,
-            'app': 'cloud:com.experitest.ExperiBank/.LoginActivity',
-            'appPackage': 'com.experitest.ExperiBank',
-            'appActivity': '.LoginActivity',
+            'app': '[APP_CLOUD_REF]',
+            'appPackage': '[APP_PACKAGE]',
+            'appActivity': '[APP_ACTIVITY]',
             'digitalai:deviceQuery': "@os='android' and @category='[Enter PHONE/TABLET here]'",
             'autoDismissAlerts': True,
+            # Grants every permission the app declares at install; remove it to test the permission prompts themselves.
             'autoGrantPermissions': True,
         }
         self.driver = webdriver.Remote("[Enter Instance here]/wd/hub", desired_capabilities=desired_caps)
@@ -47,23 +47,25 @@ class LocalAndroidTest(unittest.TestCase):
         return self._elem(WebDriverWait(self.driver, timeout).until(EC.presence_of_element_located((by, locator))))
 
     def _find(self, resource_id):
-        return self._wait(By.ID, f"com.experitest.ExperiBank:id/{resource_id}")
+        return self._wait(By.ID, resource_id)
 
     def _find_xpath(self, xpath):
         return self._wait(By.XPATH, xpath)
 
-    def testQuickStartAndroidNativeDemo(self):
+    def [TEST_METHOD](self):
         # [BEGIN_DEMO_STEPS]
-        self._find("usernameTextField").send_keys('company')
-        self._find("passwordTextField").send_keys('company')
-        self._find("loginButton").click()
-        self._find("makePaymentButton").click()
-        self._find("phoneTextField").send_keys('1234567')
-        self._find("nameTextField").send_keys('Jon Snow')
-        self._find("amountTextField").send_keys('50')
-        self._find("countryTextField").send_keys('Switzerland')
-        self._find("sendPaymentButton").click()
-        self._find_xpath("//*[@resource-id='android:id/button1']").click()
+        # Use case: log in to the ExperiBank sample app and send a payment to Switzerland.
+        # Expected outcome: the payment is confirmed and the app is back on its home screen.
+        self._find("com.experitest.ExperiBank:id/usernameTextField").send_keys('company')  # Enter the user name -> expect: the field holds it
+        self._find("com.experitest.ExperiBank:id/passwordTextField").send_keys('company')  # Enter the password (the report records typed text: use a test-only account) -> expect: the field holds it
+        self._find("com.experitest.ExperiBank:id/loginButton").click()  # Log in -> expect: the home screen with Make Payment
+        self._find("com.experitest.ExperiBank:id/makePaymentButton").click()  # Open Make Payment -> expect: the payment form
+        self._find("com.experitest.ExperiBank:id/phoneTextField").send_keys('1234567')  # Enter the phone number -> expect: the field holds it
+        self._find("com.experitest.ExperiBank:id/nameTextField").send_keys('Jon Snow')  # Enter the payee name -> expect: the field holds it
+        self._find("com.experitest.ExperiBank:id/amountTextField").send_keys('50')  # Enter the amount -> expect: the field holds it
+        self._find("com.experitest.ExperiBank:id/countryTextField").send_keys('Switzerland')  # Enter the country -> expect: the field holds it
+        self._find("com.experitest.ExperiBank:id/sendPaymentButton").click()  # Send the payment -> expect: a confirmation dialog
+        self._find_xpath("//*[@resource-id='android:id/button1']").click()  # Confirm the payment -> expect: back on the home screen
         # [END_DEMO_STEPS]
 
     def tearDown(self):

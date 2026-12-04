@@ -6,6 +6,7 @@ import { secondsSinceReleased,
   quitInspectionSession,
   captureScreenshot,
   getPageSource,
+  countElements,
   findElements,
   tapElement,
   typeIntoElement,
@@ -63,9 +64,22 @@ import { secondsSinceReleased,
   deviceDiagnostics,
   setAppearance,
   accessibilityAudit,
-  adbShell
+  adbShell,
+  appSetIdFallback,
+  appSetIdNote,
+  openSystemAlert,
+  systemAlertNote,
+  installedAppVersion,
 } from '../api/webdriver.js';
 import type { InspectionSession } from '../types/digital-ai.js';
+import { openInspectionMap, setInspectionApp, beforeInspectionTap, recordAfterAction, inspectionMapIdle, closeInspectionMap, noteInspectionTyping, goToMappedScreen, compareWithMapScreen, inspectionMapId } from '../api/inspection-map.js';
+import { nearestElements } from '../utils/locator-candidates.js';
+import { parseScreen, decodeXmlValue } from '../utils/app-exploration.js';
+import { unsafePath, screenAtPath } from '../api/app-crawl.js';
+import { mapStorageWarning } from '../utils/map-storage.js';
+import { saveManifest, loadManifest } from './exploration-tools.js';
+import { resolveAppLogin } from '../utils/app-logins.js';
+import { setupCommand } from '../cli/clients.js';
 import { checkDestructiveGuard } from '../utils/destructive-guard.js';
 import { getActiveUrl } from '../api/client.js';
 import { checkDeleteAllowed } from '../api/access-level.js';
@@ -83,7 +97,7 @@ import { recommendLocators, formatRecommendation } from '../utils/locator-recomm
 // Server only: the Appium Grid rejects it ("Locator Strategy '-ios predicate string' is not supported for this
 // session") — use xpath or accessibility id there.
 // '-android uiautomator' is UiAutomator2's UiSelector locator (e.g. 'new UiSelector().resourceIdMatches(".*login")') —
-// regex / partial matches xpath can't express cheaply. Works on Appium Server (e.g. OnePlus 6, Android 9).
+// regex / partial matches xpath can't express cheaply. Android on Appium Server only.
 const LOCATOR_STRATEGIES = ['xpath', 'id', 'accessibility id', 'class name', '-ios predicate string', '-android uiautomator', 'css selector'] as const;
 type LocatorStrategy = (typeof LOCATOR_STRATEGIES)[number];
 
@@ -148,11 +162,12 @@ function sessionSummary(s: InspectionSession): string {
   );
 }
 
-// Extract a named attribute value from an XML attribute string.
+// Extract a named attribute value from an XML attribute string, decoded as the app shows it: a locator built from the raw
+// value ("Network &amp; internet") matches nothing on the phone.
 function extractAttr(attrs: string, name: string): string | null {
   const re = new RegExp(`${name}="([^"]*)"`, 'i');
   const m = re.exec(attrs);
-  return m ? m[1] : null;
+  return m ? decodeXmlValue(m[1]) : null;
 }
 
 // Shorten a class name to just the leaf component (e.g. android.widget.EditText → EditText).
@@ -266,7 +281,7 @@ function recommendationLines(all: ParsedElement[], shown: ParsedElement[], platf
   const MAX = 40;
   const lines = [
     '',
-    `Recommended locator per element (${platform === 'ios' ? 'accessibility id → @label xpath' : 'resource-id → accessibility id → @text xpath'}; unique on this screen — copy these into find_elements and the test):`,
+    `Recommended locator per element (${platform === 'ios' ? 'accessibility id → @label xpath' : 'resource-id (an id the app sets itself, with no "<package>:id/", by @resource-id xpath: the id strategy misses it) → accessibility id → @text xpath'}; unique on this screen — copy these into find_elements and the test):`,
   ];
   for (const e of shown.slice(0, MAX)) {
     const what = platform === 'ios'
@@ -350,10 +365,22 @@ export const __elementTreeForTests = { parseElementTree, formatElementTable };
 
 // ─── Tool registration ────────────────────────────────────────────────────────
 
+/**
+ * noReset for a session: what the caller passed, else false when `app` names a repository build (the session must
+ * install that build; with noReset the platform keeps whatever copy is on the phone), else true.
+ */
+export function noResetFor(args: { app?: string; noReset?: boolean }): boolean {
+  return args.noReset ?? !/^cloud:/i.test(args.app?.trim() ?? '');
+}
+
 export function registerInspectionTools(server: McpServer): void {
   // ── start_inspection_session ──────────────────────────────────────────────
   server.tool(
     'start_inspection_session',
+    'GUIDED mode of building tests: the user leads you screen by screen (the AUTOMATIC mode, which maps every reachable screen ' +
+    'read-only in the background, is start_app_exploration). When a request to build tests does not say which ("start a ' +
+    'session to generate a test for app X"), ask the user: guided or automatic? Not needed when they just want to look at, ' +
+    'check or debug something on a device. ' +
     'Start a live WebDriver session on a real Android or iOS device for interactive test building. ' +
     'Returns a session handle used by all other inspection tools, plus a viewUrl — ' +
     'SHARE THE VIEW URL WITH THE USER IMMEDIATELY so they can watch the session live (read-only). ' +
@@ -367,13 +394,15 @@ export function registerInspectionTools(server: McpServer): void {
     'WORKFLOW: list_applications (confirm version) → find_available_device (note region) → ' +
     'install_application (MUST be before session — fails while device is reserved) → ' +
     'start_inspection_session(device=<id>) → launch_app → get_element_tree/find_elements → interact → stop_inspection_session.\n\n' +
+    'LOGINS: type them with type_into_element testLogin + part (a login the user saved with "setup app-login <name>"); never ask for a password in the chat. ' +
+    'MAP: the session records a map of the screens it goes through (saved when it stops), usable like an exploration\'s. ' +
     'iOS NOTES: elements located by name/label/value (not resource-id); ' +
     'press_back performs left-edge swipe; clipboard and clear_data unavailable on Grid iOS.\n\n' +
     'AUTOMOTIVE: for Android Auto (Android phones) / CarPlay (iPhones) projection testing either pass automotiveProjection ' +
     '(projection runs for the whole session) or start a normal session and use automotive_control start/stop. ' +
     "For an Android Automotive OS emulator (the head unit IS the device — no projection) use deviceQuery \"@os='android' and @emulator='true' and @model='automotive_1024p_landscape'\" — " +
-    "@emulator='true' is REQUIRED (the model alone times out) — and drive it with the normal inspection tools.\n\n" +
-    'KNOWN LIMITATIONS: app/appPackage/appActivity params may return HTTP 500 — start a generic session and use launch_app instead. ' +
+    "@emulator='true' is REQUIRED (without it no device matches the model) — and drive it with the normal inspection tools.\n\n" +
+    'If a start with app/appPackage/appActivity fails, start a generic session and use launch_app instead. ' +
     'Use the device param (not hand-written deviceQuery) to target a specific device reliably.\n\n' +
     'Always call stop_inspection_session when done — open sessions consume a reserved device and create a reporter record. ' +
     'Use cleanup_inspection_sessions for abandoned sessions.',
@@ -387,7 +416,7 @@ export function registerInspectionTools(server: McpServer): void {
           'PIN the session to a specific device — numeric platform ID, serial/UDID, or unambiguous device name. ' +
           'Use this to get the SAME device you selected with find_available_device and installed the app on ' +
           '(without it, the Grid picks any matching device and your install may land elsewhere). ' +
-          'Confirmed working — resolves to an @serialNumber query. Overrides deviceQuery and region.'
+          'Resolves to an @serialNumber query. Overrides deviceQuery and region.'
         ),
       deviceQuery: z
         .string()
@@ -416,7 +445,7 @@ export function registerInspectionTools(server: McpServer): void {
       appPackage: z
         .string()
         .optional()
-        .describe("Android package name, e.g. 'com.experitest.ExperiBank'. Required when app is provided."),
+        .describe("Android package name, e.g. 'com.example.app'. Required when app is provided."),
       appActivity: z
         .string()
         .optional()
@@ -424,11 +453,11 @@ export function registerInspectionTools(server: McpServer): void {
       noReset: z
         .boolean()
         .optional()
-        .default(true)
         .describe(
-          'If false, clears app data before launching. Default true — which means an app that was already running on the ' +
-          'device RESUMES ON ITS LAST SCREEN, not on appActivity. The response reports currentActivity and a screenNote when ' +
-          'they differ; pass noReset: false to replay a flow from its first screen.'
+          'Keep the app and its data as they are on the phone. Default: false when app names a repository build (the session ' +
+          'installs THAT build with clean data — with noReset the platform keeps an older copy already on the phone), true ' +
+          'otherwise. With noReset an app that was already running RESUMES ON ITS LAST SCREEN, not on appActivity; the ' +
+          'response reports currentActivity and a screenNote when they differ.'
         ),
       testName: z
         .string()
@@ -441,13 +470,17 @@ export function registerInspectionTools(server: McpServer): void {
           'Start the session with Android Auto (Android) / CarPlay (iOS) projection on, at this head-unit resolution. ' +
           'CarPlay supports 800x480 only. Projection then stays on for the whole session — automotive_control start/stop are refused; ' +
           'omit this and use automotive_control start instead to toggle projection mid-session. Appium Server projects only — ' +
-          'an Appium Grid session accepts the capability but every projection command fails (verified). The device must also be ' +
+          'projection is not supported on Appium Grid sessions. The device must also be ' +
           'attached to an Apple Silicon device host; on other devices session creation fails with a message saying so.'
         ),
       instrumentCluster: z
         .enum(INSTRUMENT_CLUSTER_CONTENT)
         .optional()
         .describe('iOS CarPlay only, with automotiveProjection: content for the instrument cluster display.'),
+      mapFrom: z.string().regex(/^(?:explore|map)-[a-z0-9]+$/).optional()
+        .describe('Continue this map (an exploration\'s or an earlier guided session\'s jobId): its screens are known and go_to_screen replays their routes. What the session sees is saved as a NEW map that names this one (this one is never changed by a session); a session with fewer than two element taps saves no map. Offered at the end of an exploration; ask the user first.'),
+      appReleaseVersion: z.string().optional().describe('With app: the build to install, when the repository holds several builds of the app (its release version, as the failing run used).'),
+      appBuildVersion: z.string().optional().describe('With app: the build version of that build.'),
       idleTimeoutSeconds: z
         .number()
         .int()
@@ -502,8 +535,8 @@ export function registerInspectionTools(server: McpServer): void {
             }
           }
           if (resolved.displayStatus.toLowerCase() !== 'available' && resolved.displayStatus !== 'unknown') {
-            // Cleanup follows every session, including one this server just stopped (an agent switched
-            // devices after a start seconds after its own stop was refused with no hint that the wait is short).
+            // Cleanup follows every session, including one this server just stopped. Say the wait is short, so the agent
+            // retries the same device instead of switching to another.
             const cleaning = /clean/i.test(resolved.displayStatus);
             const releasedAgo = secondsSinceReleased(resolved.udid);
             return {
@@ -521,6 +554,10 @@ export function registerInspectionTools(server: McpServer): void {
           pinnedQuery = `@serialNumber='${resolved.udid}'`;
         }
 
+        const continued = args.mapFrom ? loadManifest(args.mapFrom) : undefined;
+        if (args.mapFrom && !continued) {
+          return { content: [{ type: 'text' as const, text: `Error: no map ${args.mapFrom} here (finished explorations and guided sessions are saved; check the id with app_map_status). Nothing was started.` }], isError: true };
+        }
         const session = await createInspectionSession({
           platform: args.platform ?? 'android',
           deviceQuery: pinnedQuery ?? args.deviceQuery,
@@ -528,11 +565,24 @@ export function registerInspectionTools(server: McpServer): void {
           app: args.app,
           appPackage: args.appPackage,
           appActivity: args.appActivity,
-          noReset: args.noReset ?? true,
+          // A named build is installed only without noReset: with it the platform kept an older copy on the phone (a
+          // session for DAI Bank 2.0 build 2 ran the 1.0 already installed, so a whole exploration mapped the wrong build).
+          noReset: noResetFor(args),
           testName: args.testName,
           automotiveProjection: args.automotiveProjection,
           instrumentCluster: args.instrumentCluster,
           idleTimeoutSeconds: args.idleTimeoutSeconds,
+          ...(args.appReleaseVersion ? { appReleaseVersion: args.appReleaseVersion } : {}),
+          ...(args.appBuildVersion ? { appBuildVersion: args.appBuildVersion } : {}),
+        });
+        // The session records a map of the screens the user goes through: saved when the session stops.
+        openInspectionMap(session.handle, {
+          platform: args.platform ?? 'android',
+          appId: args.appPackage ?? null,
+          ...(args.app ? { app: args.app } : {}),
+          ...(args.appActivity ? { activity: args.appActivity } : {}),
+          ...(continued ? { continueMap: { id: args.mapFrom!, manifest: continued } } : {}),
+          device: { name: session.deviceName, os: session.deviceOs, version: session.deviceVersion, ...(session.deviceUDID ? { serial: session.deviceUDID } : {}) },
         });
 
         // Resolve the numeric platform device ID from the UDID so the user-facing
@@ -561,8 +611,7 @@ export function registerInspectionTools(server: McpServer): void {
         let screenNote: string | undefined;
         if (session.platform === 'android' && (args.app || args.appPackage)) {
           currentActivity = await getForegroundActivity(session.handle);
-          // A launcher (or any other app) in front is not "the app resumed elsewhere" — the app never came up
-          // (a session that started with the Samsung home screen showing was once called a resume).
+          // A launcher (or any other app) in front is not "the app resumed elsewhere" — the app never came up.
           // Only a package-shaped app reference names the package — "cloud:uniqueName=X", a bare unique name or a URL
           // does not, and comparing those to the foreground package would always claim the app is not in front.
           const appRefPackage = args.app?.replace(/^cloud:/, '').split(/[/:]/)[0];
@@ -574,7 +623,7 @@ export function registerInspectionTools(server: McpServer): void {
               `Call launch_app(packageName: "${wantedPackage}"${args.appActivity ? `, activity: "${args.appActivity}"` : ''}) before acting on the app.`;
           } else if (currentActivity && args.appActivity && !isSameActivity(args.appActivity, currentActivity)) {
             screenNote =
-              `The app is showing "${currentActivity}", not the requested "${args.appActivity}": noReset is ${args.noReset ?? true}, so a running app ` +
+              `The app is showing "${currentActivity}", not the requested "${args.appActivity}": noReset is ${noResetFor(args)}, so a running app ` +
               'resumed on its last screen. Call get_element_tree before acting on this screen, or stop and start again with noReset: false ' +
               'to begin from the first screen.';
           } else if (!currentActivity) {
@@ -583,8 +632,8 @@ export function registerInspectionTools(server: McpServer): void {
         }
 
         // A shared phone can be left rotated by the previous user. In LANDSCAPE, element bounds rotate, typing lands in
-        // the wrong keys and the keyboard may not hide — 12 calls were lost before a manual get_orientation found it
-        // (seen once). One cheap read; tablets and projection sessions are left alone.
+        // the wrong keys and the keyboard may not hide.
+        // One cheap read; tablets and projection sessions are left alone.
         let orientation: string | null = null;
         let orientationNote: string | undefined;
         if (!args.automotiveProjection) {
@@ -592,7 +641,7 @@ export function registerInspectionTools(server: McpServer): void {
           // includes(), not ===: XCUITest reports landscape-right as "UIA_DEVICE_ORIENTATION_LANDSCAPERIGHT".
           if (orientation?.includes('LANDSCAPE') && isPhoneForOrientation(deviceCategory, `${session.deviceName} ${session.deviceModel}`)) {
             orientationNote =
-              'This phone is in LANDSCAPE (usually left that way by a previous session; a landscape-only app in front does it too). Taps, typing and hide_keyboard misbehave on ' +
+              'This phone is in LANDSCAPE (an earlier session may have left it so, or a landscape-only app is in front). Taps, typing and hide_keyboard misbehave on ' +
               'rotated phone screens — call device_control(action: "set_orientation", orientation: "PORTRAIT") first unless ' +
               'the test needs landscape.';
           }
@@ -678,6 +727,8 @@ export function registerInspectionTools(server: McpServer): void {
     },
     async (args) => {
       try {
+        // The map recorder may still be reading the last screen: let it finish before the session goes.
+        await inspectionMapIdle(args.handle);
         const { reportDeleted, reportKept, canDeleteReport, reportTestId, reportUrl, reportDeleteError, geolocationReset } =
           await quitInspectionSession(args.handle, args.keepReport ?? false);
         const geoNote = geolocationReset === true
@@ -694,7 +745,7 @@ export function registerInspectionTools(server: McpServer): void {
             `The platform-recorded session video is attached to this report — retrieve it with ` +
             `download_test_attachments once processing completes (usually within a minute).`;
         } else if (reportDeleted) {
-          text = `✅ Session ${args.handle} stopped. Device released. Probe report deleted.`;
+          text = `✅ Session ${args.handle} stopped. Device released. Session report deleted.`;
         } else if (reportDeleteError && reportTestId > 0) {
           text =
             `✅ Session ${args.handle} stopped. Device released.
@@ -712,6 +763,21 @@ export function registerInspectionTools(server: McpServer): void {
         }
 
         text += geoNote;
+        // The map of the screens the user went through: saved like an exploration's, so the flows and test generation
+        // tools (and a later session) can use it.
+        const map = closeInspectionMap(args.handle);
+        if (map && 'notSaved' in map) {
+          text += `\n\n🗺️ No map saved: ${map.notSaved}.`;
+        } else if (map) {
+          const savedTo = saveManifest(map.id, map.manifest);
+          const n = map.manifest.screens.length;
+          const from = map.manifest.continuedFrom;
+          text += `\n\n🗺️ Map of this session saved as ${map.id} (${n} screen${n === 1 ? '' : 's'}${map.manifest.dataChanges?.length ? `; ${map.manifest.dataChanges.length} route(s) changed data and are marked as writes` : ''})${savedTo ? `: ${savedTo}` : ''}. ` +
+            (from ? `It is a NEW map: the session started from ${from}, which is unchanged (app_map_compare before ${from} after ${map.id} shows what this session saw differently; a fix to ${from}'s tests goes through app_map_flows repair on ${from}, after the user's yes). ` : '') +
+            `app_map_flows jobId ${map.id} proposes test flows from it; get_test_boilerplate mapId ${map.id} writes tests for the flows the user accepts. ` +
+            `Offer the user to map the rest of the app automatically for later (start_app_exploration resumeFrom ${map.id}: it follows the routes seen but not taken, read-only unless they say otherwise; routes the user changed data on are never replayed). Ask first.` +
+            (mapStorageWarning() ? `\n${mapStorageWarning()}` : '');
+        }
         text +=
           '\n\n📌 If you have the View URL open in a browser, please close that tab now — ' +
           'the device has been released but the browser session may still appear connected.';
@@ -740,10 +806,11 @@ export function registerInspectionTools(server: McpServer): void {
     async (args) => {
       try {
         const { data, mimeType } = await captureScreenshot(args.handle);
+        const alert = requireSession(args.handle).platform === 'ios' ? await openSystemAlert(args.handle) : null;
         return {
           content: [
             { type: 'image' as const, data, mimeType },
-            { type: 'text' as const, text: `Screenshot captured (session ${args.handle}, ${mimeType}).` },
+            { type: 'text' as const, text: `Screenshot captured (session ${args.handle}, ${mimeType}).${alert ? `\n${systemAlertNote(alert)}` : ''}` },
           ],
         };
       } catch (e) {
@@ -765,15 +832,15 @@ export function registerInspectionTools(server: McpServer): void {
     'Projection needs a device attached to an Apple Silicon device host — not every device in the farm qualifies. ' +
     'Projection does not stop normal control: tap_element / take_inspection_screenshot keep working on the phone itself. ' +
     'Sessions started with automotiveProjection keep projection on for their whole lifetime (start/stop are refused) — PREFER that: ' +
-    'mid-session start is not supported on every device (a Galaxy S10 / Android 12 rejects it but projects fine via the capability). ' +
+    'mid-session start is not supported on every device (some devices reject it but project fine via the capability). ' +
     'The phone side may need Android Auto setup completed by the device admin before apps appear on the head unit. ' +
     'Not for Android Automotive OS emulators — there the head unit IS the device; use the normal inspection tools. ' +
-    'Verified on Appium Server Android phones (start/stop/screenshot/tap); CarPlay-only actions follow the platform docs. ' +
+    
     'CarPlay (iOS): the platform allows ONE start per session, even after a failed attempt — after a failed start, stop the ' +
     'session and begin a new one. The first CarPlay connection on a phone shows an iOS consent dialog ("Allow CarPlay with ' +
     '\'CarPlay Simulator\' while phone is locked?") — take_inspection_screenshot and tap Allow, then retry in a new session. ' +
-    'A "deadline exceeded" error after that means the device host\'s projection service is not responding (report the host). ' +
-    'NOT supported on Appium Grid projects (verified: the Grid runs these commands as JavaScript and every one fails).',
+    'A "deadline exceeded" error after that comes from the device host, not the request: report the device to your platform administrator. ' +
+    'NOT supported on Appium Grid projects.',
     {
       handle: z.string().describe('Session handle from start_inspection_session.'),
       action: z.enum(['start', 'stop', 'screenshot', 'tap', 'dump']).describe('What to do.'),
@@ -820,7 +887,7 @@ export function registerInspectionTools(server: McpServer): void {
     '"record_stop" (returns the saved file; download_repository_file fetches it). ' +
     'Needs a device with an audio line — pick one with find_available_device(requireAudioLine: true); others fail with ' +
     '"Audio line is not configured". A recording is EMPTY (header only, reported as headerOnly) when the device played no ' +
-    'sound while recording. Appium Server projects only (the Grid cannot run the stop commands). ' +
+    'sound while recording. Appium Server projects only. ' +
     'For a two-phone call / SMS / MMS test, start from the reference project https://github.com/dai-continuous-testing/UseCase-SIM-Card-Tests.',
     {
       handle: z.string().describe('Session handle from start_inspection_session.'),
@@ -879,7 +946,9 @@ export function registerInspectionTools(server: McpServer): void {
         const { elements, totalNodes } = parseElementTree(xml, platform);
         const table = formatElementTable(elements, totalNodes, platform);
 
-        let text = table;
+        // An iOS system alert is not in the app's page source: say it is there and how to press its buttons.
+        const alert = await openSystemAlert(args.handle);
+        let text = alert ? `${systemAlertNote(alert)}\n\n${table}` : table;
         if (args.includeRawXml) {
           const truncated = xml.length > 8000 ? xml.slice(0, 8000) + '\n... (truncated)' : xml;
           text += `\n\nRaw XML:\n${truncated}`;
@@ -912,7 +981,7 @@ export function registerInspectionTools(server: McpServer): void {
     'maxResults matches (default 20); the rest are listed by elementId — narrow the selector rather than raising it. ' +
     'Android TOASTS: find xpath //android.widget.Toast[contains(@text,\'<part of the message>\')] straight after the action ' +
     'that shows it — the text check must be IN the locator: the toast element goes stale at once (reading its text ' +
-    'afterwards fails) and the toast is gone within a few seconds (UiAutomator2).',
+    'afterwards fails) and the toast is gone within a few seconds.',
     {
       handle: z
         .string()
@@ -940,7 +1009,14 @@ export function registerInspectionTools(server: McpServer): void {
     },
     async (args) => {
       try {
-        const elements = await findElements(args.handle, args.strategy, args.selector, { maxEnriched: args.maxResults ?? 20 });
+        let elements = await findElements(args.handle, args.strategy, args.selector, { maxEnriched: args.maxResults ?? 20 });
+        // A bare Android id (one the app sets itself) is not found by the id strategy on Appium Server: retry by attribute.
+        let idNote = '';
+        const byAttr = elements.length === 0 ? appSetIdFallback(args.handle, args.strategy, args.selector) : null;
+        if (byAttr) {
+          elements = await findElements(args.handle, 'xpath', byAttr, { maxEnriched: args.maxResults ?? 20 });
+          if (elements.length > 0) idNote = `${appSetIdNote(args.selector, byAttr)}\n\n`;
+        }
 
         if (elements.length === 0) {
           return {
@@ -954,7 +1030,7 @@ export function registerInspectionTools(server: McpServer): void {
         }
 
         const lines: string[] = [
-          `Found ${elements.length} element${elements.length !== 1 ? 's' : ''} matching ${args.strategy}: "${args.selector}"\n`,
+          `${idNote}Found ${elements.length} element${elements.length !== 1 ? 's' : ''} matching ${args.strategy}: "${args.selector}"\n`,
         ];
 
         const detailed = elements.filter((e) => e.enriched !== false);
@@ -975,6 +1051,23 @@ export function registerInspectionTools(server: McpServer): void {
           if (e.hittable != null) lines.push(`  hittable:     ${e.hittable}${e.hittable ? '' : ' (visible but not on the hit-test path — a tap may land on what covers it)'}`);
           lines.push(`  enabled:      ${e.enabled ?? 'unknown'}`);
           lines.push('');
+        }
+
+        // Different references with the same type, id, text and bounds are one control reported more than once (the Grid
+        // lists a Compose node and its merged parent so): any of them taps the same place.
+        const sameControl = new Map<string, number[]>();
+        detailed.forEach((e, i) => {
+          if (!e.bounds) return;
+          const key = [e.className, e.resourceId, e.contentDesc, e.text, e.name, e.label, e.bounds].join('\u0001');
+          sameControl.set(key, [...(sameControl.get(key) ?? []), i + 1]);
+        });
+        const repeats = [...sameControl.values()].filter((n) => n.length > 1);
+        if (repeats.length) {
+          lines.push(
+            `Elements ${repeats.map((n) => n.join(' / ')).join('; ')} have the same type, id, text and bounds: one control ` +
+              'reported more than once, so the locator is unique in practice (any of them taps the same place).',
+            ''
+          );
         }
 
         if (idsOnly > 0) {
@@ -1025,14 +1118,16 @@ export function registerInspectionTools(server: McpServer): void {
     elementId?: string;
     strategy?: LocatorStrategy;
     selector?: string;
-  }): Promise<{ elementId: string } | { error: string }> => {
+  }): Promise<{ elementId: string; note?: string } | { error: string }> => {
     if (args.elementId) return { elementId: args.elementId };
     if (args.strategy && args.selector) {
       const found = await findFirstElementId(args.handle, args.strategy, args.selector);
-      if (!found) {
-        return { error: `No element found matching ${args.strategy}: "${args.selector}". Check the locator with get_element_tree.` };
-      }
-      return { elementId: found };
+      if (found) return { elementId: found };
+      // A bare Android id (one the app sets itself) is not found by the id strategy on Appium Server: retry by attribute.
+      const byAttr = appSetIdFallback(args.handle, args.strategy, args.selector);
+      const viaAttr = byAttr ? await findFirstElementId(args.handle, 'xpath', byAttr) : null;
+      if (byAttr && viaAttr) return { elementId: viaAttr, note: appSetIdNote(args.selector, byAttr) };
+      return { error: `No element found matching ${args.strategy}: "${args.selector}"${byAttr ? ` (nor by xpath ${byAttr})` : ''}. Check the locator with get_element_tree.` };
     }
     return { error: 'Provide either elementId (from find_elements) or strategy + selector to locate the element directly.' };
   };
@@ -1073,19 +1168,24 @@ export function registerInspectionTools(server: McpServer): void {
           if (args.x == null || args.y == null) return { content: [{ type: 'text' as const, text: 'Error: a point tap needs both x and y.' }], isError: true };
           if (args.elementId || args.selector) return { content: [{ type: 'text' as const, text: 'Error: pass either an element (elementId / strategy+selector) or x+y, not both.' }], isError: true };
           await tapAt(args.handle, args.x, args.y);
-          return { content: [{ type: 'text' as const, text: `✅ Tapped the point (${args.x}, ${args.y}).\n\nCall take_inspection_screenshot to verify the result.` }] };
+          // A point is never a route in the map: only the screen reached is recorded.
+          const pointMap = recordAfterAction(args.handle);
+          return { content: [{ type: 'text' as const, text: `✅ Tapped the point (${args.x}, ${args.y}).${pointMap ? `\n${pointMap}` : ''}\n\nCall take_inspection_screenshot to verify the result.` }] };
         }
         const target = await resolveTargetElement(args);
         if ('error' in target) {
           return { content: [{ type: 'text' as const, text: `Error: ${target.error}` }], isError: true };
         }
+        const step = await beforeInspectionTap(args.handle, target.elementId);
         await tapElement(args.handle, target.elementId);
+        // The screen reached is read in the background: the answer does not wait for it.
+        const mapLine = recordAfterAction(args.handle, step);
         const via = args.elementId ? `element ${args.elementId}` : `${args.strategy}: "${args.selector}"`;
         return {
           content: [
             {
               type: 'text' as const,
-              text: `✅ Tapped ${via}.\n\nCall take_inspection_screenshot to verify the result.`,
+              text: `✅ Tapped ${via}.${target.note ? `\n${target.note}` : ''}${mapLine ? `\n${mapLine}` : ''}\n\nCall take_inspection_screenshot to verify the result.`,
             },
           ],
         };
@@ -1104,27 +1204,51 @@ export function registerInspectionTools(server: McpServer): void {
     'Type text into an input field on the device screen. ' +
     'Target the field directly with strategy + selector (one call — the find happens internally), ' +
     'or pass an elementId from a previous find_elements call. ' +
-    'For fields that need clearing first, call clear_element before typing.',
+    'For fields that need clearing first, call clear_element before typing. ' +
+    'LOGINS: type a login with testLogin = the NAME of a login the user saved with "setup app-login <name>" and NAMED for this ' +
+    'session (ask which one when they have not: never try a name yourself, another account may be saved under it), and part = ' +
+    '"user" or "password": the server reads it and never returns it. Never ask for a password in the chat, and never type ' +
+    'one the user wrote in the chat: tell them to save it in a terminal with the setup app-login command (the answer gives ' +
+    'it when the login is missing). The same rule applies to app exploration.',
     {
       ...targetParams,
       text: z
         .string()
-        .describe("Text to type into the field."),
+        .optional()
+        .describe('Text to type into the field (not a password: use testLogin + part).'),
+      testLogin: z.string().optional().describe('NAME of a test login the user saved with "setup app-login <name>" (e.g. "myapp"). With part.'),
+      part: z.enum(['user', 'password']).optional().describe('Which part of the saved login to type: "user" (the user name) or "password".'),
     },
     async (args) => {
       try {
+        if ((args.text === undefined) === !args.testLogin) {
+          return { content: [{ type: 'text' as const, text: 'Error: give text, or testLogin + part (a saved test login), not both and not neither.' }], isError: true };
+        }
+        let value = args.text ?? '';
+        if (args.testLogin) {
+          if (!args.part) return { content: [{ type: 'text' as const, text: 'Error: testLogin needs part: "user" or "password".' }], isError: true };
+          const login = resolveAppLogin(args.testLogin, setupCommand());
+          if (!login.username || !login.password) return { content: [{ type: 'text' as const, text: `Error: ${login.reason}. Nothing was typed.` }], isError: true };
+          value = args.part === 'user' ? login.username : login.password;
+        }
         const target = await resolveTargetElement(args);
         if ('error' in target) {
           return { content: [{ type: 'text' as const, text: `Error: ${target.error}` }], isError: true };
         }
-        await typeIntoElement(args.handle, target.elementId, args.text);
+        noteInspectionTyping(args.handle, value);
+        // The map recorder may still be reading the screen: it must never read a half-typed value.
+        await inspectionMapIdle(args.handle);
+        await typeIntoElement(args.handle, target.elementId, value);
         const via = args.elementId ? `element ${args.elementId}` : `${args.strategy}: "${args.selector}"`;
         return {
           content: [
             {
               type: 'text' as const,
               // The typed text is never echoed: it is often a password, and the caller already has it.
-              text: `✅ Typed ${args.text.length} character${args.text.length === 1 ? '' : 's'} into ${via}.`,
+              text: (args.testLogin
+                ? `✅ Typed the ${args.part === 'user' ? 'user name' : 'password'} of the saved test login "${args.testLogin}" into ${via}.`
+                : `✅ Typed ${value.length} character${value.length === 1 ? '' : 's'} into ${via}.`) +
+                (target.note ? `\n${target.note}` : ''),
             },
           ],
         };
@@ -1152,7 +1276,7 @@ export function registerInspectionTools(server: McpServer): void {
         await clearElement(args.handle, target.elementId);
         const via = args.elementId ? `element ${args.elementId}` : `${args.strategy}: "${args.selector}"`;
         return {
-          content: [{ type: 'text' as const, text: `✅ Cleared ${via}.` }],
+          content: [{ type: 'text' as const, text: `✅ Cleared ${via}.${target.note ? `\n${target.note}` : ''}` }],
         };
       } catch (e) {
         return {
@@ -1277,10 +1401,12 @@ export function registerInspectionTools(server: McpServer): void {
       if (mobileErr) return mobileErr;
       try {
         const result = await launchApp(args.handle, args.packageName, args.activity, args.launchArguments);
+        setInspectionApp(args.handle, args.packageName, args.activity);
+        const mapLine = recordAfterAction(args.handle, null, 'launch');
         return {
           content: [{
             type: 'text' as const,
-            text: `✅ ${result}.\n\nCall take_inspection_screenshot to verify the app is in the foreground.`,
+            text: `✅ ${result}.${mapLine ? `\n${mapLine}` : ''}\n\nCall take_inspection_screenshot to verify the app is in the foreground.`,
           }],
         };
       } catch (e) {
@@ -1303,7 +1429,8 @@ export function registerInspectionTools(server: McpServer): void {
   server.tool(
     'press_back',
     'Navigate back one screen. Android: presses the Back button (also dismisses keyboards and dialogs). ' +
-    'iOS: performs the left-edge back swipe (the platform convention — iOS has no Back button).',
+    'iOS (no Back button): taps the navigation-bar button labelled Back / Close / Cancel, else the first one unless it ' +
+    'is a logout, sign-out or delete, else the left-edge back swipe.',
     {
       handle: z.string().describe('Session handle from start_inspection_session.'),
     },
@@ -1312,10 +1439,11 @@ export function registerInspectionTools(server: McpServer): void {
       if (mobileErr) return mobileErr;
       try {
         const result = await pressBack(args.handle);
+        const mapLine = recordAfterAction(args.handle);
         return {
           content: [{
             type: 'text' as const,
-            text: `✅ ${result}.\n\nCall take_inspection_screenshot to verify the result.`,
+            text: `✅ ${result}.${mapLine ? `\n${mapLine}` : ''}\n\nCall take_inspection_screenshot to verify the result.`,
           }],
         };
       } catch (e) {
@@ -1323,6 +1451,122 @@ export function registerInspectionTools(server: McpServer): void {
           content: [{ type: 'text' as const, text: `Error pressing back: ${(e as Error).message}` }],
           isError: true,
         };
+      }
+    }
+  );
+
+  // ── go_to_screen ──────────────────────────────────────────────────────────
+  server.tool(
+    'go_to_screen',
+    'Take a guided session to a screen of its map by replaying the stored route: the app is launched, logged in with a saved ' +
+    'test login when the map has a login, and each step is tapped (scrolling to steps below the fold). Use it instead of ' +
+    'tapping through screens the map already knows (a session started with mapFrom, or screens already visited). A route ' +
+    'that writes data or that today\'s safety rules forbid is refused, with why; a step that is not found means the app ' +
+    'changed there.',
+    {
+      handle: z.string().describe('Session handle from start_inspection_session.'),
+      screen: z.string().describe('The screen\'s title in the map (as the map answers list it).'),
+      testLogin: z.string().optional().describe('NAME of a test login saved with "setup app-login <name>", when the app shows its login screen. Never a password from the chat.'),
+    },
+    async (args) => {
+      try {
+        let login: { username: string; password: string } | undefined;
+        if (args.testLogin) {
+          const r = resolveAppLogin(args.testLogin, setupCommand());
+          if (!r.username || !r.password) return { content: [{ type: 'text' as const, text: `Error: ${r.reason}. Nothing was done.` }], isError: true };
+          login = { username: r.username, password: r.password };
+        }
+        const result = await goToMappedScreen(args.handle, args.screen, {
+          launch: (appId, activity) => launchApp(args.handle, appId, activity),
+          find: (using, value) => findFirstElementId(args.handle, using, value),
+          tap: (elementId) => tapElement(args.handle, elementId),
+          type: (elementId, text) => typeIntoElement(args.handle, elementId, text),
+          swipeUp: async () => {
+            const size = await getWindowSize(args.handle);
+            const x = Math.round(size.width / 2);
+            await swipeScreen(args.handle, x, Math.round(size.height * 0.8), x, Math.round(size.height * 0.3), 500);
+          },
+          // The user leads a guided session: a route they took to reach a screen ("Bill Pay") replays, write words or not.
+          // Still refused: a route that changed data, and destructive, store and form-commit steps (unsafePath with writes
+          // allowed keeps those).
+          unsafePath: (m, x) => {
+            const changed = x.path.map((st, k) => ({ st, from: screenAtPath(m, x.path.slice(0, k)) }))
+              .find(({ st, from }) => from?.navigation.some((n) => n.label === st.label && (n.changedData || n.userWrite)));
+            return changed ? `reached only through "${changed.st.label}", which changed data when it was followed` : unsafePath(m, x, true);
+          },
+          ...(login ? { login } : {}),
+        });
+        return { content: [{ type: 'text' as const, text: `${result.ok ? '✅' : '⚠️'} ${result.text}` }], ...(result.ok ? {} : { isError: true }) };
+      } catch (e) {
+        return { content: [{ type: 'text' as const, text: `Error going to the screen: ${(e as Error).message}` }], isError: true };
+      }
+    }
+  );
+
+  // ── check_locators ────────────────────────────────────────────────────────
+  server.tool(
+    'check_locators',
+    'Test debugging: check a failing test\'s locators on the phone\'s screen NOW (after go_to_screen took the session to the ' +
+    'screen before the failing step). For each locator: how many elements it finds; for one that finds nothing, the real ' +
+    'elements it most likely meant (same label, an id that shares its words, a similar label), each with a locator to use ' +
+    'instead. Give each locator\'s step label (what the step says it taps or reads, e.g. "Get started"): it is the strongest ' +
+    'clue when an id was renamed. With screen (a screen of the session\'s map): whether the phone shows it, and what differs ' +
+    '(routes and fields added or gone, controls whose locator changed). Read-only: nothing is tapped or typed.',
+    {
+      handle: z.string().describe('Session handle from start_inspection_session.'),
+      locators: z.array(z.object({
+        using: z.string().describe('Strategy: id, accessibility id, xpath, -android uiautomator, -ios predicate string, …'),
+        value: z.string().describe('The locator as the test has it.'),
+        step: z.string().optional().describe('What the step taps or reads, in words ("Get started", "the Saved tab").'),
+      })).min(1).max(10).describe('The test\'s locators to check (the failing one first).'),
+      screen: z.string().optional().describe('A screen of the session\'s map to compare the phone\'s screen with (its title).'),
+      outputFormat: z.enum(['json', 'human']).optional().default('human'),
+    },
+    async (args) => {
+      const mobileErr = requireMobileSession(args.handle, 'check_locators');
+      if (mobileErr) return mobileErr;
+      try {
+        const sess = requireSession(args.handle);
+        const platform = sess.platform as 'android' | 'ios';
+        const cmp = args.screen ? await compareWithMapScreen(args.handle, args.screen) : null;
+        const els = cmp?.read.els ?? parseScreen(await getPageSource(args.handle), platform);
+        const results = [];
+        for (const l of args.locators) {
+          let count = 0, error: string | undefined;
+          try { count = await countElements(args.handle, l.using, l.value); } catch (e) { error = (e as Error).message.slice(0, 240); }
+          const candidates = count === 0 ? nearestElements(els, platform, l, l.step) : [];
+          results.push({ using: l.using, value: l.value, ...(l.step ? { step: l.step } : {}), found: count, ...(error ? { error } : {}), ...(candidates.length ? { candidates } : {}) });
+        }
+        const lines: string[] = [];
+        if (args.screen && !cmp) lines.push(`This session has no map, so "${args.screen}" cannot be compared (start it with mapFrom).`);
+        if (cmp) {
+          lines.push(cmp.target
+            ? (cmp.shown ? `The phone shows "${cmp.target}".` : `The phone does NOT show "${cmp.target}"${cmp.known ? `: it shows the map's "${cmp.known}"` : ': it shows a screen the map does not know'}.`)
+            : `No screen "${args.screen}" in the session's map${cmp.known ? `; the phone shows the map's "${cmp.known}"` : ''}.`);
+          const diff = [
+            cmp.routesGone.length ? `routes gone: ${cmp.routesGone.join(', ')}` : '',
+            cmp.routesAdded.length ? `routes added: ${cmp.routesAdded.join(', ')}` : '',
+            cmp.fieldsGone.length ? `fields gone: ${cmp.fieldsGone.join(', ')}` : '',
+            cmp.fieldsAdded.length ? `fields added: ${cmp.fieldsAdded.join(', ')}` : '',
+            ...cmp.locatorsChanged.map((c) => `"${c.label}" is now ${c.after} (was ${c.before})`),
+          ].filter(Boolean);
+          if (cmp.target && diff.length) lines.push(`Against the map: ${diff.join('; ')}.`);
+        }
+        for (const r of results) {
+          const head = `${r.step ? `"${r.step}" ` : ''}${r.using}=${r.value}`;
+          if (r.error) lines.push(`- ${head}: the driver refused it (${r.error}): the locator itself is invalid.`);
+          else if (r.found === 1) lines.push(`- ${head}: found.`);
+          else if (r.found > 1) lines.push(`- ${head}: finds ${r.found} elements; a test taps the first.`);
+          else lines.push(`- ${head}: finds nothing.${r.candidates?.length ? ` Most likely meant: ${r.candidates.map((c, i) => `${i + 1}) "${c.label}" ${c.locator.using}=${c.locator.value} (${c.why})`).join('; ')}.` : ' No element on this screen looks like it: the screen itself may be another (go_to_screen, or check screen).'}`);
+        }
+        const mapId = inspectionMapId(args.handle);
+        if (mapId && results.some((r) => r.candidates?.length)) lines.push(`To keep a fix for a test generated from map ${mapId}: show the user the old and the new locator; on their yes, record it with app_map_flows jobId ${mapId} repair { flowId, changes: [{ from, to, label }] } (to = the candidate exactly as above), then regenerate the test from the map. Never edit the test by hand, and never change a step's expected screen or a check.`);
+        lines.push('Check a candidate against the step\'s intent before using it: the label it shows must be what the step means. Proof so far: level 2 when every locator is found (locators checked on the device, not run).');
+        const text = lines.join('\n');
+        if (args.outputFormat === 'json') return { content: [{ type: 'text' as const, text: JSON.stringify({ ...(cmp ? { screen: { target: cmp.target, shown: cmp.shown, known: cmp.known, routesAdded: cmp.routesAdded, routesGone: cmp.routesGone, fieldsAdded: cmp.fieldsAdded, fieldsGone: cmp.fieldsGone, locatorsChanged: cmp.locatorsChanged } } : {}), locators: results }, null, 2) }] };
+        return { content: [{ type: 'text' as const, text }] };
+      } catch (e) {
+        return { content: [{ type: 'text' as const, text: `Error checking the locators: ${(e as Error).message}` }], isError: true };
       }
     }
   );
@@ -1447,7 +1691,13 @@ export function registerInspectionTools(server: McpServer): void {
     },
     async (args) => {
       try {
-        const result = await scrollToElement(args.handle, args.strategy, args.selector, args.direction ?? 'up', args.maxSwipes ?? 8);
+        // A bare Android id (one the app sets itself) is searched by attribute from the start: the id strategy does not
+        // find it on Appium Server, and a retry would repeat every swipe.
+        const byAttr = appSetIdFallback(args.handle, args.strategy, args.selector);
+        const result = byAttr
+          ? await scrollToElement(args.handle, 'xpath', byAttr, args.direction ?? 'up', args.maxSwipes ?? 8)
+          : await scrollToElement(args.handle, args.strategy, args.selector, args.direction ?? 'up', args.maxSwipes ?? 8);
+        const idNote = byAttr ? appSetIdNote(args.selector, byAttr).replace(/^Found by/, 'Searched by') : '';
         if (result.found && result.element) {
           const e = result.element;
           const lines = [
@@ -1458,12 +1708,13 @@ export function registerInspectionTools(server: McpServer): void {
             e.bounds ? `  bounds:       ${e.bounds}` : '',
             '',
             `To interact: tap_element(handle="${args.handle}", elementId="${e.elementId}")`,
+            idNote,
           ].filter(Boolean);
           return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
         }
         const reason = result.reachedEnd
-          ? `reached the end of the scrollable content after ${result.swipesUsed} swipes`
-          : `gave up after ${result.swipesUsed} swipes (maxSwipes)`;
+          ? `reached the end of the scrollable content after ${result.swipesUsed} swipe${result.swipesUsed === 1 ? '' : 's'}`
+          : `gave up after ${result.swipesUsed} swipe${result.swipesUsed === 1 ? '' : 's'} (maxSwipes)`;
         return {
           content: [{ type: 'text' as const, text: `Element not found — ${reason}.\n\nVerify the selector with get_element_tree, or try direction="${(args.direction ?? 'up') === 'up' ? 'down' : 'up'}".` }],
         };
@@ -1527,7 +1778,7 @@ export function registerInspectionTools(server: McpServer): void {
         }
         await hideKeyboard(args.handle);
         // The hide command can "succeed" with the keyboard still up — an iOS number pad on a phone left in landscape
-        // stayed shown. Check again rather than claim success.
+        // can stay shown. Check again rather than claim success.
         // Re-check a few times: the hide animation can still be running on the first read.
         let stillShown = false;
         for (let attempt = 0; attempt < 3; attempt++) {
@@ -1569,13 +1820,15 @@ export function registerInspectionTools(server: McpServer): void {
     'clear_web_cache (seetest:client.hybridClearCache — drops the cache of the app\'s webviews; both modes), ' +
     'permissions (Android, Appium Server: list the app\'s requested / granted / denied runtime permissions; with ' +
     'permissionAction grant or revoke and permissions, change them first — only permissions the app declares can change, ' +
-    'and revoking one makes Android kill the app, so relaunch it with launch_app afterwards). ' +
+    'and revoking one makes Android kill the app, so relaunch it with launch_app afterwards), ' +
+    'version (the INSTALLED app\'s version on this phone, read-only: Android versionName + versionCode, iOS ' +
+    'CFBundleShortVersionString + CFBundleVersion; packageName, else the session\'s app; Appium Server only). ' +
     'NOTE on Grid sessions: query_state/current report only the foreground activity (Android) or are unavailable (iOS); deep_link is best-effort; ' +
     'background, is_installed and install are Appium Server only. To relaunch after terminate, use launch_app.',
     {
       handle: z.string().describe('Session handle from start_inspection_session.'),
       action: z
-        .enum(['terminate', 'clear_data', 'query_state', 'deep_link', 'background', 'is_installed', 'current', 'install', 'clear_web_cache', 'permissions'])
+        .enum(['terminate', 'clear_data', 'query_state', 'deep_link', 'background', 'is_installed', 'current', 'install', 'clear_web_cache', 'permissions', 'version'])
         .describe('Lifecycle action to perform.'),
       permissionAction: z.enum(['list', 'grant', 'revoke']).optional().describe('For permissions: list (default), grant or revoke.'),
       permissions: z.array(z.string()).optional().describe('For permissions grant/revoke: full names, e.g. ["android.permission.CAMERA"].'),
@@ -1605,6 +1858,19 @@ export function registerInspectionTools(server: McpServer): void {
               type: 'text' as const,
               text: `${changed}Granted: ${p.granted.join(', ') || '(none)'}\nDenied: ${p.denied.join(', ') || '(none)'}\nRequested: ${p.requested.join(', ') || '(none)'}` +
                 (act === 'revoke' ? '\nAndroid kills an app when one of its permissions is revoked — relaunch it with launch_app.' : ''),
+            }],
+          };
+        }
+        if (args.action === 'version') {
+          const appId = args.packageName ?? requireSession(args.handle).appPackage;
+          if (!appId) return { content: [{ type: 'text' as const, text: 'Error: version requires packageName (Android package or iOS bundle id): this session names no app.' }], isError: true };
+          const v = await installedAppVersion(args.handle, appId);
+          const iosNames = v.source === 'mobile: listApps';
+          return {
+            content: [{
+              type: 'text' as const,
+              text: `${appId} installed on this device: version ${v.name ?? '(no version name)'}` +
+                `${v.code ? ` (${iosNames ? 'build' : 'versionCode'} ${v.code})` : ''}. Read with ${v.source}.`,
             }],
           };
         }
@@ -1703,7 +1969,7 @@ export function registerInspectionTools(server: McpServer): void {
             if (!args.style) return { content: [{ type: 'text' as const, text: 'Error: set_appearance requires style (dark|light).' }], isError: true };
             const now = await setAppearance(args.handle, args.style);
             if (now !== args.style) {
-              return { content: [{ type: 'text' as const, text: `⚠️ Requested ${args.style} but the device reports ${now} afterwards — this device/OS build does not honour the ${requireSession(args.handle).platform === 'ios' ? 'appearance' : 'night-mode (cmd uimode)'} switch (seen on one Android phone live). Toggle dark mode in the device Settings app instead.` }], isError: true };
+              return { content: [{ type: 'text' as const, text: `⚠️ Requested ${args.style} but the device reports ${now} afterwards — this device/OS build does not honour the ${requireSession(args.handle).platform === 'ios' ? 'appearance' : 'night-mode (cmd uimode)'} switch. Toggle dark mode in the device Settings app instead.` }], isError: true };
             }
             const original = requireSession(args.handle).originalAppearance;
             const reminder = original && original === now ? ` This is the appearance the device started with.` : ` Set it back${original ? ` to ${original}` : ''} before stopping the session.`;
@@ -1712,7 +1978,7 @@ export function registerInspectionTools(server: McpServer): void {
           case 'accessibility_audit': {
             const findings = await accessibilityAudit(args.handle);
             // Name the element each finding is about: five identical "will not be able to change the font size of this
-            // element" lines could not be acted on. XCUITest sends it as elementDescription.
+            // element" lines cannot be acted on. XCUITest sends it as elementDescription.
             const firstLine = (v: unknown, max: number) => String(v ?? '').split('\n')[0].trim().slice(0, max);
             const lines = findings.slice(0, 30).map((f, i) => {
               const what = firstLine(f.detailedDescription ?? f.compactDescription, 200);
@@ -1939,8 +2205,8 @@ export function registerInspectionTools(server: McpServer): void {
     '(startHarRecording → stopHarRecording) and kind "device_log" captures logcat/syslog for exactly the window between ' +
     'start and stop (startLoggingDevice → stopLoggingDevice). stop returns the repository file (id, size) to fetch with ' +
     'download_repository_file / get_repository_file_download_command. The HAR is a ZIP containing har.json. CAVEAT: with ' +
-    'NV tunneling on for the device (every device on this tenant) the platform records NO HAR entries — the file comes ' +
-    'back ~290 bytes and the response says so; use a performance transaction for network byte counts. Works on Appium ' +
+    'NV tunneling on for the device the platform records NO HAR entries — the file comes ' +
+    'back nearly empty and the response says so; use a performance transaction for network byte counts. Works on Appium ' +
     'Server and Appium Grid sessions. For an unbounded in-session read without a file, use get_device_log.',
     {
       handle: z.string().describe('Session handle from start_inspection_session.'),

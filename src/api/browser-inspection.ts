@@ -41,27 +41,27 @@ export interface BrowserSessionOptions {
   os?: string;
   reportName?: string;
   /** W3C acceptInsecureCerts — load sites with self-signed/untrusted certificates (works on
-   *  Chrome, Firefox, MicrosoftEdge and Safari against self-signed.badssl.com). */
+   *  Chrome, Firefox, MicrosoftEdge and Safari). */
   acceptInsecureCerts?: boolean;
   /** Capture console messages, uncaught JS errors and failed requests over WebDriver BiDi (default true where the
-   *  browser supports it — see BIDI_BROWSERS; never on Safari, which hangs the session request). */
+   *  browser supports it — see BIDI_BROWSERS; never on Safari, which does not support it here). */
   captureEvents?: boolean;
-  /** Mobile browser on a cloud phone: Chrome on Android, Safari on iOS (on Appium Server and
-   *  Appium Grid projects — navigate/title/find/text/source/screenshot all work; Grid sessions answer in JWP). */
+  /** Mobile browser on a cloud phone: Chrome on Android, Safari on iOS (works on Appium Server and
+   *  Appium Grid projects; Grid sessions answer in JWP). */
   mobile?: { platform: 'android' | 'ios'; deviceQuery?: string; region?: string };
   /** Phones only: seconds without a command before the platform ends the session (newCommandTimeout). */
   idleTimeoutSeconds?: number;
 }
 
 /**
- * Idle limits of browser sessions (no idle setting sent). Desktop Chrome was alive
+ * Idle limits of browser sessions, with no idle setting sent. Desktop Chrome was alive
  * after 280 s idle and gone at 300 s (Firefox and Safari gone at 300 s too); newCommandTimeout does not extend it (gone
  * by 420 s with 300 sent), so it is the platform's fixed limit. Phone browsers (Android Chrome, iOS Safari) were gone
- * before 90 s — like inspection sessions before 2.4.5 — and alive after 291 s once newCommandTimeout 300 was sent.
+ * before 90 s, and stayed alive once newCommandTimeout 300 was sent.
  */
 export const DESKTOP_BROWSER_IDLE_SECONDS = 300;
 
-/** Mobile browser sessions can take ~25–55 s to allocate a phone (live); give the platform up to 150 s. */
+/** Mobile browser sessions can take ~25–55 s to allocate a phone; give the platform up to 150 s. */
 export const MOBILE_BROWSER_TIMEOUT_MS = 180_000;
 
 /** W3C sessions route /execute/sync; JWP (Appium Grid phones) only /execute. */
@@ -101,7 +101,7 @@ export async function createBrowserInspectionSession(
   const caps: Record<string, unknown> = {
     browserName,
     'digitalai:accessKey': accessKey,
-    // digitalai:testName names the report; digitalai:reportName is ignored by the platform.
+    // digitalai:testName names the report; digitalai:reportName does not.
     'digitalai:testName': reportName,
   };
   if (mobile) {
@@ -146,7 +146,7 @@ export async function createBrowserInspectionSession(
   const value = res.data.value ?? {};
   const isW3c = value.capabilities != null || !mobile;
   const sessionCaps: Record<string, unknown> = value.capabilities ?? value ?? {};
-  // JWP puts the Grid's CLOUD-SID at the top level; the caps may carry the agent's own sessionId (wrong one to use).
+  // JWP puts the session id to use at the top level; the caps may carry a different sessionId that must not be used.
   const gridSessionId: string = res.data.sessionId ?? value.sessionId ?? '';
 
   if (!gridSessionId) {
@@ -204,7 +204,7 @@ export async function createBrowserInspectionSession(
   // Console/network capture. A failure here never fails the session — it is reported on the session instead.
   if (mobile) session.browserEvents = 'unavailable: not on mobile browsers (desktop chrome, MicrosoftEdge, firefox and opera only)';
   else if (opts.captureEvents === false) session.browserEvents = 'off';
-  else if (!BIDI_BROWSERS.has(browserName)) session.browserEvents = `unavailable: ${browserName} is not supported (Safari does not answer a BiDi session request)`;
+  else if (!BIDI_BROWSERS.has(browserName)) session.browserEvents = `unavailable: ${browserName} is not supported for console and network capture`;
   else {
     const ws = sessionCaps['webSocketUrl'];
     const problem = typeof ws === 'string' ? await startBrowserEventCapture(handle, ws) : 'the platform returned no webSocketUrl';
@@ -220,7 +220,7 @@ export function browserVersionFromUserAgent(ua: string): string | null {
 }
 
 /**
- * A site with a self-signed / untrusted certificate (for example self-signed.badssl.com):
+ * A site with a self-signed / untrusted certificate:
  * Firefox refuses the navigation with "insecure certificate"; Chrome and Edge load a page titled "Privacy error" and
  * Safari one titled "This Connection Is Not Private", with no WebDriver error. Returns guidance, or null.
  */
@@ -330,10 +330,10 @@ var extractDOM = function(root, depth) {
   var nodes = root.querySelectorAll('*');
   for (var i = 0; i < nodes.length; i++) {
     var el = nodes[i];
-    // SVG elements keep lowercase tagNames ("path"), so compare upper-cased — the skip never applied to them before.
+    // SVG elements keep lowercase tagNames ("path"), so compare upper-cased.
     if (skipTags[el.tagName.toUpperCase()]) continue;
     // Decorative content: SVG internals and aria-hidden subtrees, unless the element itself is actionable
-    // (otherwise an icon's <path id="q"> was the first "interactive element" on example.com).
+    // (an icon's <path> must not be listed as an interactive element).
     var tabindex = el.getAttribute('tabindex');
     var actionable = el.getAttribute('role') || el.hasAttribute('onclick') || (tabindex !== null && tabindex !== '-1');
     if (!actionable && el.closest && (el.closest('svg') || el.closest('[aria-hidden="true"]'))) continue;
@@ -406,8 +406,8 @@ export async function getPageDom(
   }
 
   // The walker extracts interactive elements whether or not shadow roots exist, so "auto" always uses it — the tool
-  // promises structured elements by default. (Before, on a standard page "auto" returned only a raw-HTML
-  // length, no elements and no HTML.) "never" remains the fast raw-HTML path.
+  // promises structured elements by default.
+  // "never" remains the fast raw-HTML path.
   const useWalker = shadowMode !== 'never';
 
   // Phase 2a: element extraction (recursive JS walker — descends into shadow roots when present)

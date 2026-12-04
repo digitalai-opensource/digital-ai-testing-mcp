@@ -1,6 +1,6 @@
 /**
  * Background report jobs and the time estimates that decide when create_report offers one.
- * Estimates are calibrated against a real reporter (see src/api/report-recipes.ts).
+ * Estimates are calibrated constants (see src/api/report-recipes.ts).
  */
 import { describe, it, beforeEach, afterEach } from 'vitest';
 import assert from 'node:assert/strict';

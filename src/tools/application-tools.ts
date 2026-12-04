@@ -24,15 +24,15 @@ import { serverFsDownloadNotice, serverFsOutputParam, commandGeneratorNotice, lo
 import { getDeploymentMode } from '../utils/deployment-mode.js';
 import { buildDownloadCommand } from '../utils/download-command.js';
 import { applyMaxResults, appendTruncationNotice, withPaging } from '../utils/pagination.js';
-import { formatApplicationList } from '../utils/response-formatter.js';
+import { formatApplicationList, appUploadedAt } from '../utils/response-formatter.js';
 import { outputFormatParam, respond } from '../utils/output-format.js';
 import { commandPayload, PLAINTEXT_KEY_WARNING } from '../utils/command-payload.js';
 import { getActiveAccessKey, getActiveUrl, getActiveAuthScheme } from '../api/client.js';
 import { peekActiveAccessInfo } from '../api/access-level.js';
 import { isKnownNotCloudAdmin } from '../utils/access-level.js';
 
-// v43 Fix C — structured (not prose) test-creation guidance, attached to the entry-point
-// tools an agent calls first when building a test. The doc's argument: agents treat a
+// Structured (not prose) test-creation guidance, attached to the entry-point
+// tools an agent calls first when building a test. Agents treat a
 // structured response field as fact to act on, but treat description prose as background
 // context. `liveInspectionSession` is the one selector source the MCP can actually verify.
 function testCreationGuidance() {
@@ -52,26 +52,94 @@ function testCreationGuidance() {
   };
 }
 
+type App = Awaited<ReturnType<typeof getApplications>>[number];
+/**
+ * The key's project. `hidesProjects`: a project role's key gets builds with an EMPTY project list although the list
+ * is already scoped to its own project, so an empty list there means "not shown to this role", not "in no project".
+ */
+interface ActiveProject { id: number; name: string; hidesProjects: boolean }
+const projectsHidden = (a: App, project: ActiveProject) => project.hidesProjects && !(a.projectsInfo?.length);
+const inProject = (a: App, project: ActiveProject) => (a.projectsInfo ?? []).some((p) => p.id === project.id) || projectsHidden(a, project);
+export const HIDDEN_PROJECTS_NOTE = (name: string) =>
+  `The project list of a build is not visible to this role; this list holds the builds of your project "${name}".`;
+
+async function activeProjectOf(): Promise<ActiveProject | undefined> {
+  try {
+    const me = await getMyAccountInfo();
+    return me?.project?.id != null ? { id: me.project.id, name: me.project.name, hidesProjects: !!me.role && me.role !== 'Admin' } : undefined;
+  } catch {
+    return undefined; // unknown project: list everything, as before
+  }
+}
+
+/**
+ * The active project's matches when it has any; otherwise every match, with a note that they are in other projects.
+ * Undefined (no scoping) when the project is unknown or the records carry no project assignments.
+ */
+async function projectScope(apps: App[], project: ActiveProject | undefined): Promise<{ apps: App[]; info: Record<string, unknown> & { note: string } } | undefined> {
+  if (!apps.length || !apps.some((a) => a.projectsInfo)) return undefined;
+  if (!project) return undefined;
+  const mine = apps.filter((a) => inProject(a, project));
+  const elsewhere = apps.length - mine.length;
+  if (mine.length) {
+    return {
+      apps: mine,
+      info: {
+        project: project.name, searched: 'active project', otherProjectMatches: elsewhere,
+        note: `Searched your active project "${project.name}".` +
+          (elsewhere ? ` ${elsewhere} more match(es) are in other projects only (allProjects: true lists them).` : ''),
+      },
+    };
+  }
+  return {
+    apps,
+    info: {
+      project: project.name, searched: 'all projects (none in the active project)', otherProjectMatches: elsewhere,
+      note: `Nothing in your active project "${project.name}" matches; these are in OTHER projects. Install, inspection and ` +
+        `exploration run in "${project.name}" and cannot use them as they are: ASK THE USER whether to assign one to ` +
+        `"${project.name}" (assign_app_to_project) or upload the build there. Never switch_environment on your own.`,
+    },
+  };
+}
+
+/** When the build is not in the active project: names the same build there (same identifier, release and build), if any. */
+export async function projectNoteFor(app: App): Promise<string | undefined> {
+  if (!app.projectsInfo) return undefined;
+  const project = await activeProjectOf();
+  if (!project || inProject(app, project)) return undefined;
+  const same = await getApplications(app.packageName ? { packageName: app.packageName } : app.bundleIdentifier ? { bundleIdentifier: app.bundleIdentifier } : {})
+    .then((l) => l.filter((a) => a.id !== app.id && inProject(a, project) && a.osType === app.osType &&
+      String(a.releaseVersion) === String(app.releaseVersion) && String(a.buildVersion) === String(app.buildVersion)))
+    .catch(() => [] as App[]);
+  if (same.length) {
+    return `This build is not in your active project "${project.name}". The same build (release ${app.releaseVersion}, build ` +
+      `${app.buildVersion}) IS there: use ID ${same.map((a) => a.id).join(' or ')} instead.`;
+  }
+  return `This build is not in your active project "${project.name}": install, inspection and exploration run there and ` +
+    `cannot use it. ASK THE USER whether to assign it to "${project.name}" (assign_app_to_project) or upload the build there. ` +
+    'Never switch_environment on your own.';
+}
+
 export function registerApplicationTools(server: McpServer): void {
   server.tool(
     'list_applications',
-    'Lists and searches the app repository. Use nameContains to find apps by name (e.g. "ExperiBank", "demo") without needing a bundle ID or package name. ' +
+    'Lists and searches the app repository. Use nameContains to find apps by name (e.g. "shop", "checkout") without needing a bundle ID or package name. ' +
     'Returns app IDs needed by install_application, assign_app_to_project, and get_application_info. ' +
     'TEST-CREATION NOTE: if this lookup is the first step of creating a test, decide the MODE before going further — ' +
     'autonomous (get_test_boilerplate: specific intent + selectors from source or a session) vs interactive ' +
     '(start_inspection_session: vague intent, "let\'s decide as we go", no source access). If unsure, ask the user which they want. ' +
-    'Each result lists its project assignments — when several uploads share a name, PREFER the one assigned to your active project ' +
-    '(install and inspection sessions run in the active project context and fail for apps assigned only elsewhere). ' +
+    'Searches YOUR ACTIVE PROJECT first (install, inspection and exploration run there and fail for apps assigned only elsewhere); ' +
+    'only when nothing there matches does it list matches from other projects, and says so. allProjects: true lists every project. ' +
     'Also filterable by platform (ios/android), package name, bundle identifier, file type (apk/ipa/aab), and simulator flag. ' +
-    'Covers the full app catalog — browse uploaded applications, find a specific version, or search for a demo app.',
+    'Covers the full app catalog — browse uploaded applications, or find a specific version of the user’s app.',
     {
       nameContains: z
         .string()
         .optional()
         .describe(
           'Filter by name — partial, case-insensitive match on the display name, package name, bundle identifier, ' +
-          'unique name or internal name. E.g. "ExperiBank" also finds the Android demo app whose display name is ' +
-          '"SeeTestDemoApp" but whose package is com.experitest.ExperiBank. Combine with osType to narrow to a platform.'
+          'unique name or internal name. E.g. "acme" also finds an app displayed as "Shop" whose package is com.acme.shop. ' +
+          'Combine with osType to narrow to a platform.'
         ),
       osType: osTypeLower().optional().describe("Filter by platform: 'ios' or 'android'."),
       packageName: z.string().optional().describe('Filter by Android package name (exact server-side filter).'),
@@ -96,9 +164,13 @@ export function registerApplicationTools(server: McpServer): void {
         .optional()
         .default(50)
         .describe('Maximum number of results to return (default: 50, max: 500).'),
+      allProjects: z
+        .boolean()
+        .optional()
+        .describe('List matches from every project, not only your active one. Default false: the active project first, other projects only when it has no match.'),
       outputFormat: outputFormatParam,
     },
-    async ({ nameContains, osType, packageName, bundleIdentifier, uniqueName, fileType, isForSimulator, sortBy, sortOrder, maxResults, outputFormat }) => {
+    async ({ nameContains, osType, packageName, bundleIdentifier, uniqueName, fileType, isForSimulator, sortBy, sortOrder, maxResults, allProjects, outputFormat }) => {
       try {
         let apps = await getApplications({
           osType,
@@ -110,13 +182,17 @@ export function registerApplicationTools(server: McpServer): void {
         });
         if (nameContains) {
           // Display name alone is not enough: the Android ExperiBank demo is "SeeTestDemoApp" by display name and only
-          // its package (com.experitest.ExperiBank) carries the name the user knows (otherwise an
-          // agent can conclude "no Android ExperiBank exists" and stop).
+          // its package (com.experitest.ExperiBank) carries the name the user knows.
           const q = nameContains.toLowerCase();
           apps = apps.filter(a =>
             [a.applicationName, a.name, a.packageName, a.bundleIdentifier, a.uniqueName].some(v => (v ?? '').toLowerCase().includes(q))
           );
         }
+        // Project first: a build in another project cannot be installed, inspected or explored from this one, and the
+        // same build often exists in several projects.
+        const project = await activeProjectOf();
+        const scope = allProjects ? undefined : await projectScope(apps, project);
+        if (scope) apps = scope.apps;
         if (sortBy) {
           apps = [...apps].sort((a, b) => {
             if (sortBy === 'createdAt') {
@@ -132,6 +208,7 @@ export function registerApplicationTools(server: McpServer): void {
           apps = [...apps].sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
         }
         const paged = applyMaxResults(apps, maxResults);
+        const hidden = project ? paged.items.some((a) => projectsHidden(a, project)) : false;
         const structured: Record<string, unknown> = {
           applications: paged.items.map(a => ({
             id: a.id,
@@ -139,11 +216,16 @@ export function registerApplicationTools(server: McpServer): void {
             identifier: a.osType === 'IOS' ? (a.bundleIdentifier ?? null) : (a.packageName ?? null),
             osType: a.osType,
             version: a.releaseVersion,
-            uploadedAt: a.createdAtFormatted || new Date(a.createdAt).toISOString().slice(0, 10),
+            ...(a.buildVersion != null && a.buildVersion !== '' ? { buildVersion: a.buildVersion } : {}),
+            ...(a.uniqueName ? { uniqueName: a.uniqueName } : {}),
+            ...(a.osType === 'IOS' && typeof a.isForSimulator === 'boolean' ? { isForSimulator: a.isForSimulator } : {}),
+            uploadedAt: appUploadedAt(a),
             // Install/inspection run in the ACTIVE project context — pick a copy
-            // assigned to it when several uploads share a name (v36).
-            projects: (a.projectsInfo ?? []).map(p => p.name),
+            // assigned to it when several uploads share a name. A project role sees an empty list: left out, see projectsNote.
+            ...(project && projectsHidden(a, project) ? {} : { projects: (a.projectsInfo ?? []).map(p => p.name) }),
           })),
+          ...(hidden && project ? { projectsNote: HIDDEN_PROJECTS_NOTE(project.name) } : {}),
+          ...(scope && { scope: scope.info }),
           _testCreationGuidance: testCreationGuidance(),
         };
         if (paged.total === 0) {
@@ -153,16 +235,16 @@ export function registerApplicationTools(server: McpServer): void {
             doNotSubstitute:
               'Tell the user this app is not in the repository and ASK how to proceed. Do not search for a look-alike and build against ' +
               'it: a different package with a similar name, a demo banking app, or a matching activity name is not the user\'s app ' +
-              '(fidelity finding: an agent substituted the ExperiBank demo for com.digitalai.bank because both had a .LoginActivity).',
+              '(a shared activity name such as .LoginActivity is not evidence that two apps are the same).',
             suggestion: 'Ask the user if this is a public store app they want to test. If yes, install it directly onto a farm device without needing a repository upload.',
-            androidFlow: 'start_inspection_session(no appId) → app_control(action:"deep_link", url:"market://details?id=<packageName>") — returns 500 but succeeds on-device, ignore the error → take_inspection_screenshot to verify Play Store opened → find_elements(xpath,"//*[@content-desc=\'Install\']") + tap_element',
-            iosFlow: 'start_inspection_session(no appId) → launch_app(packageName:"com.apple.AppStore") — itms-apps:// deep links return 500 on Grid iOS (confirmed), use launch_app instead → take_inspection_screenshot — if consent/onboarding screen with disabled buttons appears, stop session and use open_mobile_studio for manual interaction → user taps GET (Face ID/Touch ID cannot be automated). iOS numeric App Store ID is in the apps.apple.com URL after /id.',
+            androidFlow: 'start_inspection_session(no appId) → app_control(action:"deep_link", url:"market://details?id=<packageName>") — the call may report an error even though the Play Store opens on the device; continue → take_inspection_screenshot to verify Play Store opened → find_elements(xpath,"//*[@content-desc=\'Install\']") + tap_element',
+            iosFlow: 'start_inspection_session(no appId) → launch_app(packageName:"com.apple.AppStore") — itms-apps:// deep links are not supported on Appium Grid iOS, use launch_app instead → take_inspection_screenshot — if consent/onboarding screen with disabled buttons appears, stop session and use open_mobile_studio for manual interaction → user taps GET (Face ID/Touch ID cannot be automated). iOS numeric App Store ID is in the apps.apple.com URL after /id.',
             iosAuthNote: 'iOS install requires human confirmation (Face ID, Touch ID, or Apple ID password) — cannot be automated. Use open_mobile_studio to hand control to the user for the GET tap.',
             repositoryNote: 'Installing from the store adds the app to that device only. It will not appear in list_applications and cannot be pushed to other devices via install_application.',
           };
         }
         const humanText = appendTruncationNotice(
-          `Found ${paged.total} application(s):\n\n${formatApplicationList(paged.items)}`,
+          `${scope ? `${scope.info.note}\n\n` : ''}${hidden && project ? `${HIDDEN_PROJECTS_NOTE(project.name)}\n\n` : ''}Found ${paged.total} application(s):\n\n${formatApplicationList(paged.items)}`,
           paged
         );
         return respond(outputFormat, withPaging(structured, paged), humanText);
@@ -183,7 +265,11 @@ export function registerApplicationTools(server: McpServer): void {
     async ({ applicationId, outputFormat }) => {
       try {
         const app = await getApplicationInfo(applicationId);
+        const projectNote = Array.isArray(app.projectsInfo) ? await projectNoteFor(app) : undefined;
+        const viewer = Array.isArray(app.projectsInfo) && !app.projectsInfo.length ? await activeProjectOf() : undefined;
+        const projectsNote = viewer && projectsHidden(app, viewer) ? HIDDEN_PROJECTS_NOTE(viewer.name) : undefined;
         const humanText = [
+          projectNote ? `⚠️  ${projectNote}\n` : '',
           `📦 ${app.applicationName} (ID: ${app.id})`,
           `Platform: ${app.osType}`,
           `Version: ${app.releaseVersion} (build ${app.buildVersion})`,
@@ -195,19 +281,24 @@ export function registerApplicationTools(server: McpServer): void {
           `Network Capture: ${app.networkCaptureSupport}`,
           `For Simulator: ${app.isForSimulator}`,
           `Can Delete: ${app.canDelete}`,
-          `Uploaded: ${app.createdAtFormatted}`,
+          `Uploaded: ${appUploadedAt(app)}`,
           app.plugins && app.plugins.length > 0
             ? `Plugins: ${app.plugins.map((p) => `${p.name} (${p.uuid})`).join(', ')}`
             : '',
           app.projectsInfo && app.projectsInfo.length > 0
             ? `Projects: ${app.projectsInfo.map((p) => `${p.name} (${p.id})`).join(', ')}`
-            : '',
+            : projectsNote ?? '',
         ]
           .filter(Boolean)
           .join('\n');
-        return respond(outputFormat, { ...app, _testCreationGuidance: testCreationGuidance() }, humanText);
+        return respond(outputFormat, { ...(projectNote && { projectWarning: projectNote }), ...app, ...(projectsNote && { projectsNote }), _testCreationGuidance: testCreationGuidance() }, humanText);
       } catch (e) {
-        return { content: [{ type: 'text', text: `Error: ${(e as Error).message}` }], isError: true };
+        const msg = (e as Error).message;
+        // The platform answers 403 "does not exist" for a deleted build: say it is gone and how to find the current one.
+        const gone = /does not exist/i.test(msg)
+          ? `${/[.!?]$/.test(msg.trim()) ? '' : '.'} Application ${applicationId} is not in the repository (deleted or never uploaded). Find the current build with find_latest_application or list_applications by package name.`
+          : '';
+        return { content: [{ type: 'text', text: `Error: ${msg}${gone}` }], isError: true };
       }
     }
   );
@@ -355,7 +446,7 @@ export function registerApplicationTools(server: McpServer): void {
     {
       localFilePath: z.string().describe(
         'Full path to the binary on the user\'s local machine, used verbatim in the generated command. ' +
-        'Examples: "C:\\\\Downloads\\\\MyApp.apk" (Windows), "/Users/joe/Downloads/MyApp.ipa" (macOS).'
+        'Examples: "C:\\\\Downloads\\\\MyApp.apk" (Windows), "/Users/you/Downloads/MyApp.ipa" (macOS).'
       ),
       localPlatform: z.enum(['windows', 'macos', 'linux']).describe(
         'Platform of the machine where the command will be run. ' + localPlatformParamNotice()
@@ -601,7 +692,7 @@ export function registerApplicationTools(server: McpServer): void {
         const msg = (e as Error).message ?? String(e);
         let hint = '';
         if (msg.includes("long parameter 'deviceId' is invalid")) {
-          hint = ' — deviceId must be the numeric platform ID (e.g. 16751287), not the device serial number. ' +
+          hint = ' — deviceId must be the numeric platform ID (e.g. 12345), not the device serial number. ' +
             'Pass the serial as deviceId and this tool will resolve it, or use list_devices(@serialNumber=\'...\') to look up the ID.';
         } else if (msg.includes('400')) {
           hint = ' — 400 errors on install usually mean the app is not assigned to the target device\'s project ' +
@@ -731,20 +822,20 @@ export function registerApplicationTools(server: McpServer): void {
   server.tool(
     'find_latest_application',
     'Finds the most recently uploaded version of an app. ' +
-    'Search by appName (partial, case-insensitive — e.g. "ExperiBank") without needing the bundle ID or package name. ' +
+    'Search by appName (partial, case-insensitive — e.g. "checkout") without needing the bundle ID or package name. ' +
     'Or search by bundleIdentifier (iOS) or packageName (Android) for exact matching. ' +
     'osType is optional when searching by appName; omit it to search across all platforms. ' +
     'PROJECT-AWARE: when several uploads match, the newest one assigned to your ACTIVE project is preferred ' +
     '(install/session run in the active project context — an app assigned only to another project will fail there). ' +
     'The response lists each app\'s project assignments; heed the projectWarning if present. ' +
     'Returns the app ID needed by assign_app_to_project. ' +
-    'Used in create_poc Step 10 to locate a demo app before assigning it to the POC project.',
+    'Use it to find the newest build of the user’s app before installing or assigning it.',
     {
       appName: z
         .string()
         .optional()
         .describe(
-          'Find by app name — partial, case-insensitive match. E.g. "ExperiBank" finds the latest upload whose name contains "ExperiBank". ' +
+          'Find by app name — partial, case-insensitive match. E.g. "checkout" finds the latest upload whose name contains "checkout". ' +
           'Use this when you do not know the bundle identifier or package name.'
         ),
       osType: osTypeLower().optional().describe("Platform: 'ios' or 'android'. Optional when searching by appName alone."),
@@ -785,22 +876,16 @@ export function registerApplicationTools(server: McpServer): void {
 
         // Prefer the newest upload assigned to the ACTIVE project — install and
         // inspection sessions run in the active project context, so a copy that
-        // only lives in another project will fail there (v36).
-        let activeProject: { id: number; name: string } | undefined;
-        try {
-          const me = await getMyAccountInfo();
-          activeProject = { id: me.project.id, name: me.project.name };
-        } catch {
-          // Non-fatal — fall back to global newest
-        }
-        const inActiveProject = activeProject
-          ? sorted.filter(a => (a.projectsInfo ?? []).some(p => p.id === activeProject!.id))
-          : [];
+        // only lives in another project will fail there.
+        const project = await activeProjectOf();
+        const activeProject = project ? { id: project.id, name: project.name } : undefined;
+        const inActiveProject = project ? sorted.filter(a => inProject(a, project)) : [];
         const latest = inActiveProject[0] ?? sorted[0];
         const preferredOverNewer = inActiveProject[0] != null && inActiveProject[0].id !== sorted[0].id;
+        const latestHidden = !!project && projectsHidden(latest, project);
         const projectWarning =
-          activeProject && !(latest.projectsInfo ?? []).some(p => p.id === activeProject!.id)
-            ? `App ${latest.id} is NOT assigned to your active project "${activeProject.name}" — install and inspection sessions will fail there. ` +
+          project && !inProject(latest, project)
+            ? `App ${latest.id} is NOT assigned to your active project "${project.name}" — install and inspection sessions will fail there. ` +
               `Assign it first (assign_app_to_project) or switch to a project that has it: ${(latest.projectsInfo ?? []).map(p => p.name).join(', ') || '(none)'}.`
             : undefined;
 
@@ -819,6 +904,7 @@ export function registerApplicationTools(server: McpServer): void {
           appCapabilityString,
           activeProject,
           ...(projectWarning && { projectWarning }),
+          ...(latestHidden && project ? { projectsNote: HIDDEN_PROJECTS_NOTE(project.name) } : {}),
         };
 
         const humanText = [
@@ -827,12 +913,12 @@ export function registerApplicationTools(server: McpServer): void {
           `Version: ${latest.releaseVersion} (build ${latest.buildVersion})`,
           `File Type: ${latest.fileType.toUpperCase()}`,
           `Package: ${latest.packageName ?? latest.bundleIdentifier ?? 'N/A'}`,
-          `Uploaded: ${latest.createdAtFormatted}`,
+          `Uploaded: ${appUploadedAt(latest)}`,
           `Unique Name: ${latest.uniqueName ?? 'none'}`,
-          `Projects: ${(latest.projectsInfo ?? []).map(p => p.name).join(', ') || '(none)'}`,
+          latestHidden && project ? HIDDEN_PROJECTS_NOTE(project.name) : `Projects: ${(latest.projectsInfo ?? []).map(p => p.name).join(', ') || '(none)'}`,
           appCapabilityString ? `App Capability: ${appCapabilityString}` : '',
           preferredOverNewer
-            ? `\nNote: a newer upload exists (ID ${sorted[0].id}, ${sorted[0].createdAtFormatted}) but is not assigned to your active project "${activeProject?.name}" — returned the newest copy that is.`
+            ? `\nNote: a newer upload exists (ID ${sorted[0].id}, ${appUploadedAt(sorted[0])}) but is not assigned to your active project "${activeProject?.name}" — returned the newest copy that is.`
             : '',
           projectWarning ? `\n⚠️  ${projectWarning}` : '',
           apps.length > 1
