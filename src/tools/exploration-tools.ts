@@ -18,6 +18,7 @@ import { explorationDir, legacyExplorationDir } from '../utils/data-dir.js';
 import { applyLocatorRepair, applyRouteRepair, findMovedScreen } from '../utils/map-repair.js';
 import { mapStorageWarning } from '../utils/map-storage.js';
 import { getDeploymentMode } from '../utils/deployment-mode.js';
+import { missingBuildText, BUILD_NOT_FOUND_RE } from '../utils/missing-build.js';
 
 /**
  * App exploration: map the USER'S app read-only into a manifest of screens, navigation and verified
@@ -168,19 +169,37 @@ const guidedOffer = (id: string) => {
 };
 
 /** One saved or running map, as the per-app list shows it. */
-export interface MapEntry { jobId: string; appId: string; platform: string; build: string; source: string; date: string; screens: number; accepted: number; routesLeft: number; status: string }
+export interface MapEntry { jobId: string; appId: string; platform: string; build: string; repositoryId?: number; source: string; date: string; screens: number; accepted: number; routesLeft: number; status: string }
 
 /** The build a map is of: release/build when known, else the version, else "unknown". */
 const buildOf = (m: Manifest) => (m.app.appReleaseVersion || m.app.appBuildVersion ? [m.app.appReleaseVersion, m.app.appBuildVersion].filter(Boolean).join('/') : m.app.version) || 'unknown';
 
 /**
+ * What app_map_status waitSeconds waits for: during the crawl, the number of screens mapped
+ * ("12 screen(s), 50 tap(s): following …" → "12 screen(s)"); before it (session start and the like), the whole line.
+ * The tap count and the activity change every few seconds: returning on those made one crawl cost 40–150 status calls.
+ */
+export function progressMilestone(progress: string): string {
+  return /^\d+ screen\(s\)/.exec(progress)?.[0] ?? progress;
+}
+
+/** Waits until the status or the progress milestone changes, or `ms` passes. `stepMs` is a test seam. */
+export async function waitForMilestone(job: () => { status: string; progress: string }, ms: number, stepMs = 1000): Promise<void> {
+  const was = progressMilestone(job().progress);
+  const until = Date.now() + ms;
+  while (Date.now() < until && job().status === 'running' && progressMilestone(job().progress) === was) await new Promise((r) => setTimeout(r, stepMs));
+}
+
+/**
  * The map to use for each app + build, with why (one line): the one holding accepted flows (tests are written from them),
  * else the one with the most screens, else the newest. A newer but smaller map (a short re-run) must not hide a fuller
- * one. Only finished maps count. `maps` is newest first.
+ * one. Only finished maps count. `maps` is newest first. Copies of one version in different repository builds (two
+ * projects each hold one) are kept apart: a project key can install only its own, and a map of the other project's copy
+ * was marked "use this" on the Grid project.
  */
 export function bestMaps(maps: MapEntry[]): Map<string, string> {
   const groups = new Map<string, MapEntry[]>();
-  for (const e of maps) if (e.status === 'done') { const k = `${e.platform}|${e.appId}|${e.build}`; groups.set(k, [...(groups.get(k) ?? []), e]); }
+  for (const e of maps) if (e.status === 'done') { const k = `${e.platform}|${e.appId}|${e.build}|${e.repositoryId ?? ''}`; groups.set(k, [...(groups.get(k) ?? []), e]); }
   const out = new Map<string, string>();
   for (const list of groups.values()) {
     const pick = [...list].sort((a, b) => Number(b.accepted > 0) - Number(a.accepted > 0) || b.screens - a.screens || (b.date ?? '').localeCompare(a.date ?? ''))[0];
@@ -197,7 +216,7 @@ export function bestMaps(maps: MapEntry[]): Map<string, string> {
 export function listMaps(): MapEntry[] {
   const out = new Map<string, MapEntry>();
   const entry = (jobId: string, m: Manifest, status: string): MapEntry => ({
-    jobId, appId: m.app.appId, platform: m.app.platform, build: buildOf(m),
+    jobId, appId: m.app.appId, platform: m.app.platform, build: buildOf(m), ...(m.app.repositoryId ? { repositoryId: m.app.repositoryId } : {}),
     source: m.source ?? 'exploration', date: m.finishedAt ?? m.startedAt, screens: m.screens.length,
     accepted: (m.acceptedFlows ?? []).length, routesLeft: status === 'running' ? 0 : resumableRoutes(judgeStored(structuredClone(m))).length, status,
   });
@@ -364,7 +383,11 @@ export function registerExplorationTools(server: McpServer): void {
           version = prev.app.version;
           pin = { appReleaseVersion: prev.app.appReleaseVersion, appBuildVersion: prev.app.appBuildVersion };
         } else if (a.appId !== undefined) {
-          const app = await getApplicationInfo(a.appId).catch((e: Error) => { throw new Error(`application ${a.appId} was not found: ${e.message}. Ask the user which app to explore; no other app is used in its place.`); });
+          // A project key gets the same 403 "does not exist" for a deleted build and another project's: say which it can be.
+          const app = await getApplicationInfo(a.appId).catch(async (e: Error) => {
+            const why = BUILD_NOT_FOUND_RE.test(e.message) ? ` ${await missingBuildText(a.appId!, e.message, 'application')}` : '';
+            throw new Error(`application ${a.appId} was not found: ${e.message}.${why} Ask the user which app to explore; no other app is used in its place.`);
+          });
           appIdStr = (a.platform === 'android' ? app.packageName : app.bundleIdentifier) ?? undefined;
           if (!appIdStr) throw new Error(`application ${a.appId} has no ${a.platform === 'android' ? 'Android package' : 'iOS bundle id'}: check the platform.`);
           activity = activity ?? app.mainActivity ?? undefined;
@@ -485,7 +508,7 @@ export function registerExplorationTools(server: McpServer): void {
       app: z.string().optional().describe('Without jobId: only maps of this app (its package or bundle id).'),
       cancel: z.boolean().optional().describe('Stop the exploration.'),
       detail: z.enum(['summary', 'full']).optional().describe('When done: summary (default) cuts long lists per screen and says how many were left out; full = the whole map (can be very large).'),
-      waitSeconds: z.number().int().min(1).max(60).optional().describe('While it runs: wait up to this many seconds for its progress to change before answering (one call instead of many quick checks).'),
+      waitSeconds: z.number().int().min(1).max(60).optional().describe('While it runs: wait up to this many seconds for a new screen or the end of the run before answering (one call instead of many quick checks; tap counts alone do not end the wait).'),
       outputFormat: outputFormatParam,
     },
     async ({ jobId, app, cancel, detail, waitSeconds, outputFormat }) => {
@@ -502,9 +525,10 @@ export function registerExplorationTools(server: McpServer): void {
         for (const [name, list] of byApp) {
           lines.push(`${name}:`);
           for (const e of list) {
-            lines.push(`  - ${e.jobId}${useful.has(e.jobId) ? ` [use this one: ${best.get(e.jobId)}]` : ''}: build ${e.build}, ${e.source === 'inspection' ? 'guided session' : e.source === 'both' ? 'exploration + guided session' : 'exploration'}, ${(e.date ?? '').slice(0, 16).replace('T', ' ')}, ${e.screens} screen(s)${e.accepted ? `, ${e.accepted} accepted flow(s)` : ''}${e.routesLeft ? `, ${e.routesLeft} route(s) left` : ''}${e.status !== 'done' ? ` (${e.status})` : ''}`);
+            lines.push(`  - ${e.jobId}${useful.has(e.jobId) ? ` [use this one: ${best.get(e.jobId)}]` : ''}: build ${e.build}${e.repositoryId ? ` (repository id ${e.repositoryId})` : ''}, ${e.source === 'inspection' ? 'guided session' : e.source === 'both' ? 'exploration + guided session' : 'exploration'}, ${(e.date ?? '').slice(0, 16).replace('T', ' ')}, ${e.screens} screen(s)${e.accepted ? `, ${e.accepted} accepted flow(s)` : ''}${e.routesLeft ? `, ${e.routesLeft} route(s) left` : ''}${e.status !== 'done' ? ` (${e.status})` : ''}`);
           }
           const builds = new Set(list.map((e) => e.build));
+          if (new Set(list.map((e) => e.repositoryId).filter(Boolean)).size > 1) lines.push(`  Maps of different repository builds: use one whose repository id this project holds (list_applications by package); a project key cannot install another project's build.`);
           if (builds.size > 1) lines.push(`  Several builds are mapped: app_map_compare after: <the newer map> (before can be left out) shows what changed between them.`);
         }
         return respond(outputFormat, { maps: maps.map((e) => ({ ...e, useThis: useful.has(e.jobId), ...(best.has(e.jobId) ? { useThisBecause: best.get(e.jobId) } : {}) })) }, lines.join('\n'));
@@ -527,14 +551,10 @@ export function registerExplorationTools(server: McpServer): void {
       }
       // Waiting here (up to waitSeconds) for the progress or the status to change: an agent that cannot pause otherwise
       // calls this in a tight loop (about 400 calls in one run).
-      if (waitSeconds && job.status === 'running') {
-        const was = job.progress;
-        const until = Date.now() + waitSeconds * 1000;
-        while (Date.now() < until && job.status === 'running' && job.progress === was) await new Promise((r) => setTimeout(r, 1000));
-      }
+      if (waitSeconds && job.status === 'running') await waitForMilestone(() => job, waitSeconds * 1000);
       const mins = Math.round((Date.now() - job.startedAt) / 60_000);
       const since = Math.round((Date.now() - (job.progressAt ?? job.startedAt)) / 1000);
-      if (job.status === 'running') return respond(outputFormat, { jobId, status: 'running', progress: job.progress, minutes: mins, secondsSinceLastChange: since, next: 'call again with waitSeconds: 60 (the call waits for the next change)' }, `Still exploring ${job.label} (${mins} min): ${job.progress} (${since} s ago). Check again with waitSeconds: 60 (the call waits for the next change), or later.`);
+      if (job.status === 'running') return respond(outputFormat, { jobId, status: 'running', progress: job.progress, minutes: mins, secondsSinceLastChange: since, next: 'call again with waitSeconds: 60 (the call waits for the next screen or the end)' }, `Still exploring ${job.label} (${mins} min): ${job.progress} (${since} s ago). Check again with waitSeconds: 60 (the call waits for the next screen or the end), or later.`);
       const keptOnCancel = job.status === 'cancelled' && !!job.manifest;
       if (job.status !== 'done' && !keptOnCancel) return respond(outputFormat, { jobId, status: job.status, error: job.error }, `Exploration ${job.status}${job.error ? `: ${job.error}` : ''}.`);
       const view = judgeStored(structuredClone(job.manifest!));

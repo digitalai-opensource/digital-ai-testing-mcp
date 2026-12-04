@@ -299,6 +299,8 @@ describe('get_test_boilerplate with mapId', () => {
     const env = j.files.find((f: { filename: string }) => f.filename === '.env.example').content as string;
     for (const v of ['DIGITAL_AI_ACCESS_KEY=', 'APP_TEST_USER=', 'APP_TEST_PASSWORD=', 'TEST_DATA_AMOUNT=']) assert.match(env, new RegExp(`^${v}$`, 'm'), `${v} listed, empty`);
     assert.match(j.exploration.next, /already set in your shell[\s\S]*never choose test data/);
+    // The server's saved key is not the test run's: two agents stopped with the variable unset and nothing to tell the user.
+    assert.match(j.exploration.next, /server's own key \(its saved profile, kept in the OS keychain\) is NOT passed to tests run in a terminal[\s\S]*Digital\.ai Testing web portal/);
     // The map is not sent back by default (it made the answer 63 KB, over a client's tool-result limit).
     assert.equal(j.files.some((f: { filename: string }) => f.filename.startsWith('exploration/')), false);
     assert.match(j.exploration.map, /includeMap: true/);

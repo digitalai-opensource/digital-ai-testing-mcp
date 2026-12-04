@@ -977,6 +977,8 @@ describe('no generated file carries the access key', () => {
           if (language === 'robot') assert.match(code, /%\{DIGITAL_AI_ACCESS_KEY\}\n/, label);
           assert.ok(json.files.some((f) => f.filename === '.env.example' && /^DIGITAL_AI_ACCESS_KEY=$/m.test(f.content)), `${label}: .env.example`);
           assert.equal((json as unknown as { credentialSetup: { envVar: string } }).credentialSetup.envVar, 'DIGITAL_AI_ACCESS_KEY');
+          assert.match((json as unknown as { credentialSetup: { serverKey: string } }).credentialSetup.serverKey, /NOT passed to tests run in a terminal/, label);
+          assert.match(human, /NOT passed to tests run in a terminal/, `${label}: human text`);
         }
       }
     }

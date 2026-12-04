@@ -7,7 +7,7 @@ import { fileURLToPath } from 'url';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { getMyAccountInfo } from '../api/users.js';
 import { getApplicationInfo, getApplications } from '../api/applications.js';
-import { getAccessInfo } from '../api/access-level.js';
+import { missingBuildText, BUILD_NOT_FOUND_RE } from '../utils/missing-build.js';
 import type { Application } from '../types/digital-ai.js';
 import { getActiveUrl } from '../api/client.js';
 import { listActiveSessions, AUTOMOTIVE_RESOLUTIONS, type AutomotiveResolution } from '../api/webdriver.js';
@@ -38,6 +38,7 @@ import {
   envExampleFor,
   CREDENTIAL_SETUP,
   CREDENTIAL_SETUP_TEXT,
+  KEY_NOT_PASSED_NOTE,
 } from '../utils/credential-env.js';
 import {
   AGENT_PROJECT_PATH,
@@ -1325,24 +1326,8 @@ function setupNote(language: Language, isAppiumOss: boolean, projectType?: Proje
   }
 }
 
-/** The platform's answer for a repository id the key cannot read: a deleted build and another project's build look alike. */
-const BUILD_NOT_FOUND_RE = /does not exist|not found|\b40[34]\b/i;
-
-/**
- * Why a repository build cannot be read. For a project-level key the platform answers the same "does not exist" (403) for
- * a deleted build and for one assigned to another project, so the two are told apart only for a Cloud Admin key, which
- * sees every project's builds.
- */
-export async function missingBuildText(repoId: number, message: string, subject: 'application' | 'explored build'): Promise<string> {
-  const what = subject === 'application' ? `Application ${repoId}` : `The explored build (repository id ${repoId})`;
-  if (!BUILD_NOT_FOUND_RE.test(message)) return `${what} could not be read: ${message}. Check the connection, then verify the app with list_applications.`;
-  const level = await getAccessInfo().then((a) => a.level).catch(() => 'unknown' as const);
-  if (level === 'cloud-admin') {
-    return `${what} is not in the repository (deleted, or the id is wrong): a Cloud Admin key sees every project's builds. list_applications shows the builds there; upload the build again if it is needed.`;
-  }
-  return `${what} was not found in this project (it may be deleted or assigned to another project): list_applications shows this project's builds. ` +
-    'If it is in another project, ASK THE USER whether to assign it to this one (assign_app_to_project) or upload it here. Never switch_environment on your own.';
-}
+// Why a repository build cannot be read: one wording for every tool (src/utils/missing-build.ts).
+export { missingBuildText };
 
 /**
  * The builds of an app (by package / bundle id) in the active project, and the names of other projects that hold one.
@@ -1810,7 +1795,7 @@ export function registerBoilerplateTools(server: McpServer): void {
         if (m.app.repositoryId) {
           const repoId = m.app.repositoryId;
           buildNote = await Promise.race([
-            getApplicationInfo(repoId).then((a) => projectNoteFor(a)).catch(async (e: Error) => (BUILD_NOT_FOUND_RE.test(e.message) ? `${await missingBuildText(repoId, e.message, 'explored build')} Until then the tests cannot install it.` : undefined)),
+            getApplicationInfo(repoId).then((a) => projectNoteFor(a)).catch(async (e: Error) => (BUILD_NOT_FOUND_RE.test(e.message) ? `${await missingBuildText(repoId, e.message, 'explored build', { platform: m.app.platform === 'ios' ? 'ios' : 'android', id: m.app.appId })} Until then the tests cannot install it.` : undefined)),
             new Promise<undefined>((r) => setTimeout(() => r(undefined), 8_000).unref?.()),
           ]);
         }
@@ -2227,7 +2212,7 @@ Nothing was generated; no other app is used in its place.`,
               : explorationFile
                 ? `Read from ${explorationFile}; not sent back.`
                 : `Not included. If the project has no exploration/${mapId}.json yet, call again with includeMap: true to keep it with the tests (another machine can regenerate or compare from it).`,
-            next: (getDeploymentMode() === 'local' ? 'Save the files, then validate_test_script paths: [the saved test file(s)] (the server reads them; do not send their content). ' : '') + 'First check which variables are already set in your shell (names only, never print values): DIGITAL_AI_ACCESS_KEY (the key of the project the tests report into) and the testData variables; ask the user only for the missing ones, and never choose test data (amounts, payees) or result texts yourself or write them into a file. The USER sets the login variables in their own terminal: never read a saved test login (setup app-login) out of the keychain, the credential store or any file to set them, and never ask for the password in the chat. Then run the tests, then call app_map_flows with this jobId: it lists the runs (found by the report key) and their results.' + (flowTests.flows.some((f) => f.kind === 'form') ? ` Form flows: the exploration never submitted the form; ask the USER what the app shows after a successful submit and have them set ${expectEnvVarsFor(flowTests.flows).join(' / ')}.` : ''),
+            next: (getDeploymentMode() === 'local' ? 'Save the files, then validate_test_script paths: [the saved test file(s)] (the server reads them; do not send their content). ' : '') + 'First check which variables are already set in your shell (names only, never print values): DIGITAL_AI_ACCESS_KEY (the key of the project the tests report into) and the testData variables; ask the user only for the missing ones, and never choose test data (amounts, payees) or result texts yourself or write them into a file. ' + KEY_NOT_PASSED_NOTE + ' The USER sets the login variables in their own terminal: never read a saved test login (setup app-login) out of the keychain, the credential store or any file to set them, and never ask for the password in the chat. Then run the tests, then call app_map_flows with this jobId: it lists the runs (found by the report key) and their results.' + (flowTests.flows.some((f) => f.kind === 'form') ? ` Form flows: the exploration never submitted the form; ask the USER what the app shows after a successful submit and have them set ${expectEnvVarsFor(flowTests.flows).join(' / ')}.` : ''),
           } } : {}),
           // A client in a cloud sandbox cannot run the test it wrote: say so and give the run command.
           ...(isLocalClient() ? {} : { runNote: RUN_NOTE }),

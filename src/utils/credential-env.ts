@@ -34,6 +34,15 @@ export function addJsKeyGuard(src: string): string {
   return lines.join('\n');
 }
 
+/**
+ * Where the key of a test run in a terminal comes from. The server's own key lives in its saved profile (OS keychain)
+ * and is never exported: agents that found the variable unset stopped with nothing to tell the user.
+ */
+export const KEY_NOT_PASSED_NOTE =
+  `This server's own key (its saved profile, kept in the OS keychain) is NOT passed to tests run in a terminal: when ${ACCESS_KEY_ENV} is not set there, ` +
+  'the USER sets it in their own shell or CI secrets, with their access key from the Digital.ai Testing web portal. ' +
+  "Never read it out of the keychain, the credential store or the server's settings, and never ask for it in the chat.";
+
 /** A key-free .env.example listing what the generated project needs. */
 export const ENV_EXAMPLE_FILE = {
   filename: '.env.example',
@@ -74,6 +83,8 @@ export interface CredentialSetup {
   powershell: string;
   ci: string;
   gitignore: string;
+  /** The server's own key is not the test run's: see KEY_NOT_PASSED_NOTE. */
+  serverKey: string;
 }
 
 export const CREDENTIAL_SETUP: CredentialSetup = {
@@ -82,6 +93,7 @@ export const CREDENTIAL_SETUP: CredentialSetup = {
   powershell: `$env:${ACCESS_KEY_ENV} = '<your access key>'   # current session; setx ${ACCESS_KEY_ENV} "<key>" to persist`,
   ci: `Store the key as a CI secret and expose it as ${ACCESS_KEY_ENV} to the test step.`,
   gitignore: 'The generated files contain no key. If you keep the key in a .env file, add .env to .gitignore before committing.',
+  serverKey: KEY_NOT_PASSED_NOTE,
 };
 
 /** One paragraph for the human-readable output. */
@@ -89,4 +101,4 @@ export const CREDENTIAL_SETUP_TEXT =
   `**Access key:** the generated files contain no key — they read \`${ACCESS_KEY_ENV}\` and stop with a clear message if ` +
   `it is unset. Set it before the first run: \`${CREDENTIAL_SETUP.bash}\` (macOS/Linux) or ` +
   `\`$env:${ACCESS_KEY_ENV} = '<your access key>'\` (PowerShell). In CI, store it as a secret. Use the key from your ` +
-  'Digital.ai profile — the agent should ask the user rather than paste it into chat or files.';
+  'Digital.ai profile — the agent should ask the user rather than paste it into chat or files. ' + KEY_NOT_PASSED_NOTE;
