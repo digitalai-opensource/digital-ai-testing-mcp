@@ -10,8 +10,16 @@ const MISSING = `Set the ${ACCESS_KEY_ENV} environment variable to your Digital.
 
 /** Java: fails at class initialisation with the message instead of sending a null capability. */
 export const JAVA_KEY_EXPR = `java.util.Objects.requireNonNull(System.getenv("${ACCESS_KEY_ENV}"), "${MISSING}")`;
-/** Python: a missing variable raises KeyError('DIGITAL_AI_ACCESS_KEY') when the module loads. Needs `import os`. */
+/** Python: needs `import os`; PYTHON_KEY_GUARD runs first, so a missing variable never reaches it as a bare KeyError. */
 export const PYTHON_KEY_EXPR = `os.environ["${ACCESS_KEY_ENV}"]`;
+/**
+ * Python: right after the imports, so a missing key stops the run with what to set. Without it the module stopped at
+ * load with a bare `KeyError: 'DIGITAL_AI_ACCESS_KEY'`, which read as a bug in the test.
+ */
+export const PYTHON_KEY_GUARD = [
+  `if not os.environ.get("${ACCESS_KEY_ENV}"):`,
+  `    raise RuntimeError("${MISSING} (from the Digital.ai Testing portal) before running the tests.")`,
+].join('\n');
 export const JS_KEY_EXPR = `process.env.${ACCESS_KEY_ENV}`;
 /** First line of a generated JS config: stop before any session request when the key is missing. */
 export const JS_KEY_GUARD = `if (!process.env.${ACCESS_KEY_ENV}) throw new Error('${MISSING} before running the tests.');`;
@@ -22,6 +30,19 @@ export const ROBOT_KEY_EXPR = `%{${ACCESS_KEY_ENV}}`;
 export function ensurePythonImportOs(src: string): string {
   if (/^import os\s*$/m.test(src)) return src;
   return /^(import |from )/m.test(src) ? src.replace(/^(import |from )/m, 'import os\n$1') : `import os\n${src}`;
+}
+
+/** Add the Python guard after the module's first block of imports (once). Needs `import os` there. */
+export function addPythonKeyGuard(src: string): string {
+  if (src.includes(PYTHON_KEY_GUARD)) return src;
+  const lines = src.split('\n');
+  let last = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^(import|from)\s/.test(lines[i])) last = i;
+    else if (/^(class|def|async def|@)\b|^[A-Za-z_]\w*\s*=/.test(lines[i])) break;
+  }
+  lines.splice(last + 1, 0, '', PYTHON_KEY_GUARD);
+  return lines.join('\n');
 }
 
 /** Prepend the JS guard after any leading comment lines. */
@@ -41,7 +62,8 @@ export function addJsKeyGuard(src: string): string {
 export const KEY_NOT_PASSED_NOTE =
   `This server's own key (its saved profile, kept in the OS keychain) is NOT passed to tests run in a terminal: when ${ACCESS_KEY_ENV} is not set there, ` +
   'the USER sets it in their own shell or CI secrets, with their access key from the Digital.ai Testing web portal. ' +
-  "Never read it out of the keychain, the credential store or the server's settings, and never ask for it in the chat.";
+  "Never read it out of the keychain, the credential store or the server's settings, and never ask for it in the chat. " +
+  'The key set there also decides which project the runs are reported in: use a key of the project the build is in.';
 
 /** A key-free .env.example listing what the generated project needs. */
 export const ENV_EXAMPLE_FILE = {
@@ -58,7 +80,7 @@ export const ENV_EXAMPLE_FILE = {
  * The .env.example of tests written from an exploration: every variable they read, EMPTY, so an agent does not
  * write its own file with values nobody chose.
  */
-export function envExampleFor(required: string[], optional: string[] = []): { filename: string; content: string } {
+export function envExampleFor(required: string[], optional: string[] = [], hints: Record<string, string> = {}): { filename: string; content: string } {
   return {
     filename: '.env.example',
     content: [
@@ -70,7 +92,7 @@ export function envExampleFor(required: string[], optional: string[] = []): { fi
         '',
         '# Optional. TEST_DATA_* of a drop-down: it keeps the value it shows unless set to the start of one of its options.',
         '# TEST_EXPECT_*: a text the app shows after that form is submitted successfully; the result is not checked until set.',
-        ...optional.map((v) => `# ${v}=`),
+        ...optional.map((v) => `# ${v}=${hints[v] ? `   (${hints[v]})` : ''}`),
       ] : []),
       '',
     ].join('\n'),

@@ -18,7 +18,7 @@ import { explorationDir, legacyExplorationDir } from '../utils/data-dir.js';
 import { applyLocatorRepair, applyRouteRepair, findMovedScreen } from '../utils/map-repair.js';
 import { mapStorageWarning } from '../utils/map-storage.js';
 import { getDeploymentMode } from '../utils/deployment-mode.js';
-import { missingBuildText, BUILD_NOT_FOUND_RE } from '../utils/missing-build.js';
+import { missingBuildText, BUILD_NOT_FOUND_RE, projectBuildIdsOf } from '../utils/missing-build.js';
 
 /**
  * App exploration: map the USER'S app read-only into a manifest of screens, navigation and verified
@@ -521,17 +521,35 @@ export function registerExplorationTools(server: McpServer): void {
         const useful = new Set(best.keys());
         const byApp = new Map<string, MapEntry[]>();
         for (const e of maps) byApp.set(`${e.appId} (${e.platform})`, [...(byApp.get(`${e.appId} (${e.platform})`) ?? []), e]);
+        // Copies of one version in several repository builds (two projects each hold one): the builds this key can read
+        // say which copy the active project holds, and only those keep "use this". One lookup per such app; a failed
+        // lookup leaves the list as it was.
+        const held = new Map<string, boolean>();
+        for (const list of byApp.values()) {
+          const ids = new Set(list.map((e) => e.repositoryId).filter((x): x is number => !!x));
+          if (ids.size < 2) continue;
+          const readable = await projectBuildIdsOf({ platform: list[0].platform as 'android' | 'ios', id: list[0].appId });
+          if (!readable || ![...ids].some((x) => readable.has(x))) continue;
+          for (const e of list) if (e.repositoryId) held.set(e.jobId, readable.has(e.repositoryId));
+          for (const e of list) if (held.get(e.jobId) === false) useful.delete(e.jobId);
+        }
         const lines: string[] = [];
         for (const [name, list] of byApp) {
           lines.push(`${name}:`);
           for (const e of list) {
-            lines.push(`  - ${e.jobId}${useful.has(e.jobId) ? ` [use this one: ${best.get(e.jobId)}]` : ''}: build ${e.build}${e.repositoryId ? ` (repository id ${e.repositoryId})` : ''}, ${e.source === 'inspection' ? 'guided session' : e.source === 'both' ? 'exploration + guided session' : 'exploration'}, ${(e.date ?? '').slice(0, 16).replace('T', ' ')}, ${e.screens} screen(s)${e.accepted ? `, ${e.accepted} accepted flow(s)` : ''}${e.routesLeft ? `, ${e.routesLeft} route(s) left` : ''}${e.status !== 'done' ? ` (${e.status})` : ''}`);
+            const where = held.has(e.jobId) ? (held.get(e.jobId) ? ', in this project' : ', NOT in this project') : '';
+            lines.push(`  - ${e.jobId}${useful.has(e.jobId) ? ` [use this one: ${best.get(e.jobId)}]` : ''}: build ${e.build}${e.repositoryId ? ` (repository id ${e.repositoryId}${where})` : ''}, ${e.source === 'inspection' ? 'guided session' : e.source === 'both' ? 'exploration + guided session' : 'exploration'}, ${(e.date ?? '').slice(0, 16).replace('T', ' ')}, ${e.screens} screen(s)${e.accepted ? `, ${e.accepted} accepted flow(s)` : ''}${e.routesLeft ? `, ${e.routesLeft} route(s) left` : ''}${e.status !== 'done' ? ` (${e.status})` : ''}`);
           }
           const builds = new Set(list.map((e) => e.build));
-          if (new Set(list.map((e) => e.repositoryId).filter(Boolean)).size > 1) lines.push(`  Maps of different repository builds: use one whose repository id this project holds (list_applications by package); a project key cannot install another project's build.`);
+          const heldIds = [...new Set(list.filter((e) => held.get(e.jobId)).map((e) => e.repositoryId))];
+          if (heldIds.length) lines.push(`  Maps of different repository builds: this project holds repository id ${heldIds.join(', ')}; use a map of it. A project key cannot install another project's build.`);
+          else if (new Set(list.map((e) => e.repositoryId).filter(Boolean)).size > 1) lines.push(`  Maps of different repository builds: use one whose repository id this project holds (list_applications by package); a project key cannot install another project's build.`);
           if (builds.size > 1) lines.push(`  Several builds are mapped: app_map_compare after: <the newer map> (before can be left out) shows what changed between them.`);
         }
-        return respond(outputFormat, { maps: maps.map((e) => ({ ...e, useThis: useful.has(e.jobId), ...(best.has(e.jobId) ? { useThisBecause: best.get(e.jobId) } : {}) })) }, lines.join('\n'));
+        return respond(outputFormat, { maps: maps.map((e) => ({
+          ...e, ...(held.has(e.jobId) ? { inThisProject: held.get(e.jobId) } : {}), useThis: useful.has(e.jobId),
+          ...(useful.has(e.jobId) ? { useThisBecause: best.get(e.jobId) } : held.get(e.jobId) === false && best.has(e.jobId) ? { notUsedBecause: "another project's build: a project key cannot install it" } : {}),
+        })) }, lines.join('\n'));
       }
       const job = jobs.get(jobId);
       if (!job) {

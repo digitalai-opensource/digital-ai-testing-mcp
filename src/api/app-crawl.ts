@@ -7,9 +7,9 @@
  * recorded, never made, unless the user allowed write paths for the session; destructive
  * taps always need the user's confirmation one by one. A login is done only with a test login the user named.
  */
-import { createInspectionSession, swipeScreen, quitInspectionSession, getPageSource, findFirstElementId, tapElement, typeIntoElement, clearElement, pressBack, launchApp, appControl, getForegroundActivity, getForegroundPackage, getForegroundBundleId, adbShell, getAlertInfo, handleAlert } from './webdriver.js';
+import { createInspectionSession, swipeScreen, quitInspectionSession, getPageSource, findFirstElementId, tapElement, typeIntoElement, clearElement, pressBack, launchApp, appControl, getForegroundActivity, getForegroundPackage, getForegroundBundleId, adbShell, getAlertInfo, handleAlert, installedAppVersion } from './webdriver.js';
 import { createRecorder, labelOf, fieldLocator as fieldLocatorFor, choiceLocator as choiceLocatorFor } from './map-recorder.js';
-import { parseScreen, rowTemplate, scrolledView, pageHost, hostAllowed, screenSignature, isLoading, hasWords, baseLabel, backControl, systemDialogAnswer, systemPicker, versionFromDumpsys, installedVersion, crashDialog, candidateTaps, locatorFor, loginParts, screenTitle, unsafeStoredRoute, storedSystemPicker, storedHoldsForm, isCommitLabel, isBackRoute, sameKindOfScreen, type ExplorePlatform, type Locator, type ScreenElement, type TapClass } from '../utils/app-exploration.js';
+import { parseScreen, rowTemplate, scrolledView, pageHost, hostAllowed, screenSignature, isLoading, hasWords, baseLabel, backControl, systemDialogAnswer, systemPicker, versionFromDumpsys, installedVersion, crashDialog, candidateTaps, locatorFor, loginParts, screenTitle, unsafeStoredRoute, storedSystemPicker, storedHoldsForm, isCommitLabel, isBackRoute, sameKindOfScreen, startShownById, type ExplorePlatform, type Locator, type ScreenElement, type TapClass } from '../utils/app-exploration.js';
 
 export interface ExploreTarget {
   platform: ExplorePlatform;
@@ -96,7 +96,9 @@ export interface ManifestScreen {
     /** The list template of a row (rows found further down that share it join `rows`). */
     template?: string;
     /** A tab or bottom-navigation item: on screens other than the start screen it is followed from the start screen. */
-    tab?: true }>;
+    tab?: true;
+    /** A row added when its list turned out to be a menu: names that menu (where its first row led, else the probe row). */
+    menuOf?: string }>;
   /** How long the screen took to stop changing after the tap that first reached it (ms). */
   settleMs?: number;
   /** It never stopped changing within the settle limit (animation, ticker, endless loader). */
@@ -161,6 +163,20 @@ const MAX_SCROLL_PAGES = 8;
 export class AppNotInFrontError extends Error {
   constructor(readonly shown: string) { super(`the app did not come to the front (the phone showed ${shown})`); }
 }
+
+/**
+ * The message a login screen shows after a refused login ("Invalid username or password"), quoted: never a field's own
+ * text (it can hold the user name) and with any e-mail address masked.
+ */
+export function loginMessage(els: ScreenElement[]): string {
+  const said = els.filter((e) => !/EditText|TextField|SecureTextField/.test(e.type))
+    .map((e) => (e.text ?? e.description ?? '').trim())
+    .find((t) => /\b(invalid|incorrect|wrong|failed|error|try again|locked|not recogni[sz]ed|(does not|doesn.t) match|unable to)\b/i.test(t));
+  return said ? `the app said "${said.replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, '<e-mail>').replace(/\s+/g, ' ').slice(0, 120)}"` : '';
+}
+
+/** Rows of one menu that stay on the screen, one after another, before the rest of that menu is left untapped. */
+export const NOOP_ROWS = 3;
 
 export const RUN_OUTCOME_NOTE = /The run ended early on |did not get past the login screen|could not be reached again|not explored further \(depth limit|did not close back onto the screen|Give a test login to explore past/;
 
@@ -574,7 +590,11 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, pr
       if (!isScreen(here, screen)) { manifest.notes.push(`"${screen.title}": the drop-down "${c.field ?? c.label}" did not close back onto the screen; its other drop-downs were not read`); return; }
     }
   };
+  // Why the last login did not get past the login screen, when the crawl can tell (the note names it; before, it said
+  // only "did not get past the login screen" and the agent spent calls guessing).
+  let loginProblem = '';
   const doLogin = async (els: ScreenElement[]): Promise<boolean> => {
+    loginProblem = '';
     const parts = loginParts(els);
     if (!parts || !opts.login) return false;
     const userId = await findFirstElementId(h, ...Object.values(fieldLocator(els, parts.user)) as [string, string]);
@@ -587,8 +607,13 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, pr
     await typeIntoElement(h, passId, opts.login.password);
     const submit = parts.submit ? locatorFor(parts.submit, p, els) : null;
     // Wait for the login to LEAVE the screen: the plain settle could see the login screen twice before a slow phone moved on.
-    if (submit) { const pre = await read(); await tapBy(submit, pre.sig); }
-    else await settle();
+    if (submit) {
+      const pre = await read();
+      if (!(await tapBy(submit, pre.sig))) loginProblem = lastTapError ? `the login button refused the tap (${lastTapError})` : 'the login button was not found again when it was to be tapped';
+    } else {
+      loginProblem = 'no Sign in / Log in button was found on the login screen, so nothing submitted the form';
+      await settle();
+    }
     return true;
   };
   // Launches the app and checks it is really in front, twice at most: a session can start on the launcher and a
@@ -633,7 +658,7 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, pr
       // iOS can reopen an app on the screen it showed last (state restoration);
       // back up to the start screen before replaying the route. Not Android: a relaunched Android app opens on its start
       // screen, and Back there leaves the app (Google Maps went to the launcher).
-      for (let i = 0; i < 3 && startScreen && known(s) !== startScreen && inApp(s); i++) {
+      for (let i = 0; i < 3 && startScreen && known(s) !== startScreen && !startShownById(s.els, startScreen.navigation) && inApp(s); i++) {
         s = await goBack();
       }
     }
@@ -722,19 +747,39 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, pr
     return r;
   };
 
+  /** To this screen, so the scan below the fold reads it and not the one in front (back first, else a relaunch). */
+  const toScreen = async (screen: ManifestScreen) => {
+    let at: Awaited<ReturnType<typeof read>> = await read();
+    for (let i = 0; i < 3 && !isScreen(at, screen) && inApp(at); i++) at = await goBack();
+    if (!isScreen(at, screen)) await relaunch(screen.path);
+  };
   const visit = async (screen: ManifestScreen, depth: number): Promise<void> => {
-    // A resumed run (or a map from a guided session) visits screens the phone is not on: go there first, so the scan
-    // below the fold reads this screen and not the one in front.
-    if (screen.scrollArea && screen.pages === undefined) {
-      let at: Awaited<ReturnType<typeof read>> = await read();
-      for (let i = 0; i < 3 && !isScreen(at, screen) && inApp(at); i++) at = await goBack();
-      if (!isScreen(at, screen)) await relaunch(screen.path);
-    }
+    // A resumed run (or a map from a guided session) visits screens the phone is not on: go there first.
+    if (screen.scrollArea && screen.pages === undefined) await toScreen(screen);
     await readOptions(screen);
-    await scanBelow(screen);
-    if (depth >= opts.maxDepth) { manifest.notes.push(`"${screen.title}": not explored further (depth limit ${opts.maxDepth})`); return; }
-    for (const nav of screen.navigation) {
-      if (nav.leadsTo || nav.note) continue; // already followed (a resumed run)
+    if (depth >= opts.maxDepth) {
+      await scanBelow(screen);
+      manifest.notes.push(`"${screen.title}": not explored further (depth limit ${opts.maxDepth})`);
+      return;
+    }
+    // The screen's own actions (buttons, tabs, menu entries) first, list rows and rows below the fold after them: a long
+    // list followed in screen order used the budget before the buttons under it were reached.
+    const listRow = (n: ManifestScreen['navigation'][number]) => !!(n.template || n.rowProbe || n.menuOf || n.scrollPage);
+    // Rows of a menu that change nothing, one after another: after NOOP_ROWS of them the rest of that menu is not tapped
+    // (a long list judged a menu had all its rows followed, each staying put: 118 routes left at the end of a run).
+    const noop = new Map<string, number>();
+    // An index over the live list: rows a menu adds while it is followed are reached in the same pass.
+    for (const pass of [1, 2]) for (let k = -1; k < screen.navigation.length; k++) {
+      const nav = k < 0 ? null : screen.navigation[k];
+      // Between the passes: the list below the fold is read (up to MAX_SCROLL_PAGES pages), after the screen's own routes
+      // (two transaction lists paged to page 8 took much of a 30-minute run before their screens' buttons).
+      if (!nav) {
+        if (pass === 2 && screen.scrollArea && screen.pages === undefined && !(stop = overBudget())) { await toScreen(screen); await scanBelow(screen); }
+        if (stop) return;
+        continue;
+      }
+      if (nav.leadsTo || nav.note) continue; // already followed (a resumed run, or the first pass)
+      if (pass === 1 && listRow(nav)) continue;
       // Every way out of this route (a continue, the end) checks whether its list is a menu.
       let topped = false;
       try {
@@ -753,7 +798,8 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, pr
       // Back up the navigation stack first (cheap, and on iOS a relaunch can restore the app's last screen instead of the
       // start); relaunch and replay the route only if that fails.
       // Never Back from the start screen: nothing is behind it in the app, and on Android it leaves the app.
-      const onStart = (r: Awaited<ReturnType<typeof read>>) => !!startScreen && (isScreen(r, startScreen) || screenTitle(r.els) === (startScreen.rawTitle ?? startScreen.title));
+      const onStart = (r: Awaited<ReturnType<typeof read>>) => !!startScreen && (isScreen(r, startScreen) || screenTitle(r.els) === (startScreen.rawTitle ?? startScreen.title)
+        || (p === 'ios' && inApp(r) && startShownById(r.els, startScreen.navigation)));
       for (let i = 0; i < 3 && !isScreen(here, screen) && inApp(here) && !onStart(here); i++) {
         here = await goBack();
       }
@@ -764,7 +810,10 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, pr
         // On Android a relaunch opens the app's start activity: the same activity in front is the start screen, even when
         // its title is live content too (Google Maps titles it with a place name: "Slough", then "Farnham Common").
         const sameStart = !!back && screen.path.length === 0 && inApp(back) && (screenTitle(back.els) === (screen.rawTitle ?? screen.title)
-          || (p === 'android' && !!back.fg && back.fg === screen.foreground));
+          || (p === 'android' && !!back.fg && back.fg === screen.foreground)
+          // iOS: the start list read while still being drawn is titled by its first row and shows part of its labels;
+          // the routes' accessibility ids are on screen all the same.
+          || (p === 'ios' && startShownById(back.els, screen.navigation)));
         if (!back || !(isScreen(back, screen) || sameStart)) {
           // Say what WAS on screen: a launcher or another app in front points at the device, not the route.
           if (back && !inApp(back)) appLost++;
@@ -860,6 +909,15 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, pr
       } finally {
         if (!stop && nav.scrollPage && !topped) await toTop(screen).catch(() => undefined);
         if (!stop) expandMenu(nav, screen);
+        if (!stop && nav.menuOf) {
+          const n = nav.leadsTo ? 0 : nav.note === 'stays on this screen' ? (noop.get(nav.menuOf) ?? 0) + 1 : noop.get(nav.menuOf) ?? 0;
+          noop.set(nav.menuOf, n);
+          if (n === NOOP_ROWS) {
+            const left = screen.navigation.filter((x) => x.menuOf === nav.menuOf && !x.leadsTo && !x.note);
+            for (const x of left) x.note = `not tapped: the ${NOOP_ROWS} rows of this list before it stayed on this screen`;
+            if (left.length) manifest.notes.push(`"${screen.title}": ${NOOP_ROWS} rows of its list in a row stayed on the screen (they change something in place, not a screen of their own): the other ${left.length} were not tapped.`);
+          }
+        }
         if (!stop) tick(`"${nav.label.slice(0, 60)}" on "${screen.title}": ${nav.leadsTo ? `leads to "${nav.leadsTo}"` : nav.note ?? 'followed'}`);
       }
     }
@@ -900,7 +958,7 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, pr
       const a = byTitle(first), b = nav.leadsTo ? byTitle(nav.leadsTo) : undefined;
       const sameKind = !!a && !!b && (a === b || sameKindOfScreen(a, b));
       if (nav.leadsTo && nav.leadsTo !== first && rest.length && !sameKind) {
-        screen.navigation.splice(at + 1, 0, ...rest.map((r) => ({ label: r.label, locator: r.locator, ...(r.scrollPage ? { scrollPage: r.scrollPage } : {}) })));
+        screen.navigation.splice(at + 1, 0, ...rest.map((r) => ({ label: r.label, locator: r.locator, ...(r.scrollPage ? { scrollPage: r.scrollPage } : {}), menuOf: first || nav.label })));
         manifest.notes.push(`"${screen.title}": its list is a menu ("${nav.label}" leads elsewhere than the first row): every row is followed.`);
       }
     }
@@ -923,7 +981,23 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, pr
           if (target.version && target.version !== v) manifest.notes.push(`Version ${target.version} was named; the phone has ${v}, which is what was explored.`);
           manifest.app.version = v;
         }
-      } else if (!target.version) manifest.notes.push('The installed version could not be read from the iPhone: the manifest names no version.');
+      } else if (session.sessionFormat === 'w3c') {
+        // iOS on Appium Server: the phone's app lists (mobile: listApps, user then system apps) hold its version. Only
+        // mobile: isAppInstalled saying no stops the run; any other failure leaves the version unnamed.
+        try {
+          const v = await installedAppVersion(h, target.appId);
+          if (v.name) {
+            if (target.version && target.version !== v.name) manifest.notes.push(`Version ${target.version} was named; the phone has ${v.name}, which is what was explored.`);
+            manifest.app.version = v.name;
+          }
+        } catch (e) {
+          if (/is not installed on this iPhone/.test((e as Error).message)) {
+            manifest.stoppedBecause = `the app (${target.appId}) is not installed on ${manifest.device.name}: choose a phone that has it (deviceQuery), or upload the app to the repository so the session installs it`;
+            return manifest;
+          }
+          if (!target.version) manifest.notes.push(`The installed version could not be read from the iPhone (${(e as Error).message}): the manifest names no version.`);
+        }
+      } else if (!target.version) manifest.notes.push('The installed version could not be read from the iPhone on the Appium Grid: the manifest names no version.');
       await launchApp(h, target.appId, target.activity).catch(() => undefined);
     } else if (p === 'android' && session.sessionFormat === 'w3c' && (target.appReleaseVersion || target.appBuildVersion)) {
       // The build on the phone must be the build named: never map one build under another's name.
@@ -985,7 +1059,7 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, pr
             return manifest;
           }
         }
-        if (loginParts(first.els)) manifest.notes.push(`The test login (${opts.login.source}) did not get past the login screen: check it.`);
+        if (loginParts(first.els)) manifest.notes.push(`The test login (${opts.login.source}) did not get past the login screen: ${loginProblem || loginMessage(first.els) || 'the app stayed on the login screen with no message (a wrong user name or password, or the app refused the login)'}. Check it.`);
         else await backOffPrompts();
       } else {
         if (!known(first)) record(first, [], 'needed');

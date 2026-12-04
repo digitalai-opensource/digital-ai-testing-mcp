@@ -7,7 +7,8 @@
  * Typed values never leave: step lines are masked in report-steps.ts before anything is built from them, and the
  * session capabilities are cut to an allow-list.
  */
-import { listTests, listTestsSortedDesc, getRawReport, getReportSteps, buildRootCauseAnalysis, type RawReport } from './reporting.js';
+import { listTests, listTestsSortedDesc, getRawReport, getReportSteps, buildRootCauseAnalysis, extractAttachmentLog, type RawReport } from './reporting.js';
+import { untypedFieldsEvidence } from '../utils/device-log-fields.js';
 import { firstTestIdsSince } from './report-recipes.js';
 import { getAllDevices } from './devices.js';
 import { apiGet } from './client.js';
@@ -53,6 +54,8 @@ export interface DebugDeps {
   /** Reads a map by id and builds the flow's intent (the tool layer owns the maps). */
   mapIntent?: (mapId: string, flowId: string, locator?: string, phase?: string) => MapIntent | undefined;
   now?: () => number;
+  /** Reads the run's device log (tests). */
+  deviceLog?: (uuid: string) => Promise<string>;
 }
 
 export interface Diagnosis {
@@ -309,6 +312,15 @@ export async function diagnoseFailure(req: DebugRequest, deps: DebugDeps = {}): 
     verdict.evidence.push(`The map ${mapIntent.mapId} was made on build ${mapIntent.mapBuild}; this run used ${build}.`);
   }
   if (rca?.hypothesis) verdict.evidence.push(`The platform's Root Cause Analysis: ${rca.hypothesis}`);
+  // No verdict and no Appium Server step tree (an Appium Grid tree lists the commands, not whether the typing reached a
+  // field; some runs have no tree at all): the device log can show which text fields the test typed into. Read only
+  // then: the log comes inside the attachment ZIP, with the video.
+  if (verdict.verdict === 'unknown' && summary.format !== 'server' && /android/i.test(s(kv['device.os']) ?? '')) {
+    const readLog = deps.deviceLog ?? ((uuid: string) => extractAttachmentLog(uuid, 'device').then((l) => l.content));
+    const log = await readLog(raw.uuid).catch(() => undefined);
+    const line = log ? untypedFieldsEvidence(log) : undefined;
+    if (line) verdict.evidence.push(line);
+  }
   if (forThisRun.length && mapIntent) {
     const last = forThisRun[forThisRun.length - 1];
     verdict.evidence.unshift(`ALREADY REPAIRED for this run: ${last.change}${last.build ? ` (build ${last.build})` : ''}, recorded ${last.at.slice(0, 16).replace('T', ' ')} UTC in map ${mapIntent.mapId}.`);

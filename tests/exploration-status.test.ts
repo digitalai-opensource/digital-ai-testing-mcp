@@ -5,9 +5,13 @@
  *  - copies of one version in different repository builds (two projects) each get their own "use this": a project key
  *    was pointed at the map of another project's copy
  */
-import { describe, it } from 'vitest';
+import { describe, it, beforeAll, afterAll } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { startStubApi, connectTools, accountInfo, reply, type StubApi, type ToolClient } from './helpers/offline.js';
 import assert from 'node:assert/strict';
-import { progressMilestone, waitForMilestone, bestMaps, type MapEntry } from '../src/tools/exploration-tools.js';
+import { progressMilestone, waitForMilestone, bestMaps, registerExplorationTools, type MapEntry } from '../src/tools/exploration-tools.js';
 
 describe('app_map_status waitSeconds', () => {
   it('the milestone is the screen count during the crawl, the whole line before it', () => {
@@ -56,5 +60,51 @@ describe('app_map_status: which map to use', () => {
   it('maps of one repository build still share one pick', () => {
     const best = bestMaps([map('newer-small', 100, 4, 0, '2026-12-04'), map('older-full', 100, 28, 0, '2026-12-03')]);
     assert.deepEqual([...best.keys()], ['older-full']);
+  });
+});
+
+describe('app_map_status: which repository copy the active project holds', () => {
+  let stub: StubApi; let t: ToolClient;
+  let appsAnswer: unknown = [];
+  const dir = mkdtempSync(join(tmpdir(), 'dai-status-'));
+  const saved = process.env.MCP_EXPLORATION_DIR;
+  const manifest = (repositoryId: number, accepted: number, finishedAt: string) => ({
+    app: { platform: 'android', appId: 'com.bank.app', version: '2.0.4', repositoryId }, device: { name: 'Pixel', os: 'Android', version: '14' },
+    startedAt: finishedAt, finishedAt, stoppedBecause: 'finished', taps: 3, notes: [],
+    acceptedFlows: Array.from({ length: accepted }, (_, i) => ({ id: `open-${i}` })),
+    screens: [{ signature: 'a', title: 'Home', foreground: null, path: [], elements: 5, assertable: [], navigation: [], notVisited: [] }],
+  });
+  beforeAll(async () => {
+    process.env.MCP_EXPLORATION_DIR = dir;
+    // The default project's copy (100) holds the accepted flows; the Grid project's copy (200) has none.
+    writeFileSync(join(dir, 'explore-default1.json'), JSON.stringify(manifest(100, 3, '2026-12-03T23:20:00Z')));
+    writeFileSync(join(dir, 'explore-grid1.json'), JSON.stringify(manifest(200, 0, '2026-12-04T00:35:00Z')));
+    stub = await startStubApi((req) => (req.path === '/api/v1/applications' ? appsAnswer : req.path === '/api/v1/users/my-account-info' ? accountInfo('User', 'Grid Project') : undefined));
+    t = await connectTools(registerExplorationTools);
+  });
+  afterAll(async () => { await t.close(); await stub.close(); if (saved === undefined) delete process.env.MCP_EXPLORATION_DIR; else process.env.MCP_EXPLORATION_DIR = saved; rmSync(dir, { recursive: true, force: true }); });
+
+  it("marks the held copy, and only its map keeps \"use this\"", async () => {
+    appsAnswer = [{ id: 200, packageName: 'com.bank.app', osType: 'ANDROID', releaseVersion: '2.0.4' }];
+    const r = await t.call('app_map_status', { outputFormat: 'json' });
+    const maps = JSON.parse(r.text).maps as Array<{ jobId: string; useThis: boolean; inThisProject?: boolean; notUsedBecause?: string }>;
+    const grid = maps.find((m) => m.jobId === 'explore-grid1')!;
+    const other = maps.find((m) => m.jobId === 'explore-default1')!;
+    assert.equal(grid.inThisProject, true);
+    assert.equal(grid.useThis, true);
+    assert.equal(other.inThisProject, false);
+    assert.equal(other.useThis, false, "another project's copy is never the one to use");
+    assert.match(other.notUsedBecause!, /another project's build/);
+    const human = await t.call('app_map_status', { outputFormat: 'human' });
+    assert.match(human.text, /explore-grid1 \[use this one[^\n]*\(repository id 200, in this project\)/);
+    assert.match(human.text, /explore-default1: [^\n]*\(repository id 100, NOT in this project\)/);
+    assert.match(human.text, /this project holds repository id 200; use a map of it/);
+  });
+
+  it('a failed lookup leaves the list as it was (each copy its own pick, no marks)', async () => {
+    appsAnswer = reply(400, { message: 'boom' });
+    const r = await t.call('app_map_status', { outputFormat: 'json' });
+    const maps = JSON.parse(r.text).maps as Array<{ jobId: string; useThis: boolean; inThisProject?: boolean }>;
+    assert.deepEqual(maps.map((m) => [m.jobId, m.useThis, m.inThisProject]).sort(), [['explore-default1', true, undefined], ['explore-grid1', true, undefined]]);
   });
 });

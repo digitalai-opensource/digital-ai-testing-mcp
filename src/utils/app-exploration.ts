@@ -330,8 +330,9 @@ export const labelParts = (e: Pick<ScreenElement, 'innerParts'>, label: string) 
   [...label.split(/[,·•|\n]/), ...(e.innerParts ?? [])].map((p) => p.replace(/^[^\p{L}]+/u, '').trim()).filter(Boolean);
 const endsSomething = (parts: string[]) => parts.some((p) => ENDS_PART.test(p) || ENDS_PHRASE.test(p));
 const clearsSomething = (label: string, id: string) => label.split(/[,·•|\n]/).some((p) => CLEAR_VERB.test(p.replace(/^[^\p{L}]+/u, '').trim())) || /\bclear\b/i.test(id);
-// Account controls (sign in, add account) touch the phone's accounts, not only app data: write paths only.
-const WRITE = /\b(sign ?in|sign ?up|log ?in|register|create account|add account|switch account|pay|send|transfer|buy|purchase|order|checkout|save|submit|confirm|post|publish|call|dial|withdraw|deposit|book|subscribe|approve|accept|decline|share|install|update|apply)\b/i;
+// Account controls (sign in, add account) touch the phone's accounts, not only app data: write paths only. Reserve and
+// book make a booking (a read-only Google Maps run tapped "Reserve a table", a card in a list).
+const WRITE = /\b(sign ?in|sign ?up|log ?in|register|create account|add account|switch account|pay|send|transfer|buy|purchase|order|checkout|save|submit|confirm|post|publish|call|dial|withdraw|deposit|book|reserve|subscribe|approve|accept|decline|share|install|update|apply)\b/i;
 // Verbs that keep something on the phone or the account (add, pin, favorite, bookmark, follow, edit, rename, move, report,
 // invite): "Home, Add" opens an add-a-place flow and "Add to
 // Library" saves a guide. They count when a part of the label BEGINS with one ("Add to Library", "Home, Add", "Pin", "Edit list",
@@ -440,6 +441,20 @@ export function similarScreen(a: SimilarSide, b: SimilarSide): boolean {
   // and had no read-only routes, and would be taken for one screen.
   if (!x.size || !y.size) return false;
   return jaccard >= 0.6;
+}
+
+/**
+ * Whether the screen shown after a relaunch is the stored start screen, judged by the accessibility ids of its routes
+ * (iOS). Ids stay when labels do not: UICatalog's start list, read while it was still being drawn after a relaunch, was
+ * titled by its first row ("Buttons") and only 6 of its 16 labels matched the stored 22, so every route behind it was
+ * reported unreachable (iOS 16.2). At least 5 of the stored routes' ids, and a third of those on the first
+ * screenful, must be on screen. Tabs do not count: a tab bar is on every tab's screen.
+ */
+export function startShownById(els: ScreenElement[], routes: Array<{ locator?: { using: string; value: string } | null; tab?: boolean; scrollPage?: number }>): boolean {
+  const ids = new Set(els.map((e) => e.id).filter((v): v is string => !!v));
+  const firstPage = routes.filter((r) => !r.tab && !r.scrollPage && r.locator && /^(accessibility id|id)$/.test(r.locator.using));
+  const shown = firstPage.filter((r) => ids.has(r.locator!.value)).length;
+  return shown >= 5 && shown * 3 >= firstPage.length;
 }
 
 /** Whether an element carries words a person reads (a label of only "▾", "." or "›" is no label). */
@@ -620,7 +635,8 @@ export function candidateTaps(elements: ScreenElement[], allowWritePaths = false
 const ONWARD_RANKS: Array<[number, RegExp]> = [
   [0, /^(skip|skip for now|not now|no thanks|no, thanks|maybe later|later)$/i],
   [1, /^(forward|next|next page|[›>→]|go forward)$/i],
-  [2, /^(continue|get started|let.?s go|start exploring|start)$/i],
+  // Not a bare "Start": on a map's directions sheet it starts turn-by-turn navigation (a read-only Google Maps run tapped it).
+  [2, /^(continue|get started|let.?s go|start exploring)$/i],
 ];
 const CONSENT_LABEL = /^(i )?(agree|accept|consent|allow)\b|\bi agree\b|^accept( all)?$/i;
 const GOING_ON_IS_AGREEING = /\bby (continuing|tapping|clicking|proceeding|using (this|the) app)\b[^.]*\b(agree|accept|consent)/i;

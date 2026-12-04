@@ -10,12 +10,15 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { resetClient } from '../src/api/client.js';
-import { registerSession, setFindTimeoutsForTests, reportDeleteReason } from '../src/api/webdriver.js';
+import { registerSession, setFindTimeoutsForTests, reportDeleteReason, findAttributeBudgetMs, GRID_FIND_BUDGET_MS, findElements } from '../src/api/webdriver.js';
 import { registerInspectionTools } from '../src/tools/inspection-tools.js';
 import type { InspectionSession } from '../src/types/digital-ai.js';
 
 const MATCHES = 30;
 const attrHits = new Set<string>();
+// The Appium Grid session (sid-jwp): its attribute reads take 40 ms each and are counted while in flight.
+let jwpInFlight = 0;
+let jwpMaxInFlight = 0;
 let server: http.Server;
 let client: Client;
 
@@ -25,6 +28,11 @@ beforeAll(async () => {
     req.on('end', () => {
       const url = req.url ?? '';
       res.setHeader('Content-Type', 'application/json');
+      if (url.includes('/sid-jwp/')) {
+        if (url.endsWith('/elements')) return void res.end(JSON.stringify({ status: 0, value: Array.from({ length: 120 }, (_, i) => ({ ELEMENT: String(i + 1) })) }));
+        jwpMaxInFlight = Math.max(jwpMaxInFlight, ++jwpInFlight);
+        return void setTimeout(() => { jwpInFlight--; res.end(JSON.stringify({ status: 0, value: url.endsWith('/class') ? 'android.widget.TextView' : null })); }, 40);
+      }
       if (url.endsWith('/elements')) {
         return void res.end(JSON.stringify({ value: Array.from({ length: MATCHES }, (_, i) => ({ 'element-6066-11e4-a52e-4f735466cecf': `el-${i + 1}` })) }));
       }
@@ -113,7 +121,7 @@ describe('element tools on a scripted phone', () => {
           const ids = answer(using, value);
           const reply = () => (url.endsWith('/elements') ? send(ids.map((id) => ({ [W3C]: id })))
             : ids.length ? send({ [W3C]: ids[0] }) : send({ error: 'no such element', message: 'An element could not be located on the page' }, 404));
-          if (value === 'slow.once' && slowCalls++ === 0) return void setTimeout(reply, 400);
+          if ((value === 'slow.once' && slowCalls++ === 0) || value === 'slow.always') return void setTimeout(reply, 400);
           return reply();
         }
         if (/\/element\/[^/]+\/(click|value|clear)$/.test(url)) return send(null);
@@ -130,7 +138,12 @@ describe('element tools on a scripted phone', () => {
         if (url.endsWith('/execute/sync')) {
           const script = String(json.script);
           if (script === 'mobile: alert') return send(['Allow Once', 'Allow While Using App', 'Don\'t Allow']);
-          if (script === 'mobile: listApps') return send({ 'com.example.maps': { CFBundleShortVersionString: '2.4.1', CFBundleVersion: '311' } });
+          // Apple's own apps are only in the system list.
+          if (script === 'mobile: listApps') {
+            const system = (json.args as Array<{ applicationType?: string }>)[0]?.applicationType === 'System';
+            return send(system ? { 'com.apple.Maps': { CFBundleShortVersionString: '26.5', CFBundleVersion: '2265' } } : { 'com.example.maps': { CFBundleShortVersionString: '2.4.1', CFBundleVersion: '311' } });
+          }
+          if (script === 'mobile: isAppInstalled') return send((json.args as Array<{ bundleId: string }>)[0].bundleId !== 'com.other');
           if (script === 'mobile: shell') return send('Packages:\n  Package [com.example.bank] (abc):\n    versionCode=42 minSdk=24 targetSdk=34\n    versionName=2.0.4\n');
         }
         send({ error: 'unknown command', message: `no route ${url}` }, 404);
@@ -213,6 +226,24 @@ describe('element tools on a scripted phone', () => {
     }
   });
 
+  it('on the Appium Grid a find that times out is not retried (the Grid would queue the retry behind it)', async () => {
+    registerSession({
+      handle: 'GRIDSLOW', gridSessionId: 'sid-and', reportTestId: 0, reportUrl: '', cloudViewLink: null, deviceUDID: 'Z',
+      deviceName: 'Galaxy S20', deviceModel: 'Galaxy S20', deviceOs: 'Android', deviceVersion: '12', appPackage: '',
+      startedAt: Date.now(), lastUsedAt: Date.now(), canDeleteReport: true, sessionFormat: 'jwp', platform: 'android',
+    } as InspectionSession);
+    setFindTimeoutsForTests({ first: 2_000, retry: 2_000, grid: 150 });
+    finds.length = 0;
+    try {
+      const r = await call('find_elements', { handle: 'GRIDSLOW', strategy: 'id', selector: 'slow.always' });
+      assert.ok(r.isError);
+      assert.deepEqual(finds, ['id=slow.always'], 'one find, no retry');
+      assert.match(r.text, /Appium Grid did not answer the find within 0 s: a selector matching many elements/);
+    } finally {
+      setFindTimeoutsForTests(null);
+    }
+  });
+
   it('get_element_tree and take_inspection_screenshot report an iOS system alert that is not in the page source', async () => {
     const tree = await call('get_element_tree', { handle: 'IOS00001' });
     assert.match(tree.text, /A system alert is open over the app: "Allow "Maps" to use your location\?"/);
@@ -231,9 +262,12 @@ describe('element tools on a scripted phone', () => {
     assert.match(a.text, /com\.example\.bank installed on this device: version 2\.0\.4 \(versionCode 42\)/);
     const i = await call('app_control', { handle: 'IOS00001', action: 'version', packageName: 'com.example.maps' });
     assert.match(i.text, /version 2\.4\.1 \(build 311\)/);
+    const system = await call('app_control', { handle: 'IOS00001', action: 'version', packageName: 'com.apple.Maps' });
+    assert.ok(!system.isError, system.text);
+    assert.match(system.text, /version 26\.5 \(build 2265\)/, 'an Apple app is found in the system list');
     const missing = await call('app_control', { handle: 'IOS00001', action: 'version', packageName: 'com.other' });
     assert.ok(missing.isError);
-    assert.match(missing.text, /not in the device's list of user apps/);
+    assert.match(missing.text, /com\.other is not installed on this iPhone/);
   });
 });
 
@@ -245,5 +279,35 @@ describe('a session report the platform refuses to delete', () => {
     assert.doesNotMatch(why, /may require Cloud Admin access/);
     assert.match(reportDeleteReason('400 TestTransactionServer'), /performance transaction/);
     assert.equal(reportDeleteReason('network down'), 'network down');
+  });
+});
+
+describe('find attribute budget', () => {
+  it('an Appium Grid find stops reading attributes after 12 s (its commands run one after another), others after 35 s', () => {
+    // Three parallel finds on one Grid session all hit the 20 s find timeout while one find read attributes for 35 s.
+    assert.equal(findAttributeBudgetMs('jwp'), GRID_FIND_BUDGET_MS);
+    assert.equal(GRID_FIND_BUDGET_MS, 12_000);
+    assert.equal(findAttributeBudgetMs('w3c'), 35_000);
+    assert.equal(findAttributeBudgetMs('jwp', 5_000), 5_000, "a caller's own budget wins");
+  });
+
+  it('on the Grid the budget holds: one read at a time, the deadline checked before each, a cut element left bare', async () => {
+    // Reads sent together queue up on the Grid: a live find of 123 matches detailed 4 elements in 53 s on a 12 s budget.
+    registerSession({
+      handle: 'GRIDFIND', gridSessionId: 'sid-jwp', reportTestId: 0, reportUrl: '', cloudViewLink: null, deviceUDID: 'Y',
+      deviceName: 'Galaxy S20', deviceModel: 'Galaxy S20', deviceOs: 'Android', deviceVersion: '12', appPackage: '',
+      startedAt: Date.now(), lastUsedAt: Date.now(), canDeleteReport: true, sessionFormat: 'jwp', platform: 'android',
+    } as InspectionSession);
+    resetClient(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, 'aut_1_find_test', 'find');
+    jwpMaxInFlight = 0;
+    const t0 = Date.now();
+    const els = await findElements('GRIDFIND', 'xpath', '//*', { budgetMs: 600 });
+    const took = Date.now() - t0;
+    assert.equal(els.length, 120);
+    assert.equal(jwpMaxInFlight, 1, 'never two reads at once');
+    assert.ok(took < 600 + 300, `took ${took} ms on a 600 ms budget`);
+    const done = els.filter((e) => e.enriched);
+    assert.ok(done.length >= 1 && done.length < 20, `${done.length} detailed`);
+    assert.ok(done.every((e) => e.className === 'android.widget.TextView'), 'a detailed element has all its reads');
   });
 });

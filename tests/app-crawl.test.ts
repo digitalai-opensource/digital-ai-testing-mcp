@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, assert } from 'vitest';
 
 // The crawler against a scripted phone: no network, no device.
 // script: an optional scripted app (a tap changes what the next read shows); without it the phone shows one screen.
-const phone: { reads: number; failAfter: number; ios: boolean; script?: { source: () => string; tap: (locator: string) => void; back: () => void; swipe?: (fromY: number, toY: number) => void; find?: (locator: string) => boolean; pkg?: () => string }; lastFind?: string } = { reads: 0, failAfter: Infinity, ios: false };
+const phone: { reads: number; failAfter: number; ios: boolean; iosApps?: Record<string, string>; script?: { source: () => string; tap: (locator: string) => void; back: () => void; swipe?: (fromY: number, toY: number) => void; find?: (locator: string) => boolean; pkg?: () => string }; lastFind?: string } = { reads: 0, failAfter: Infinity, ios: false };
 const home = `<hierarchy><android.widget.FrameLayout class="android.widget.FrameLayout" package="com.example.app" bounds="[0,0][1080,2340]" clickable="false" enabled="true">
 <android.widget.TextView class="android.widget.TextView" package="com.example.app" text="Home" bounds="[40,100][600,180]" clickable="false" enabled="true"/>
 <android.widget.Button class="android.widget.Button" package="com.example.app" text="Accounts" resource-id="com.example.app:id/accounts" bounds="[40,400][1040,520]" clickable="true" enabled="true"/>
@@ -37,6 +37,12 @@ vi.mock('../src/api/webdriver.js', () => ({
   adbShell: vi.fn(async (_h: string, cmd: string) => (cmd === 'pm' ? 'package:/data/app/base.apk' : '')),
   getAlertInfo: vi.fn(async () => { throw new Error('no alert'); }),
   handleAlert: vi.fn(async () => undefined),
+  installedAppVersion: vi.fn(async (_h: string, appId: string) => {
+    if (phone.iosApps === undefined) throw new Error('mobile: listApps failed');
+    const v = phone.iosApps[appId];
+    if (!v) throw new Error(`${appId} is not installed on this iPhone (mobile: isAppInstalled).`);
+    return { name: v, code: '7', source: 'mobile: listApps' };
+  }),
 }));
 
 const { exploreApp } = await import('../src/api/app-crawl.js');
@@ -59,6 +65,28 @@ describe('a phone that stops answering mid-run', () => {
   it('a phone that never answers at all is still an error (nothing to keep)', async () => {
     phone.failAfter = 0;
     await expect(exploreApp({ platform: 'android', appId: 'com.example.app', installed: true }, { maxScreens: 10, maxMinutes: 5, maxDepth: 4, allowWritePaths: true }, () => undefined, new AbortController().signal)).rejects.toThrow(/could not be read twice/);
+  }, 60_000);
+});
+
+describe('an iOS app already on the phone (Appium Server)', () => {
+  beforeEach(() => { phone.reads = 0; phone.failAfter = Infinity; phone.ios = true; phone.script = undefined; });
+
+  it("records the installed version from the phone's app list", async () => {
+    phone.iosApps = { 'com.example.app': '4.2.1' };
+    const m = await exploreApp({ platform: 'ios', appId: 'com.example.app', installed: true }, { maxScreens: 1, maxMinutes: 5, maxDepth: 1, allowWritePaths: false }, () => undefined, new AbortController().signal);
+    assert.equal(m.app.version, '4.2.1');
+    assert.ok(!m.notes.some((n) => /could not be read/.test(n)), m.notes.join(' | '));
+    phone.iosApps = undefined;
+  }, 60_000);
+
+  it('stops when the app is not installed on the phone, and notes a version it could not read', async () => {
+    phone.iosApps = {};
+    const m = await exploreApp({ platform: 'ios', appId: 'com.example.app', installed: true }, { maxScreens: 1, maxMinutes: 5, maxDepth: 1, allowWritePaths: false }, () => undefined, new AbortController().signal);
+    assert.match(m.stoppedBecause, /not installed on Test Phone/);
+    assert.equal(m.screens.length, 0);
+    phone.iosApps = undefined;
+    const n = await exploreApp({ platform: 'ios', appId: 'com.example.app', installed: true }, { maxScreens: 1, maxMinutes: 5, maxDepth: 1, allowWritePaths: false }, () => undefined, new AbortController().signal);
+    assert.ok(n.notes.some((x) => /installed version could not be read from the iPhone \(mobile: listApps failed\)/.test(x)), n.notes.join(' | '));
   }, 60_000);
 });
 
@@ -1060,4 +1088,112 @@ describe('a source-gap run on a banking app (made-up data): cancel controls, Com
     assert.match(c.fullMap, /detail: "full"/);
     assert.ok(JSON.stringify(c).length < JSON.stringify(m).length / 2);
   });
+});
+
+describe('a crawl login that does not get past the login screen says why', () => {
+  it('quotes the message the app shows, never a field, with e-mail addresses masked', async () => {
+    const { loginMessage } = await import('../src/api/app-crawl.js');
+    const { parseScreen } = await import('../src/utils/app-exploration.js');
+    const xml = (msg: string) => `<hierarchy><android.widget.FrameLayout class="android.widget.FrameLayout" package="com.example.app" bounds="[0,0][1080,2340]" clickable="false" enabled="true">
+<android.widget.EditText class="android.widget.EditText" package="com.example.app" text="wrong.user@example.com" bounds="[40,300][1040,400]" clickable="true" enabled="true"/>
+<android.widget.TextView class="android.widget.TextView" package="com.example.app" text="${msg}" bounds="[40,500][1040,560]" clickable="false" enabled="true"/>
+</android.widget.FrameLayout></hierarchy>`;
+    assert.equal(loginMessage(parseScreen(xml('Invalid credentials for wrong.user@example.com'), 'android')), 'the app said "Invalid credentials for <e-mail>"');
+    assert.equal(loginMessage(parseScreen(xml('Welcome back'), 'android')), '');
+  });
+});
+
+
+describe('iOS: the start list after a relaunch is known by its routes’ ids', () => {
+  // UICatalog on iOS 16.2: the start list, read while still being drawn after a relaunch, had no title (the first
+  // row titled it) and other labels than the stored ones; every route behind it was reported unreachable.
+  const rows = ['alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot'];
+  const IOS = (inner: string) => `<?xml version="1.0"?><AppiumAUT><XCUIElementTypeApplication type="XCUIElementTypeApplication" name="Catalog" label="Catalog" enabled="true" visible="true" x="0" y="0" width="390" height="844">${inner}</XCUIElementTypeApplication></AppiumAUT>`;
+  const cell = (i: number, id: string, label: string) => `<XCUIElementTypeCell type="XCUIElementTypeCell" name="${id}" label="${label}" enabled="true" visible="true" x="0" y="${150 + i * 90}" width="390" height="80"/>`;
+  // Read while still being drawn after a relaunch: no title yet (the first row's text titles it) and shorter labels.
+  const drawing = (i: number, id: string) => `<XCUIElementTypeCell type="XCUIElementTypeCell" name="${id}" label="${id.toUpperCase()}" enabled="true" visible="true" x="0" y="${150 + i * 90}" width="390" height="80"><XCUIElementTypeStaticText type="XCUIElementTypeStaticText" name="${id.toUpperCase()}" label="${id.toUpperCase()}" enabled="true" visible="true" x="20" y="${160 + i * 90}" width="200" height="40"/></XCUIElementTypeCell>`;
+  const start = (relaunched: boolean) => (relaunched
+    ? IOS(rows.map((r, i) => drawing(i, r)).join('')).replace('name="Catalog" label="Catalog"', 'name="" label=""')
+    : IOS(`<XCUIElementTypeStaticText type="XCUIElementTypeStaticText" name="Catalog" label="Catalog" enabled="true" visible="true" x="20" y="60" width="200" height="40"/>${rows.map((r, i) => cell(i, r, `${r.toUpperCase()} Uses of the ${r} control chevron`)).join('')}`));
+  // A detail screen with no way back in the app: the crawl relaunches to reach the start list again.
+  const detail = (r: string) => IOS(`<XCUIElementTypeStaticText type="XCUIElementTypeStaticText" name="${r} page" label="${r} page" enabled="true" visible="true" x="20" y="60" width="300" height="40"/>${Array.from({ length: rows.indexOf(r) + 1 }, (_, i) => `<XCUIElementTypeImage type="XCUIElementTypeImage" name="pic${i}" enabled="true" visible="true" x="20" y="${200 + i * 60}" width="100" height="50"/>`).join('')}`);
+
+  it('every row of the start list is followed, none reported unreachable', async () => {
+    const { launchApp } = await import('../src/api/webdriver.js');
+    let at = 'start', relaunched = false;
+    phone.reads = 0; phone.failAfter = Infinity; phone.ios = true; phone.iosApps = { 'com.example.app': '1.0' };
+    phone.script = {
+      source: () => (at === 'start' ? start(relaunched) : detail(at)),
+      tap: (loc) => { if (at === 'start' && rows.includes(loc)) at = loc; },
+      back: () => undefined,
+    };
+    let launches = 0;
+    vi.mocked(launchApp).mockImplementation(async () => { at = 'start'; relaunched = ++launches > 1; return undefined as never; });
+    try {
+      const m = await exploreApp({ platform: 'ios', appId: 'com.example.app', installed: true }, { maxScreens: 20, maxMinutes: 5, maxDepth: 1, allowWritePaths: true }, () => undefined, new AbortController().signal);
+      assert.equal(m.screens.length, rows.length + 1, `${m.stoppedBecause} || ${m.screens.map((x) => x.title).join(', ')} || ${m.notes.join(' | ')}`);
+      assert.ok(!m.notes.some((n) => /could not be reached again/.test(n)), m.notes.join(' | '));
+    } finally { phone.script = undefined; phone.ios = false; phone.iosApps = undefined; vi.mocked(launchApp).mockImplementation(async () => undefined as never); }
+  }, 120_000);
+});
+
+
+describe('crawl order: a screen’s own actions before its list rows; rows that change nothing are not all tapped', () => {
+  const A = (inner: string) => `<hierarchy><android.widget.FrameLayout class="android.widget.FrameLayout" package="com.example.app" bounds="[0,0][1080,2340]" clickable="false" enabled="true">${inner}</android.widget.FrameLayout></hierarchy>`;
+  const title = (t: string) => `<android.widget.TextView class="android.widget.TextView" package="com.example.app" text="${t}" bounds="[40,100][600,180]" clickable="false" enabled="true"/>`;
+  const row = (slot: number, text: string) => `<android.widget.LinearLayout class="android.widget.LinearLayout" package="com.example.app" resource-id="com.example.app:id/row" bounds="[0,${300 + slot * 150}][1080,${300 + slot * 150 + 140}]" clickable="true" enabled="true"><android.widget.TextView class="android.widget.TextView" package="com.example.app" text="${text}" bounds="[40,${310 + slot * 150}][900,${420 + slot * 150}]" clickable="false" enabled="true"/></android.widget.LinearLayout>`;
+  const run = async (names: string[], extra: string, page: (name: string) => string | null, maxScreens: number) => {
+    let at = 'home';
+    const home = () => A(`${title('Home')}<androidx.recyclerview.widget.RecyclerView class="androidx.recyclerview.widget.RecyclerView" package="com.example.app" bounds="[0,280][1080,1850]" clickable="false" enabled="true">${names.map((t, i) => row(i, t)).join('')}</androidx.recyclerview.widget.RecyclerView>${extra}`);
+    const named = (loc: string) => names.find((t) => loc.includes(`'${t}'`)) ?? (/:id\/row'?\]?$/.test(loc) ? names[0] : /settings/.test(loc) ? 'Settings' : undefined);
+    phone.reads = 0; phone.failAfter = Infinity; phone.ios = false;
+    phone.script = {
+      source: () => (at === 'home' ? home() : page(at)!),
+      tap: (loc) => { const hit = named(loc); if (at === 'home' && hit && page(hit) !== null) at = hit; },
+      back: () => { at = 'home'; },
+    };
+    try { return await exploreApp({ platform: 'android', appId: 'com.example.app', installed: true }, { maxScreens, maxMinutes: 5, maxDepth: 1, allowWritePaths: false }, () => undefined, new AbortController().signal); } finally { phone.script = undefined; }
+  };
+
+  it('the screen\u2019s own button is followed before its long list is read below the fold', async () => {
+    // 12 similar items, 4 on screen at a time; a swipe moves 3 rows. A Settings button above the list.
+    const names = Array.from({ length: 12 }, (_, i) => `Item${i + 1}`);
+    let at = 'home'; let top = 0;
+    const shown = () => names.slice(top, top + 4);
+    const settings = '<android.widget.Button class="android.widget.Button" package="com.example.app" text="Settings" resource-id="com.example.app:id/settings" bounds="[40,200][1040,270]" clickable="true" enabled="true"/>';
+    const home = () => A(`${title('Home')}${settings}<androidx.recyclerview.widget.RecyclerView class="androidx.recyclerview.widget.RecyclerView" package="com.example.app" scrollable="true" bounds="[0,280][1080,1900]" clickable="false" enabled="true">${shown().map((t, i) => row(i, t)).join('')}</androidx.recyclerview.widget.RecyclerView>`);
+    const named = (loc: string) => (/settings/.test(loc) ? 'Settings' : names.find((t) => loc.includes(`'${t}'`)) ?? (/:id\/row/.test(loc) ? shown()[0] : undefined));
+    phone.reads = 0; phone.failAfter = Infinity; phone.ios = false;
+    phone.script = {
+      source: () => (at === 'home' ? home() : A(`${title(at === 'Settings' ? 'Settings' : 'Price')}<android.widget.TextView class="android.widget.TextView" package="com.example.app" text="${at}" bounds="[40,300][600,380]" clickable="false" enabled="true"/>`)),
+      find: (loc) => at !== 'home' || !named(loc) || named(loc) === 'Settings' || shown().includes(named(loc)!),
+      tap: (loc) => { const hit = named(loc); if (at === 'home' && hit && (hit === 'Settings' || shown().includes(hit))) at = hit; },
+      back: () => { at = 'home'; },
+      swipe: (fromY, toY) => { if (at === 'home') top = Math.max(0, Math.min(names.length - 4, top + (fromY > toY ? 3 : -3))); },
+    };
+    const ticks: string[] = [];
+    try {
+      const m = await exploreApp({ platform: 'android', appId: 'com.example.app', installed: true }, { maxScreens: 20, maxMinutes: 5, maxDepth: 1, allowWritePaths: false }, (t) => ticks.push(t), new AbortController().signal);
+      const followed = ticks.findIndex((t) => /following "Settings"/.test(t));
+      const scanned = ticks.findIndex((t) => /reading "Home" below the fold/.test(t));
+      assert.ok(followed >= 0 && scanned >= 0 && followed < scanned, `Settings at ${followed}, scan at ${scanned}`);
+      assert.ok(m.screens.some((x) => x.title === 'Settings'));
+      assert.ok((m.screens.find((x) => x.title === 'Home')!.pages ?? 0) >= 2, 'the list is still read below the fold');
+    } finally { phone.script = undefined; }
+  }, 120_000);
+
+  it('a menu whose rows stay on the screen: after 3 such rows the rest are noted, not tapped', async () => {
+    const names = Array.from({ length: 10 }, (_, i) => `Menu${i + 1}`);
+    // Menu1 and Menu2 open screens of two kinds (a menu); Menu3 … Menu10 change nothing.
+    const page = (n: string) => (n === 'Menu1' ? A(`${title('First')}<android.widget.ImageView class="android.widget.ImageView" package="com.example.app" bounds="[40,300][200,340]" clickable="false" enabled="true"/>`)
+      : n === 'Menu2' ? A(`${title('Second')}${Array.from({ length: 4 }, (_, i) => `<android.widget.CheckBox class="android.widget.CheckBox" package="com.example.app" bounds="[40,${300 + i * 80}][200,${360 + i * 80}]" clickable="false" enabled="true"/>`).join('')}`)
+      : null);
+    const { tapElement } = await import('../src/api/webdriver.js');
+    vi.mocked(tapElement).mockClear();
+    const m = await run(names, '', page, 20);
+    const home = m.screens.find((s) => s.title === 'Home')!;
+    const skipped = home.navigation.filter((n) => /rows of this list before it stayed/.test(n.note ?? ''));
+    assert.equal(skipped.length, 5, home.navigation.map((n) => `${n.label}: ${n.leadsTo ?? n.note}`).join(' | '));
+    assert.ok(m.notes.some((n) => /3 rows of its list in a row stayed on the screen .* the other 5 were not tapped/.test(n)), m.notes.join(' | '));
+  }, 120_000);
 });

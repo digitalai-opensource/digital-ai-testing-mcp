@@ -1,5 +1,5 @@
 import { describe, it, assert } from 'vitest';
-import { loginParts, parseScreen, screenSignature, classifyTap, isLoading, hasWords, candidateTaps, locatorFor } from '../src/utils/app-exploration.js';
+import { loginParts, parseScreen, screenSignature, classifyTap, isLoading, hasWords, candidateTaps, locatorFor, startShownById } from '../src/utils/app-exploration.js';
 
 // Page sources shaped like three different customer apps (none is the sample app): rules that fit one app only fail here.
 
@@ -591,6 +591,14 @@ describe('installing or buying is never the crawl’s to do', () => {
     }
     assert.match(classifyTap(btn('Get')).reason, /install or buy/);
   });
+  it('a booking is a write: "Reserve a table" in a list is not tapped read-only (a Google Maps run tapped it)', () => {
+    const card = (t: string) => ({ ...btn(t), inList: true }) as Parameters<typeof classifyTap>[0];
+    for (const t of ['Reserve a table', 'Reserve', 'Book now', 'Book a table']) {
+      assert.equal(classifyTap(card(t), false).kind, 'action', t);
+      assert.equal(classifyTap(card(t), true).kind, 'navigation', `${t}: write paths allowed`);
+    }
+    assert.equal(classifyTap(card('Reservations')).kind, 'navigation', 'a list of reservations is a place to look');
+  });
   it('ordinary words that merely contain those letters stay what they were', () => {
     assert.equal(classifyTap(btn('Get directions')).kind, 'unknown');
     assert.equal(classifyTap({ ...btn('Downloads'), inList: true } as Parameters<typeof classifyTap>[0]).kind, 'navigation');
@@ -631,6 +639,12 @@ describe('a lone Continue on a first-launch screen', () => {
       const { taps } = candidateTaps(ios(body), false);
       assert.ok(!taps.some((t) => /continue|get started|next|agree/i.test(t.element.text ?? '')), body);
     }
+  });
+
+  it('a bare Start is not a way past a first-launch screen (on a directions sheet it starts navigation)', () => {
+    const pick = (body: string) => candidateTaps(ios(body), false).taps.map((t) => t.element.text);
+    assert.ok(!pick(text('Overview') + text('18 min (8.8 km) Fastest route') + button('Start')).includes('Start'));
+    assert.ok(pick(text('Welcome') + text('Find places nearby') + button('Start exploring')).includes('Start exploring'));
   });
 
   it('Forward, Next and Skip pass a first-launch screen whatever its text says, as long as the tap agrees to nothing', async () => {
@@ -927,5 +941,23 @@ describe('what counts as a login screen', () => {
     // Compose draws a link as a tappable box around a text: the text is no heading.
     const composeLink = '<android.view.View class="android.view.View" bounds="[40,1100][240,1160]" clickable="true" enabled="true"><android.widget.TextView class="android.widget.TextView" text="Sign up" bounds="[50,1105][230,1155]" clickable="false" enabled="true"/></android.view.View>';
     assert.ok(loginParts(screen(user + password + button('Log in', 900) + composeLink)));
+  });
+});
+
+describe('startShownById: the start screen after an iOS relaunch, by its routes’ ids', () => {
+  const ids = (...names: string[]) => parseScreen(`<AppiumAUT>${names.map((n, i) => `<XCUIElementTypeCell type="XCUIElementTypeCell" name="${n}" label="${n.toUpperCase()}" enabled="true" visible="true" x="0" y="${i * 90}" width="390" height="80"/>`).join('')}</AppiumAUT>`, 'ios');
+  const route = (v: string, extra: { tab?: boolean; scrollPage?: number } = {}) => ({ locator: { using: 'accessibility id', value: v }, ...extra });
+  const stored = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o'].map((v) => route(v));
+  it('5 or more of the first screenful’s ids, and a third of them, on screen: the start screen', () => {
+    assert.ok(startShownById(ids('a', 'b', 'c', 'd', 'e'), stored));
+  });
+  it('fewer than 5, or under a third, is not enough', () => {
+    assert.notOk(startShownById(ids('a', 'b', 'c', 'd'), stored));
+    assert.notOk(startShownById(ids('a', 'b', 'c', 'd', 'e'), [...stored, ...stored.map((r) => route(`${r.locator.value}2`))]));
+  });
+  it('tabs and rows below the fold do not count (a tab bar is on every tab’s screen)', () => {
+    const tabs = ['t1', 't2', 't3', 't4', 't5'].map((v) => route(v, { tab: true }));
+    assert.notOk(startShownById(ids('t1', 't2', 't3', 't4', 't5'), [...tabs, route('x'), route('y')]));
+    assert.notOk(startShownById(ids('a', 'b', 'c', 'd', 'e'), ['a', 'b', 'c', 'd', 'e'].map((v) => route(v, { scrollPage: 1 }))));
   });
 });

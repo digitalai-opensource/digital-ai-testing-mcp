@@ -20,6 +20,7 @@ import { startStubApi, connectTools, accountInfo, reply, type StubApi, type Tool
 let api: StubApi;
 let tools: ToolClient;
 let locked = false;
+let iosVersion = '17';
 let authReply: unknown = { value: { message: null } };
 let alertOpen = true;
 let deleteFails = false;
@@ -46,7 +47,7 @@ beforeAll(async () => {
       if (String(req.json.desiredCapabilities?.['digitalai:deviceQuery']).includes('GRID')) {
         return { sessionId: 'CLOUD-SID:grid-1', status: 0, value: { 'digitalai:reportTestId': 23, platformName: 'Android' } };
       }
-      return { value: { sessionId: ios ? 'ios-1' : 'and-1', capabilities: { 'digitalai:reportTestId': ios ? 21 : 22, platformName: ios ? 'iOS' : 'Android', platformVersion: '17' } } };
+      return { value: { sessionId: ios ? 'ios-1' : 'and-1', capabilities: { 'digitalai:reportTestId': ios ? 21 : 22, platformName: ios ? 'iOS' : 'Android', platformVersion: ios ? iosVersion : '17' } } };
     }
     if (req.path === '/wd/hub/session/CLOUD-SID:grid-1/execute') {
       gridExecuted.push({ script: String(req.json.script), args: req.json.args as unknown[] });
@@ -68,6 +69,10 @@ beforeAll(async () => {
         for (const p of a.permissions) if (DECLARED.includes(p)) { if (a.action === 'grant') granted.add(p); else granted.delete(p); }
         return { value: null };
       }
+      // An iPhone below 16.4 opens no URL at all (neither in a named app nor in the default one).
+      if (script === 'mobile: deepLink' && parseFloat(iosVersion) < 16.4) return reply(500, { value: { error: 'unknown error', message: 'Device does not have the capability to open the default app from a url' } });
+      // Naming this app fails on a newer iPhone (the driver answers 500).
+      if (script === 'mobile: deepLink' && (args[0] as { bundleId?: string }).bundleId === 'com.old.ios') return reply(500, { value: { error: 'unknown error', message: 'An unknown server-side error occurred while processing the command.' } });
       if (script === 'mobile: pressButton' && (args[0] as { name: string }).name === 'power') {
         return reply(500, { value: { error: 'unknown error', message: "The button 'power' is not supported. The device under test only supports the following buttons: (home, volumedown, volumeup)" } });
       }
@@ -640,6 +645,31 @@ describe('second best-practice pass', () => {
     assert.equal(r.res.isError, undefined, r.text);
     assert.deepEqual(executed[0], { script: 'mobile: deepLink', args: [{ url: 'https://example.com', bundleId: 'com.apple.mobilesafari' }] });
     await tools.call('stop_inspection_session', { handle: h });
+  });
+
+  it('deep_link on iOS: when naming the app fails, once more without it (iOS picks the app), and says so', async () => {
+    const h = await session('ios');
+    executed.length = 0;
+    const r = await tools.call('app_control', { handle: h, action: 'deep_link', url: 'https://example.com', packageName: 'com.old.ios' });
+    assert.equal(r.res.isError, undefined, r.text);
+    const links = executed.filter((e) => e.script === 'mobile: deepLink').map((e) => e.args[0]);
+    assert.deepEqual(links, [{ url: 'https://example.com', bundleId: 'com.old.ios' }, { url: 'https://example.com' }]);
+    assert.match(r.text, /chosen by iOS: naming the app \(com\.old\.ios\) failed/);
+    await tools.call('stop_inspection_session', { handle: h });
+  });
+
+  it('deep_link on an iPhone below 16.4: no retry (the driver opens no URL there), and the phone is named as the cause', async () => {
+    iosVersion = '16.0';
+    try {
+      const h = await session('ios');
+      executed.length = 0;
+      const r = await tools.call('app_control', { handle: h, action: 'deep_link', url: 'https://example.com', packageName: 'com.apple.mobilesafari' });
+      assert.equal(r.res.isError, true);
+      assert.equal(executed.filter((e) => e.script === 'mobile: deepLink').length, 1);
+      assert.match(r.text, /iOS 16\.0: the driver opens URLs only on iOS 16\.4 or later/);
+      assert.doesNotMatch(r.text, /leave packageName out/);
+      await tools.call('stop_inspection_session', { handle: h });
+    } finally { iosVersion = '17'; }
   });
 });
 

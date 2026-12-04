@@ -52,6 +52,17 @@ describe('map recorder', () => {
     assert.throws(() => rec.record(read(A(title('X'))), []), /the app crashed \("App keeps stopping"\)/);
   });
 
+  it('the login button the crawl logged in with is the login, not a control whose effect is unknown', () => {
+    const field = (id: string, y: number, password = false) => `<android.widget.EditText class="android.widget.EditText" package="com.example.app" text="" resource-id="com.example.app:id/${id}" password="${password}" bounds="[40,${y}][1040,${y + 100}]" clickable="true" enabled="true"/>`;
+    const screen = () => read(A(title('Welcome') + field('user', 300) + field('pass', 450, true) + button('Sign In', 'signin', 600)));
+    const done = createRecorder({ manifest: fresh(), platform: 'android', allowWritePaths: false, domains: null, inApp: () => true }).record(screen(), [], 'done');
+    assert.equal(done.loginLocators?.submit?.value, 'com.example.app:id/signin');
+    assert.ok(!done.notVisited.some((n) => n.label === 'Sign In'), JSON.stringify(done.notVisited));
+    // A login screen the crawl could NOT pass keeps it listed: it is what the user has to look at.
+    const needed = createRecorder({ manifest: fresh(), platform: 'android', allowWritePaths: false, domains: null, inApp: () => true }).record(screen(), [], 'needed');
+    assert.ok(needed.notVisited.some((n) => n.label === 'Sign In'));
+  });
+
   it('records a change a route left on its screen (the change guard), and the default web domain', () => {
     const m = fresh();
     const rec = createRecorder({ manifest: m, platform: 'android', allowWritePaths: false, domains: null, inApp: () => true });

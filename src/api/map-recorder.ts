@@ -154,7 +154,10 @@ export function createRecorder(o: RecorderOptions): MapRecorder {
     // in the first tab before the start screen's own buttons (a bank's Transfer and Bill Pay, one tap away).
     const rank = (e: ScreenElement) => (e.inNavigation === 'navbar' ? 1 : e.inNavigation === 'tabs' || e.inNavigation === 'drawer' ? 2.5 : e.inList || e.row ? 3 : 2);
     const taps = [...found.taps].sort((a, b) => rank(a.element) - rank(b.element));
-    const { unvisited } = found;
+    // The login screen's button the crawl logged in with is the login itself, recorded in loginLocators: listing it as a
+    // control whose "effect is not known" ("Sign In (effect not known: not tapped)" on the login screen) read as a gap.
+    const lp = login ? loginParts(s.els) : null;
+    const unvisited = login === 'done' && lp?.submit ? found.unvisited.filter((u) => u.element !== lp.submit) : found.unvisited;
     const assertable = s.els.filter((e) => (e.id || (e.text && e.text.length <= 60)) && !/EditText|TextField/.test(e.type))
       .map((e) => ({ label: labelOf(e), locator: locatorFor(e, p, s.els) })).filter((a): a is { label: string; locator: Locator } => !!a.locator).slice(0, 25);
     const screen: ManifestScreen = {
@@ -173,7 +176,6 @@ export function createRecorder(o: RecorderOptions): MapRecorder {
       ...(s.settled === false ? { unstable: true as const } : {}),
     };
     if (screen.title !== screenTitle(s.els)) screen.rawTitle = screenTitle(s.els);
-    const lp = login ? loginParts(s.els) : null;
     if (lp) { const sub = lp.submit ? locatorFor(lp.submit, p, s.els) : null; screen.loginLocators = { user: fieldLocator(p, s.els, lp.user), password: fieldLocator(p, s.els, lp.password), ...(sub ? { submit: sub } : {}) }; }
     const area = scrollArea(s.els);
     if (area) screen.scrollArea = area;

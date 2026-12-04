@@ -21,7 +21,7 @@ import { explorationDir } from '../utils/data-dir.js';
 import { repairGuardIssues } from '../utils/repair-guard.js';
 import type { Manifest } from '../api/app-crawl.js';
 import { codegenInput } from '../utils/exploration-flows.js';
-import { renderFlowTests, envVarsFor, optionalEnvVarsFor, expectEnvVarsFor, LOGIN_PASSWORD_ENV, type CodegenFlow, type CodegenLogin, type CodegenLanguage } from '../utils/flow-codegen.js';
+import { renderFlowTests, envVarsFor, optionalEnvVarsFor, optionHintsFor, expectEnvVarsFor, LOGIN_PASSWORD_ENV, type CodegenFlow, type CodegenLogin, type CodegenLanguage } from '../utils/flow-codegen.js';
 import { decideFramework, existingFrameworkFits, MOBILE_LANGUAGES, WEB_LANGUAGES } from '../utils/framework-choice.js';
 import { isLocalClient } from './report-tools.js';
 import { projectNoteFor } from './application-tools.js';
@@ -29,6 +29,8 @@ import {
   ACCESS_KEY_ENV,
   JAVA_KEY_EXPR,
   PYTHON_KEY_EXPR,
+  PYTHON_KEY_GUARD,
+  addPythonKeyGuard,
   JS_KEY_EXPR,
   JS_KEY_GUARD,
   ROBOT_KEY_EXPR,
@@ -1083,7 +1085,7 @@ function substitute(
     .replaceAll(`%{${ACCESS_KEY_ENV}=[Enter Your Access key here]}`, ROBOT_KEY_EXPR)
     .replaceAll('"[Enter Your Access key here]"', language === 'python' ? PYTHON_KEY_EXPR : JAVA_KEY_EXPR)
     .replaceAll("'[Enter Your Access key here]'", JS_KEY_EXPR);
-  if (hadKeyPlaceholder && language === 'python') result = ensurePythonImportOs(result);
+  if (hadKeyPlaceholder && language === 'python') result = addPythonKeyGuard(ensurePythonImportOs(result));
   if (hadKeyPlaceholder && language === 'nodejs') result = addJsKeyGuard(result);
   result = result
     .replaceAll('[Enter Instance here]', vars.instanceUrl)
@@ -2244,7 +2246,7 @@ Nothing was generated; no other app is used in its place.`,
           ...(language.startsWith('java') ? { projectType: effProjectType } : {}),
           structure: pageObjectsApplied ? 'page-objects' : 'flat',
           ...(structureNote ? { structureNote } : {}),
-          files: [...resolved.map(f => ({ filename: f.filename, content: f.content })), ...(addToExisting ? [] : [flowTests ? envExampleFor(envVarsFor(flowTests.flows, flowTests.login), [...optionalEnvVarsFor(flowTests.flows), ...expectEnvVarsFor(flowTests.flows)]) : ENV_EXAMPLE_FILE]), ...(explorationMap ? [explorationMap] : [])],
+          files: [...resolved.map(f => ({ filename: f.filename, content: f.content })), ...(addToExisting ? [] : [flowTests ? envExampleFor(envVarsFor(flowTests.flows, flowTests.login), [...optionalEnvVarsFor(flowTests.flows), ...expectEnvVarsFor(flowTests.flows)], optionHintsFor(flowTests.flows)) : ENV_EXAMPLE_FILE]), ...(explorationMap ? [explorationMap] : [])],
           ...(reference.length ? { referenceFiles: reference.map((f) => ({ filename: f.filename, content: f.content })) } : {}),
           orchestration: orchestrationInfo,
           ...(automotive ? { automotive } : {}),
@@ -2983,6 +2985,8 @@ Nothing was generated; no other app is used in its place.`,
           `from selenium.webdriver.common.options import ArgOptions`,
           `from selenium.webdriver.support.ui import WebDriverWait`,
           `from selenium.webdriver.support import expected_conditions as EC`,
+          ``,
+          PYTHON_KEY_GUARD,
           ``,
           ``,
           `class ${testClass}(unittest.TestCase):`,

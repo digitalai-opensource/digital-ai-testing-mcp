@@ -34,10 +34,10 @@ export async function missingBuildText(repoId: number, message: string, subject:
  */
 async function visibleBuildsOf(app: SameApp, missingId: number): Promise<string> {
   try {
-    const all = await getApplications(app.platform === 'android' ? { packageName: app.id } : { bundleIdentifier: app.id });
-    if (!Array.isArray(all)) return '';
+    const all = await buildsOf(app);
+    if (!all) return '';
     const same = all
-      .filter((a) => a.id !== missingId && (app.platform === 'android' ? a.packageName === app.id : a.bundleIdentifier === app.id) && a.osType === (app.platform === 'android' ? 'ANDROID' : 'IOS'))
+      .filter((a) => a.id !== missingId)
       .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
       .slice(0, 3);
     if (!same.length) return '';
@@ -45,5 +45,25 @@ async function visibleBuildsOf(app: SameApp, missingId: number): Promise<string>
     return ` This project holds ${same.length === 1 ? 'another build' : 'other builds'} of ${app.id}: ${list}.`;
   } catch {
     return '';
+  }
+}
+
+/** The repository builds of one app (package or bundle id, and platform) the key can read; undefined when the list is not an array. */
+async function buildsOf(app: SameApp) {
+  const all = await getApplications(app.platform === 'android' ? { packageName: app.id } : { bundleIdentifier: app.id });
+  if (!Array.isArray(all)) return undefined;
+  return all.filter((a) => (app.platform === 'android' ? a.packageName === app.id : a.bundleIdentifier === app.id) && a.osType === (app.platform === 'android' ? 'ANDROID' : 'IOS'));
+}
+
+/**
+ * The repository ids of one app the key can read. A project key's list is its own project's builds, so this tells which
+ * copy of a version (two projects each hold one) the active project can install. Undefined when the lookup fails.
+ */
+export async function projectBuildIdsOf(app: SameApp): Promise<Set<number> | undefined> {
+  try {
+    const all = await buildsOf(app);
+    return all ? new Set(all.map((a) => a.id)) : undefined;
+  } catch {
+    return undefined;
   }
 }
