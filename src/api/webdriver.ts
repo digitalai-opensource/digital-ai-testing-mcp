@@ -1,4 +1,5 @@
 import { deviceNameHint } from './device-name-hint.js';
+import { olderSdk, olderSdkAdvice } from '../utils/older-sdk.js';
 import axios, { AxiosInstance } from 'axios';
 import type { InspectionSession } from '../types/digital-ai.js';
 import { deleteTests, listTests } from './reporting.js';
@@ -257,6 +258,10 @@ export async function createInspectionSession(
     // A start that fails after a device was allocated still leaves an "Error" report.
     const leftover = await cleanUpFailedSessionReport(testName, projectName, requestedAt);
     // Automotive projection failures have specific causes the generic advice below doesn't cover.
+    // The platform already said what is wrong: the build needs a newer Android. The generic advice below (busy pool,
+    // retry shortly) sent agents to retry on the same device.
+    const sdk = olderSdk(detail);
+    if (sdk) throw new Error(`Session creation failed: ${detail}. ${olderSdkAdvice(sdk, opts.appReleaseVersion || opts.appBuildVersion ? undefined : opts.app)}${leftover}`);
     const automotive = automotiveSessionHint(detail);
     if (automotive) throw new Error(`Session creation failed: ${detail}. ${automotive}${leftover}`);
     // An emulator/simulator query is not helped by the real-device advice below: idle templates are not devices, so
@@ -2401,7 +2406,7 @@ export async function appControl(
           }
           throw new Error(`deep_link failed: ${describeWdError(e)}`);
         }
-        return `Opened deep link ${url}.`;
+        return `Opened deep link ${url}.${await deepLinkFront(handle, packageName, url)}`;
       }
       // Best-effort on the Grid: seetest:client.launch accepts URLs but depends
       // on the device's default handler being in a usable state.
@@ -2410,6 +2415,22 @@ export async function appControl(
     }
   }
 }
+
+/**
+ * What is in front after a deep link: the driver accepts the command before anything opens, and a run once answered
+ * "Opened" over a blank page. Names the app in front (a different one than asked is said plainly) and asks for a look.
+ */
+async function deepLinkFront(handle: string, packageName: string | undefined, url: string): Promise<string> {
+  await new Promise((r) => setTimeout(r, DEEP_LINK_SETTLE_MS));
+  const session = requireSession(handle);
+  const front = session.platform === 'ios' ? await getForegroundBundleId(handle) : await getForegroundPackage(handle);
+  if (!front) return ' Check the screen (take_inspection_screenshot) before relying on it.';
+  if (packageName && front !== packageName) return ` But ${front} is in front, not ${packageName}: the link did not open there. Check the screen (take_inspection_screenshot).`;
+  return ` ${front} is in front; check that the ${/^https?:/i.test(url) ? 'page' : 'screen'} loaded (take_inspection_screenshot) before relying on it.`;
+}
+let DEEP_LINK_SETTLE_MS = 1500;
+/** Tests: no wait after a deep link. */
+export function setDeepLinkSettleForTests(ms: number): void { DEEP_LINK_SETTLE_MS = ms; }
 
 // ─── Device control ──────────────────────────────────────────────────────────
 

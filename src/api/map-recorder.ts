@@ -6,7 +6,7 @@
 import type { ExplorePlatform, Locator, ScreenElement } from '../utils/app-exploration.js';
 import {
   candidateTaps, containerOf, dataChange, distinctTitle, hasWords, locatorFor, loginParts, pageHost, rowTemplate,
-  baseLabel, screenTitle, scrollArea, similarScreen, siteOf, titleIsLive, typeOnlyLabel,
+  baseLabel, screenTitle, scrollArea, similarScreen, siteOf, titleIsLive, typeOnlyLabel, cardLike, maskEmails,
 } from '../utils/app-exploration.js';
 import type { Manifest, ManifestScreen, ManifestStep } from './app-crawl.js';
 
@@ -121,12 +121,17 @@ export function createRecorder(o: RecorderOptions): MapRecorder {
     // Like with like: a fresh read shows the first screenful, so it is compared with the routes the stored screen showed
     // there (not those a scroll found further down), and labels that are only a class name say nothing about the screen.
     const title = screenTitle(r.els);
-    const me = { title, fg: r.fg, labels: navLabels(r.els).filter((l) => !typeOnlyLabel(l)), container: containerOf(r.els), liveTitle: titleIsLive(title, r.els.flatMap((e) => [e.text, e.description, e.innerText])) };
+    const shownTaps = candidateTaps(r.els, o.allowWritePaths).taps;
+    const tabs = shownTaps.filter((t) => t.element.inNavigation === 'tabs').map((t) => labelOf(t.element));
+    const me = { title, fg: r.fg, labels: shownTaps.map((t) => labelOf(t.element)).filter((l) => !typeOnlyLabel(l)), container: containerOf(r.els), liveTitle: titleIsLive(title, r.els.flatMap((e) => [e.text, e.description, e.innerText])), tabs };
     const match = manifest.screens.find((x) => {
       const stored = x.rawTitle ?? x.title;
       return similarScreen(me, {
         title: stored, fg: x.foreground, container: x.container,
-        labels: x.navigation.filter((n) => !n.scrollPage && !typeOnlyLabel(n.label)).map((n) => n.label),
+        // Rows a menu added (menuOf) are one collapsed row on a fresh read: counted, they made the stored screen look
+        // larger than any read of it.
+        labels: x.navigation.filter((n) => !n.scrollPage && !n.menuOf && !typeOnlyLabel(n.label)).map((n) => n.label),
+        tabs: x.navigation.filter((n) => n.tab).map((n) => n.label),
         liveTitle: titleIsLive(stored, [...(x.notVisited ?? []).map((n) => n.label), ...(x.assertable ?? []).map((a) => a.label), ...x.navigation.map((n) => n.label)]),
       });
     });
@@ -164,7 +169,7 @@ export function createRecorder(o: RecorderOptions): MapRecorder {
       signature: s.sig, title: distinctTitle(s.els, screenTitle(s.els), new Set(manifest.screens.map((x) => x.title)), (path.length ? path[path.length - 1].label : taps[0] ? labelOf(taps[0].element) : undefined)?.replace(SIMILAR_ROWS, '')), foreground: s.fg, path, elements: s.els.length, assertable,
       navigation: taps.map((t) => {
         const rows = (t.siblings ?? []).slice(0, 15).map((e) => ({ label: labelOf(e), locator: locatorFor(e, p, s.els) })).filter((r): r is ManifestStep => !!r.locator && !!r.label);
-        return { label: labelOf(t.element) + (t.collapsed ? ` (+${t.collapsed} similar rows)` : ''), locator: locatorFor(t.element, p, s.els), ...(hasWords(t.element) ? {} : { unlabeled: true as const }), ...(rows.length ? { rows } : {}), ...(t.element.inList || t.element.row ? { template: rowTemplate(t.element) } : {}), ...(t.once ? { once: true as const } : {}), ...(t.element.inNavigation === 'tabs' ? { tab: true as const } : {}) };
+        return { label: labelOf(t.element) + (t.collapsed ? ` (+${t.collapsed} similar rows)` : ''), locator: locatorFor(t.element, p, s.els), ...(hasWords(t.element) ? {} : { unlabeled: true as const }), ...(rows.length ? { rows } : {}), ...(t.element.inList || t.element.row ? { template: rowTemplate(t.element) } : {}), ...(t.once ? { once: true as const } : {}), ...(t.element.inNavigation === 'tabs' ? { tab: true as const } : {}), ...(!t.element.inList && !t.element.row && cardLike(t.element) ? { card: true as const } : {}) };
       }),
       notVisited: unvisited.map((u) => {
         const loc = u.kind === 'input' ? fieldLocator(p, s.els, u.element) : u.kind === 'choice' ? choiceLocator(p, s.els, u.element) : locatorFor(u.element, p, s.els);
@@ -183,7 +188,7 @@ export function createRecorder(o: RecorderOptions): MapRecorder {
     if (box) screen.container = box;
     bySig.set(s.sig, screen);
     manifest.screens.push(screen);
-    o.progress?.(`${manifest.screens.length} screen(s), ${manifest.taps} tap(s): ${screen.title}`);
+    o.progress?.(maskEmails(`${manifest.screens.length} screen(s), ${manifest.taps} tap(s): ${screen.title}`));
     return screen;
   };
 

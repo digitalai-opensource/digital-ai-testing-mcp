@@ -183,11 +183,16 @@ export function progressMilestone(progress: string): string {
   return /^\d+ screen\(s\)/.exec(progress)?.[0] ?? progress;
 }
 
-/** Waits until the status or the progress milestone changes, or `ms` passes. `stepMs` is a test seam. */
-export async function waitForMilestone(job: () => { status: string; progress: string }, ms: number, stepMs = 1000): Promise<void> {
+/**
+ * Waits until the run ends, or a new screen is recorded once at least `minMs` has passed, or `ms` passes. A new screen
+ * alone used to end the wait, so a 40-screen crawl took 54 status calls, several in the same minute; the end of the
+ * run still answers at once. `minMs` defaults to half the wait, at most 30 s. `stepMs` is a test seam.
+ */
+export async function waitForMilestone(job: () => { status: string; progress: string }, ms: number, stepMs = 1000, minMs = Math.min(ms / 2, 30_000)): Promise<void> {
   const was = progressMilestone(job().progress);
-  const until = Date.now() + ms;
-  while (Date.now() < until && job().status === 'running' && progressMilestone(job().progress) === was) await new Promise((r) => setTimeout(r, stepMs));
+  const started = Date.now();
+  const until = started + ms;
+  while (Date.now() < until && job().status === 'running' && (Date.now() - started < minMs || progressMilestone(job().progress) === was)) await new Promise((r) => setTimeout(r, stepMs));
 }
 
 /**
@@ -508,7 +513,7 @@ export function registerExplorationTools(server: McpServer): void {
       app: z.string().optional().describe('Without jobId: only maps of this app (its package or bundle id).'),
       cancel: z.boolean().optional().describe('Stop the exploration.'),
       detail: z.enum(['summary', 'full']).optional().describe('When done: summary (default) cuts long lists per screen and says how many were left out; full = the whole map (can be very large).'),
-      waitSeconds: z.number().int().min(1).max(60).optional().describe('While it runs: wait up to this many seconds for a new screen or the end of the run before answering (one call instead of many quick checks; tap counts alone do not end the wait).'),
+      waitSeconds: z.number().int().min(1).max(60).optional().describe('While it runs: wait up to this many seconds before answering: the end of the run answers at once, a new screen only after half the wait (one call instead of many quick checks; tap counts alone do not end the wait).'),
       outputFormat: outputFormatParam,
     },
     async ({ jobId, app, cancel, detail, waitSeconds, outputFormat }) => {
@@ -572,7 +577,7 @@ export function registerExplorationTools(server: McpServer): void {
       if (waitSeconds && job.status === 'running') await waitForMilestone(() => job, waitSeconds * 1000);
       const mins = Math.round((Date.now() - job.startedAt) / 60_000);
       const since = Math.round((Date.now() - (job.progressAt ?? job.startedAt)) / 1000);
-      if (job.status === 'running') return respond(outputFormat, { jobId, status: 'running', progress: job.progress, minutes: mins, secondsSinceLastChange: since, next: 'call again with waitSeconds: 60 (the call waits for the next screen or the end)' }, `Still exploring ${job.label} (${mins} min): ${job.progress} (${since} s ago). Check again with waitSeconds: 60 (the call waits for the next screen or the end), or later.`);
+      if (job.status === 'running') return respond(outputFormat, { jobId, status: 'running', progress: job.progress, minutes: mins, secondsSinceLastChange: since, next: 'call again with waitSeconds: 60 (the call waits for new screens or the end)' }, `Still exploring ${job.label} (${mins} min): ${job.progress} (${since} s ago). Check again with waitSeconds: 60 (the call waits for new screens or the end), or later.`);
       const keptOnCancel = job.status === 'cancelled' && !!job.manifest;
       if (job.status !== 'done' && !keptOnCancel) return respond(outputFormat, { jobId, status: job.status, error: job.error }, `Exploration ${job.status}${job.error ? `: ${job.error}` : ''}.`);
       const view = judgeStored(structuredClone(job.manifest!));

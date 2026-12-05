@@ -298,8 +298,11 @@ export function recordAfterAction(handle: string, step?: ManifestStep | null, ho
   if (m.stopped) { const alert = m.alert; m.alert = undefined; return alert ?? null; }
   const earlier = m.unreported;
   m.unreported = undefined;
-  void inOrder(m, () => recordReached(handle, m, step, how)).then((line) => { if (line) m.unreported = line; }, () => undefined);
-  return earlier ? earlier.replace(/^Map: /, 'Map (the action before this one): ') : null;
+  // The line describes THIS action's result but is shown with the NEXT answer: name the action, or an agent reads it
+  // as the result of the call it came with (a tap was reported as leading to the screen of the tap before it).
+  const what = step?.label ? `your previous tap ("${step.label}")` : how === 'launch' ? 'the app launch before this action' : 'your previous action';
+  void inOrder(m, () => recordReached(handle, m, step, how)).then((line) => { if (line) m.unreported = line.replace(/^Map: /, `Map, after ${what}: `); }, () => undefined);
+  return earlier ?? null;
 }
 
 async function recordReached(handle: string, m: GuidedMap, step?: ManifestStep | null, how?: 'launch'): Promise<string | null> {

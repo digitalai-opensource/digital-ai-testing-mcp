@@ -413,4 +413,12 @@ describe('detectFabricationIssues: Android ids an app sets itself', () => {
     assert.equal(has('DesiredCapabilities dc = new DesiredCapabilities();\ndc.setCapability("appPackage", "com.daibank.mobile");\ndriver.findElement(MobileBy.id("login.username"));'), undefined, 'the Grid accepts the bare id');
     assert.equal(has('ChromeOptions options = new ChromeOptions();\ndriver.get("https://example.com");\ndriver.findElement(By.id("login.username"));'), undefined);
   });
+
+  it('a comment that mentions the id form is not a locator', () => {
+    const node = "capabilities: [{ platformName: 'Android', 'appium:appPackage': 'com.daibank.mobile' }]\n" +
+      '    // Android: resource-id ("id=…")\n' +
+      "await $('id=com.daibank.mobile:id/login_button').click();";
+    assert.equal(has(node), undefined);
+    assert.equal(has(serverJava('# By.ID, "a.b" in a note\ndriver.findElement(AppiumBy.id("com.daibank.mobile:id/login_button"));')), undefined);
+  });
 });

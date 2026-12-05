@@ -443,7 +443,7 @@ function renderBlock(b: Block): string {
   }
   switch (b.type) {
     case 'kpis':
-      return `<div class="kpi-row">${b.items.map((k) => `<div class="kpi${k.accent && k.accent !== 'green' ? ` accent-${k.accent}` : ''}"><div class="value">${esc(k.value)}</div><div class="label">${esc(k.label)}</div>${k.delta ? `<div class="delta ${k.deltaGood === false ? 'bad' : 'good'}">${esc(k.delta)}</div>` : ''}</div>`).join('')}</div>`;
+      return `<div class="kpi-row">${b.items.map((k) => `<div class="kpi${k.accent && k.accent !== 'green' ? ` accent-${k.accent}` : ''}"><div class="value">${esc(k.value)}</div><div class="label">${esc(k.label)}</div>${k.delta ? `<div class="delta${k.deltaGood === false ? ' bad' : k.deltaGood ? ' good' : ''}">${esc(k.delta)}</div>` : ''}</div>`).join('')}</div>`;
     case 'callout': {
       const cls = b.tone && b.tone !== 'finding' ? ` ${b.tone}` : '';
       return `<div class="callout${cls}">${b.title ? `<strong>${esc(b.title)}</strong>` : ''}${rich(b.text)}</div>`;

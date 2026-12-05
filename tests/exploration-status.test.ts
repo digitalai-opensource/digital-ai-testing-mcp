@@ -32,8 +32,15 @@ describe('app_map_status waitSeconds', () => {
 
     setTimeout(() => { job.progress = '4 screen(s), 30 tap(s): "C" leads to "Bills"'; }, 20);
     started = Date.now();
-    await waitForMilestone(() => job, 2000, 5);
+    await waitForMilestone(() => job, 2000, 5, 0);
     assert.ok(Date.now() - started < 1000, 'a new screen ends the wait');
+
+    // Before the minimum wait a new screen does not end it: the next call waits for several screens, not one.
+    setTimeout(() => { job.progress = '5 screen(s), 31 tap(s): "D" leads to "Cards"'; }, 10);
+    started = Date.now();
+    await waitForMilestone(() => job, 2000, 5, 300);
+    const took = Date.now() - started;
+    assert.ok(took >= 290 && took < 1000, `a screen at 10 ms ends the wait only after the 300 ms minimum (took ${took} ms)`);
 
     setTimeout(() => { job.status = 'done'; }, 20);
     started = Date.now();

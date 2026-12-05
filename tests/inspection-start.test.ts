@@ -33,6 +33,7 @@ beforeAll(async () => {
       if (requested.includes('NO_MATCH')) return reply(500, { value: { message: `Could not start appium test. Test request timed out. No available device matching the query: ${requested}` } });
       if (requested.includes('BOOT_FAIL')) return reply(500, { value: { message: 'Could not start appium test. Failed to boot emulator.' } });
       if (requested.includes('BARE_500')) return reply(500, {});
+      if (requested.includes('OLD_ANDROID')) return reply(500, { value: { message: 'Could not start appium test. Failed to install app: Failure [INSTALL_FAILED_OLDER_SDK: Failed parse during installPackageLI: /data/app/vmdl.tmp/base.apk (at Binary XML file line #7): Requires newer sdk version #35 (current version is #34)]' } });
       // W3C (Appium Server) shape
       return { value: { sessionId: 'sid-1', capabilities: {
         'digitalai:reportTestId': 4242, 'digitalai:reportUrl': 'https://r/4242', deviceUDID: 'UDID-1',
@@ -94,6 +95,26 @@ describe('start_inspection_session reports the screen in front', () => {
     } finally {
       foregroundPackage = 'com.experitest.ExperiBank';
     }
+  });
+
+  it('a launcher activity with no readable package (the Appium Grid has no shell) still says the app is not in front', async () => {
+    foreground = '.NexusLauncherActivity';
+    foregroundPackage = '';
+    try {
+      const j = await start({ platform: 'android', app: 'cloud:com.experitest.ExperiBank/.LoginActivity', appPackage: 'com.experitest.ExperiBank', appActivity: '.LoginActivity' });
+      assert.match(String(j.screenNote), /NOT in the foreground: the phone's home screen is \(activity "\.NexusLauncherActivity"\)/);
+      assert.match(String(j.screenNote), /launch_app\(packageName: "com\.experitest\.ExperiBank"/);
+      assert.doesNotMatch(String(j.screenNote), /resumed|noReset/);
+    } finally {
+      foregroundPackage = 'com.experitest.ExperiBank';
+    }
+  });
+
+  it('with noReset false (a repository build) another screen is not explained by noReset', async () => {
+    foreground = '.makePaymentView';
+    const j = await start({ platform: 'android', app: 'cloud:com.experitest.ExperiBank/.LoginActivity', appActivity: '.LoginActivity' });
+    assert.match(String(j.screenNote), /showing "\.makePaymentView", not the requested "\.LoginActivity"/);
+    assert.doesNotMatch(String(j.screenNote), /noReset/);
   });
 
   it('a uniqueName app reference is not mistaken for a package name', async () => {
@@ -319,5 +340,16 @@ describe('session start limits', () => {
     assert.equal(real.res.isError, true);
     assert.match(real.text, /run find_available_device\(os: "android"\)/);
     assert.doesNotMatch(real.text, /list_virtual_device_templates/);
+  });
+
+  it('a build that needs a newer Android names both versions and says not to retry, never "busy" or "retry shortly"', async () => {
+    setAccessLevelOverrideForTests('cloud-admin');
+    const r = await tools.call('start_inspection_session', { deviceQuery: "@os='android' and @name='OLD_ANDROID'", app: 'cloud:com.example.bank/.Main' });
+    assert.equal(r.res.isError, true);
+    assert.match(r.text, /needs Android 15 \(SDK 35\) or newer; the device has Android 14 \(SDK 34\)/);
+    assert.match(r.text, /osVersion "15"|@version>='15\.0'/);
+    assert.match(r.text, /Do not retry on the same device/);
+    assert.match(r.text, /cloud:com\.example\.bank\/\.Main installs the newest upload of com\.example\.bank/);
+    assert.doesNotMatch(r.text, /busy|retry shortly|Diagnostics/);
   });
 });

@@ -150,4 +150,18 @@ describe('screen identity', () => {
     const s = r.record(read(A(title('Maps') + button('Close', 'close', 400) + button('Share', 'share', 600))), [{ label: 'Heilbronner Straße, 53 min (+1 similar rows)', locator: { using: 'id', value: 'row' } }]);
     assert.equal(s.title, 'Maps (Heilbronner Straße, 53 min)');
   });
+
+  it('a home screen read with one route more is the same screen: rows a menu added do not count, and is not recorded twice with a suffix', () => {
+    const m = fresh();
+    const r = rec(m);
+    const tabBar = `<com.google.android.material.bottomnavigation.BottomNavigationView class="com.google.android.material.bottomnavigation.BottomNavigationView" package="com.example.app" bounds="[0,2100][1080,2340]" clickable="false" enabled="true">${button('Home', 'tab_home', 2120)}${button('Cards', 'tab_cards', 2120)}${button('More', 'tab_more', 2120)}</com.google.android.material.bottomnavigation.BottomNavigationView>`;
+    const own = button('Statements', 'statements', 400) + button('Help', 'help', 600);
+    const s = r.record(read(A(title('Welcome, Pat') + own + tabBar)), []);
+    // The crawl expanded a list of this screen as a menu: its rows were added to the stored routes.
+    for (const k of [1, 2, 3, 4]) s.navigation.push({ label: `Account ${k}`, locator: { using: 'id', value: `acc${k}` }, menuOf: 'Account 0' });
+    const again = read(A(title('Welcome, Pat') + own + button('Offers', 'offers', 800) + tabBar));
+    assert.notEqual(again.sig, s.signature);
+    assert.equal(r.known(again), s);
+    assert.equal(m.screens.length, 1);
+  });
 });

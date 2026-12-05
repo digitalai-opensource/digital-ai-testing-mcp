@@ -133,6 +133,30 @@ describe('the view script', () => {
     assert.equal(els.get('dai-bar')!.className, '');
   });
 
+  it('a file name with spaces in the text is read whole, and the saved path is kept', async () => {
+    const { doc, els } = fakeDocument();
+    const { App, log } = fakeApp({ serverHtml: null });
+    viewMain(App, doc, '1');
+    App.last.ontoolresult!({ content: [{ type: 'text', text: '✅ Report saved where the user asked: C:\\Work\\Out\\Cleanup Impact Report.html (20 KB, self-contained, works offline).' }] });
+    await tick();
+    assert.deepEqual(log.calls, [{ name: 'create_report', arguments: { fileName: 'Cleanup Impact Report.html', attach: true } }]);
+    assert.match(els.get('dai-msg')!.textContent, /It is saved at C:\\Work\\Out\\Cleanup Impact Report\.html\./);
+  });
+
+  it('a failed load shows the error, not the feedback-reporting reminder put first in the result', async () => {
+    const { doc, els } = fakeDocument();
+    const { App } = fakeApp();
+    App.prototype.callServerTool = async () => ({ isError: true, content: [
+      { type: 'text', text: '[feedback reporting] If this error was unexpected, record it with record_feedback_note.' },
+      { type: 'text', text: 'No report "a b.html" was delivered' },
+    ] });
+    viewMain(App, doc, '1');
+    App.last.ontoolresult!({ content: [], _meta: { 'digital-ai-testing/report': { fileName: 'a b.html' } } });
+    await tick();
+    assert.match(els.get('dai-msg')!.textContent, /No report "a b\.html" was delivered/);
+    assert.doesNotMatch(els.get('dai-msg')!.textContent, /feedback reporting/);
+  });
+
   it('an answer without a report (an estimate, a job status, an error) shows nothing and asks the client to remove the frame', () => {
     const { doc, els } = fakeDocument();
     const { App, log } = fakeApp();

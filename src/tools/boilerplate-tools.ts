@@ -399,8 +399,10 @@ export function bareAndroidIdIssue(content: string, iosScript: boolean): ScriptI
     /["'`]id=([^"'`\s]+)["'`]/g,                                             // WebdriverIO $('id=x')
     /(?:^|\s{2,}|\t)id[=:]([^\s"'`]+)/gm,                                    // Robot id=x / id:x
   ];
-  for (const re of patterns) for (const m of content.matchAll(re)) values.push(m[1]);
-  const appSet = [...new Set(values)].filter((v) => !v.includes(':id/') && !/[<>${}]/.test(v) && /[^A-Za-z0-9_]/.test(v));
+  // Comment lines are not locators: a demo file's comment ('resource-id ("id=…")') once raised this warning.
+  const code = content.split(/\r?\n/).filter((l) => !/^\s*(?:\/\/|#|\*|\/\*)/.test(l)).join('\n');
+  for (const re of patterns) for (const m of code.matchAll(re)) values.push(m[1]);
+  const appSet = [...new Set(values)].filter((v) => !v.includes(':id/') && !/[<>${}]/.test(v) && /[A-Za-z]/.test(v) && /[^A-Za-z0-9_]/.test(v));
   if (!appSet.length) return undefined;
   const v = appSet[0];
   return {

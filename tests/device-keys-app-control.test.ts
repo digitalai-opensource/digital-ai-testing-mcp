@@ -14,7 +14,7 @@ import assert from 'node:assert/strict';
 import { registerInspectionTools } from '../src/tools/inspection-tools.js';
 import { registerPerformanceTools } from '../src/tools/performance-tools.js';
 import { setAccessLevelOverrideForTests } from '../src/utils/access-level.js';
-import { mockAuthentication, describeBattery } from '../src/api/webdriver.js';
+import { mockAuthentication, describeBattery, setDeepLinkSettleForTests } from '../src/api/webdriver.js';
 import { startStubApi, connectTools, accountInfo, reply, type StubApi, type ToolClient } from './helpers/offline.js';
 
 let api: StubApi;
@@ -37,6 +37,7 @@ const findBodies: Array<{ using: string; value: string }> = [];
 const actionBodies: unknown[] = [];
 
 beforeAll(async () => {
+  setDeepLinkSettleForTests(0);
   api = await startStubApi((req) => {
     if (req.path === '/api/v1/users/my-account-info') {
       return gridProject ? { status: 'SUCCESS', data: { ...accountInfo('Admin', 'Default').data, project: { id: 1, name: 'Default', isAppiumOss: false } } } : accountInfo('Admin', 'Default');
@@ -644,6 +645,8 @@ describe('second best-practice pass', () => {
     const r = await tools.call('app_control', { handle: h, action: 'deep_link', url: 'https://example.com', packageName: 'com.apple.mobilesafari' });
     assert.equal(r.res.isError, undefined, r.text);
     assert.deepEqual(executed[0], { script: 'mobile: deepLink', args: [{ url: 'https://example.com', bundleId: 'com.apple.mobilesafari' }] });
+    // The command is accepted before anything opens: the answer says what is in front (here another app than asked).
+    assert.match(r.text, /But com\.experitest\.ExperiBank is in front, not com\.apple\.mobilesafari: the link did not open there/);
     await tools.call('stop_inspection_session', { handle: h });
   });
 

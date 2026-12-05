@@ -961,3 +961,107 @@ describe('startShownById: the start screen after an iOS relaunch, by its routes�
     assert.notOk(startShownById(ids('a', 'b', 'c', 'd', 'e'), ['a', 'b', 'c', 'd', 'e'].map((v) => route(v, { scrollPage: 1 }))));
   });
 });
+
+describe('sameKindOfScreen: two statements of one template list other rows', () => {
+  it('the same row template and the same other controls by shape are one kind, whatever the rows say and however many', async () => {
+    const { sameKindOfScreen } = await import('../src/utils/app-exploration.js');
+    const statement = (rows: string, more: number, elements: number, extra: Array<{ label: string; locator: { using: string; value: string } }> = []) => ({
+      foreground: '.Main', elements, notVisited: [{ kind: 'unknown' as const, label: 'Questions?' }],
+      navigation: [
+        { label: `${rows} (+${more} similar rows)`, locator: { using: 'xpath', value: `//*[@resource-id='tx.1'][.//*[@text='${rows}']]` }, template: 'LinearLayout/View:tx.#' },
+        { label: `Download ${rows.slice(0, 3)} statement`, locator: { using: 'xpath', value: `//*[@text='Download ${rows.slice(0, 3)} statement']` } },
+        ...extra,
+      ],
+    });
+    // Other merchants, other counts, other element totals: one kind.
+    assert.equal(sameKindOfScreen(statement('Coffee House', 9, 40), statement('Gas Station', 2, 18)), true);
+    // Another template, or another control: not one kind.
+    const base = statement('Gas Station', 2, 18);
+    const other = { ...base, navigation: base.navigation.map((n, i) => (i === 0 ? { ...n, template: 'LinearLayout/View:order.#' } : n)) };
+    assert.equal(sameKindOfScreen(statement('Coffee House', 9, 40), other), false);
+    assert.equal(sameKindOfScreen(statement('Coffee House', 9, 40), statement('Gas Station', 2, 18, [{ label: 'Dispute', locator: { using: 'id', value: 'com.bank:id/dispute' } }])), false);
+    // Without rows the label rule still decides (a menu of plain pages stays a menu).
+    const plain = (label: string) => ({ foreground: '.Main', elements: 20, notVisited: [], navigation: [{ label, locator: { using: 'id', value: `com.bank:id/${label.toLowerCase()}` } }] });
+    assert.equal(sameKindOfScreen(plain('Notifications'), plain('Privacy')), false);
+  });
+});
+
+describe('display state: show / hide, expand / collapse are not data and not a new screen', () => {
+  it('a label that differs only by a display word is no data change; a real state change still is', async () => {
+    const { dataChange } = await import('../src/utils/app-exploration.js');
+    const el = (text: string) => ({ type: 'android.widget.Button', id: 'com.bank:id/toggle', text, description: null, innerText: null, innerParts: [], clickable: true, enabled: true }) as never;
+    assert.equal(dataChange([el('Hide balances')], [el('Show balances')]), null);
+    assert.equal(dataChange([el('Show full number')], [el('Hide full number')]), null);
+    assert.equal(dataChange([el('See more')], [el('See less')]), null);
+    assert.match(dataChange([el('Follow')], [el('Following')]) ?? '', /became "Following"/);
+  });
+
+  it('two reads of one screen whose only difference is a toggled label are the same screen', async () => {
+    const { similarScreen, isDisplayToggle } = await import('../src/utils/app-exploration.js');
+    const side = (labels: string[]) => ({ title: 'Account details', fg: '.Main', labels });
+    assert.ok(similarScreen(side(['Show full number', 'Statements']), side(['Hide full number', 'Statements'])));
+    assert.ok(isDisplayToggle('Show full number') && isDisplayToggle('Collapse') && isDisplayToggle('See more'));
+    assert.ok(!isDisplayToggle('More') && !isDisplayToggle('Statements'));
+  });
+});
+
+describe('the same title, activity and tab bar is the same screen read with a route more', () => {
+  it('matches when the own routes of one are among the other’s; not when only one control is shared', async () => {
+    const { similarScreen } = await import('../src/utils/app-exploration.js');
+    const tabs = ['Home', 'Cards', 'More'];
+    const side = (own: string[]) => ({ title: 'Welcome, Pat', fg: '.Main', labels: [...own, ...tabs], tabs });
+    // Jaccard 5/9 alone would not match.
+    const more = ['Statements', 'Help', 'Offers', 'Rewards', 'Profile', 'Inbox'];
+    assert.ok(similarScreen(side(['Statements', 'Help']), side(more)));
+    assert.ok(!similarScreen(side(['Statements', 'Help']), { ...side(more), tabs: ['Home', 'Cards'] }), 'another tab bar');
+    // Tab pages titled with the app's name: one shared bell says nothing.
+    assert.ok(!similarScreen(side(['Notifications']), side(['Notifications', 'Lock card', 'Card details', 'Limits', 'Pin'])));
+  });
+});
+
+describe('controls the crawl never follows: drag handles, punctuation, trip starts', () => {
+  const btn = (text: string | null, id: string | null = null, extra: Record<string, unknown> = {}) => ({ type: 'android.widget.Button', id, text, description: null, innerText: null, innerParts: [], clickable: true, enabled: true, inList: false, inNavigation: null, ...extra }) as never;
+
+  it('a sheet’s drag handle (by label or id) and a punctuation-only label are not routes, write paths or not', async () => {
+    const { classifyTap, unsafeStoredRoute } = await import('../src/utils/app-exploration.js');
+    for (const allow of [false, true]) {
+      assert.equal(classifyTap(btn('Drag handle'), allow).kind, 'unknown');
+      assert.equal(classifyTap(btn(null, 'com.maps:id/sheet_drag_handle'), allow).kind, 'unknown');
+      assert.equal(classifyTap(btn('Grabber', null, { inList: true }), allow).kind, 'unknown');
+      assert.equal(classifyTap(btn('—', null, { inList: true }), allow).kind, 'unknown');
+    }
+    assert.match(unsafeStoredRoute('Drag handle', undefined, true) ?? '', /drag handle/);
+    assert.equal(classifyTap(btn('Handle payments'), true).kind, 'navigation', 'a word inside a label is not a handle');
+  });
+
+  it('Start / Go / Navigate are writes (never tapped read-only, refused in stored maps) and never tabs', async () => {
+    const { classifyTap, unsafeStoredRoute, parseScreen } = await import('../src/utils/app-exploration.js');
+    for (const label of ['Start', 'Go', 'Navigate', 'Start navigation']) {
+      assert.equal(classifyTap(btn(label), false).kind, 'action', label);
+      assert.equal(classifyTap(btn(label, null, { inNavigation: 'tabs' }), false).kind, 'action', `${label} as a tab`);
+      assert.ok(unsafeStoredRoute(label, undefined, false), label);
+    }
+    // A directions sheet's action row hugs the bottom and spans the width: not a tab bar.
+    const b = (t: string, x: number) => `<android.widget.Button class="android.widget.Button" package="com.maps" text="${t}" bounds="[${x},2200][${x + 340},2330]" clickable="true" enabled="true"/>`;
+    const sheet = parseScreen(`<hierarchy><android.widget.FrameLayout class="android.widget.FrameLayout" package="com.maps" bounds="[0,0][1080,2340]" clickable="false" enabled="true">${b('Start', 10)}${b('Add stops', 370)}${b('Share', 730)}</android.widget.FrameLayout></hierarchy>`, 'android');
+    assert.ok(!sheet.some((e) => e.inNavigation === 'tabs'), 'no tab in a directions sheet');
+    const bar = parseScreen(`<hierarchy><android.widget.FrameLayout class="android.widget.FrameLayout" package="com.maps" bounds="[0,0][1080,2340]" clickable="false" enabled="true">${b('Explore', 10)}${b('Saved', 370)}${b('Updates', 730)}</android.widget.FrameLayout></hierarchy>`, 'android');
+    assert.equal(bar.filter((e) => e.inNavigation === 'tabs').length, 3, 'a real tab bar still is one');
+  });
+});
+
+describe('cards that show a value, and e-mail addresses in status text', () => {
+  it('a container showing an amount or a masked number, or several texts of its own, is card-like; a button is not', async () => {
+    const { cardLike, looksLikeCardLabel } = await import('../src/utils/app-exploration.js');
+    const c = (innerParts: string[], text: string | null = null) => ({ type: 'android.view.View', id: null, text, description: null, innerText: innerParts.join(' ') || null, innerParts, clickable: true, enabled: true, inList: false, inNavigation: null }) as never;
+    assert.ok(cardLike(c(['Checking', '••0954', 'Available $1,000.00'])));
+    assert.ok(cardLike(c(['Savings', 'Interest earned'])));
+    assert.ok(!cardLike(c([], 'Transfer')));
+    assert.ok(looksLikeCardLabel('Visa **** 1234') && looksLikeCardLabel('Checking XXXX0954') && !looksLikeCardLabel('Bill Pay'));
+  });
+
+  it('maskEmails hides addresses', async () => {
+    const { maskEmails } = await import('../src/utils/app-exploration.js');
+    assert.equal(maskEmails('10 screen(s), 18 tap(s): someone@example.com'), '10 screen(s), 18 tap(s): <email>');
+  });
+});

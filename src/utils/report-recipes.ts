@@ -104,9 +104,13 @@ export function classificationMeans(failures: number, classified: number, infra:
         : 'Read the most common causes before deciding where to look.');
   }
   const lead = `${groups[0][0]} is the largest group (${Math.round((groups[0][1] / failures) * 100)}%). Of the classified failures, `;
-  const verdict = infraShare >= 0.4
-    ? `${Math.round(infraShare * 100)}% point at the lab (device, environment, network, framework): fix the lab before the tests.`
-    : `${Math.round((1 - infraShare) * 100)}% point at the test or the app (assertion, script, application), so the lab is not the main problem.`;
+  // "Fix the lab first" only when the lab holds the majority; a near split names both.
+  const lab = Math.round(infraShare * 100);
+  const verdict = infraShare > 0.5
+    ? `${lab}% point at the lab (device, environment, network, framework): fix the lab before the tests.`
+    : infraShare >= 0.4
+      ? `${lab}% point at the lab (device, environment, network, framework) and ${100 - lab}% at the test or the app: both matter; start with the top causes.`
+      : `${100 - lab}% point at the test or the app (assertion, script, application), so the lab is not the main problem.`;
   return lead + verdict;
 }
 
@@ -165,7 +169,14 @@ export interface TestSummaryInput {
 }
 
 export function buildTestSummary(i: TestSummaryInput): RecipeResult {
-  const by: 'day' | 'week' = i.days <= 31 ? 'day' : 'week';
+  // A scan that stopped at its record limit covers only the newest runs. Said only at the bottom, a report headed
+  // "Last 90 days" can hold only the last few days of a busy project: say it first. The charts then cover only the
+  // days read, in days or weeks chosen from THAT span: weeks nobody read are not "weeks with no runs".
+  const oldest = i.runs.reduce((t, r) => Math.min(t, Date.parse(r.start_time) || t), Infinity);
+  const coverage = i.capped && Number.isFinite(oldest) && dayStart(oldest) > dayStart(i.from)
+    ? { from: oldest, days: Math.max(1, Math.round((dayStart(i.to) - dayStart(oldest)) / DAY) + 1) } : null;
+  const chartFrom = coverage ? dayStart(coverage.from) : i.from;
+  const by: 'day' | 'week' = (coverage?.days ?? i.days) <= 31 ? 'day' : 'week';
   const c = tallyStatuses(i.runs);
   const rate = passRate(c);
   const prevRate = i.previous ? passRate(tallyStatuses(i.previous)) : null;
@@ -179,7 +190,8 @@ export function buildTestSummary(i: TestSummaryInput): RecipeResult {
 
   const kpis: Block = {
     type: 'kpis', items: [
-      { value: c.total.toLocaleString('en-US'), label: 'Tests executed', ...(i.previous ? { delta: `${c.total >= i.previous.length ? '▲' : '▼'} ${Math.abs(c.total - i.previous.length).toLocaleString('en-US')} vs. ${prevPeriod}`, deltaGood: true } : {}) },
+      // Volume is neither good nor bad: no deltaGood, so a drop is not shown as an improvement.
+      { value: c.total.toLocaleString('en-US'), label: 'Tests executed', ...(i.previous ? { delta: `${c.total >= i.previous.length ? '▲' : '▼'} ${Math.abs(c.total - i.previous.length).toLocaleString('en-US')} vs. ${prevPeriod}` } : {}) },
       { value: pct1(rate), label: 'Pass rate', ...(delta != null ? { delta: `${delta >= 0 ? '▲' : '▼'} ${Math.abs(delta).toFixed(1)} points vs. ${prevPeriod}`, deltaGood: delta >= 0 } : {}) },
       { value: failures.toLocaleString('en-US'), label: 'Failed or error', accent: 'fail' as const, ...(prevFailures != null ? { delta: `${failures <= prevFailures ? '▼' : '▲'} ${Math.abs(failures - prevFailures).toLocaleString('en-US')} vs. ${prevPeriod}`, deltaGood: failures <= prevFailures } : {}) },
       // Raw names: the Failures tab groups names that differ only in run ids, so "tests" alone read as a contradiction.
@@ -191,7 +203,9 @@ export function buildTestSummary(i: TestSummaryInput): RecipeResult {
   if (rate != null) highlights.push(`Pass rate ${pct1(rate)} over ${plural(c.total, 'run')}${delta != null ? ` (${delta >= 0 ? 'up' : 'down'} ${Math.abs(delta).toFixed(1)} points)` : ''}.`);
 
   // Volume per bucket, stacked by outcome.
-  const keys = buckets(i.from, i.to, by);
+  const keys = buckets(chartFrom, i.to, by);
+  // A first week that begins before the oldest run read holds unread days: not judged as a week.
+  const firstPartial = !!coverage && by === 'week' && keys.length > 1 && keys[0] < dayStart(chartFrom);
   const idx = new Map(keys.map((k, n) => [k, n]));
   const passed = keys.map(() => 0), failed = keys.map(() => 0), other = keys.map(() => 0);
   for (const r of i.runs) {
@@ -202,7 +216,7 @@ export function buildTestSummary(i: TestSummaryInput): RecipeResult {
   }
   const totals = keys.map((_, n) => passed[n] + failed[n] + other[n]);
   const busiest = totals.reduce((b, v, n) => (v > totals[b] ? n : b), 0);
-  const idle = totals.filter((v) => v === 0).length;
+  const idle = totals.filter((v, n) => v === 0 && !(firstPartial && n === 0)).length;
   const avg = c.total / Math.max(1, keys.length);
   const half = Math.floor(keys.length / 2);
   const firstHalf = totals.slice(0, half).reduce((s, v) => s + v, 0), secondHalf = totals.slice(keys.length - half).reduce((s, v) => s + v, 0);
@@ -217,7 +231,7 @@ export function buildTestSummary(i: TestSummaryInput): RecipeResult {
 
   // Pass rate per bucket.
   const rates = keys.map((_, n) => (passed[n] + failed[n] > 0 ? Math.round((passed[n] / (passed[n] + failed[n])) * 1000) / 10 : null));
-  const valid = rates.map((v, n) => [v, n] as const).filter(([v]) => v != null) as Array<[number, number]>;
+  const valid = rates.map((v, n) => [v, n] as const).filter(([v, n]) => v != null && !(firstPartial && n === 0)) as Array<[number, number]>;
   const worst = valid.reduce<[number, number] | null>((w, x) => (w == null || x[0] < w[0] ? x : w), null);
   const rateMeans = rate == null ? 'No run in this range reached a verdict.' :
     `Pass rate was ${pct1(rate)}${delta != null ? `, ${delta >= 0 ? 'up' : 'down'} ${Math.abs(delta).toFixed(1)} points on the ${prevPeriod}` : ''}.` +
@@ -269,11 +283,6 @@ export function buildTestSummary(i: TestSummaryInput): RecipeResult {
   if (det.length && classified / det.length <= 0.5) highlights.push(`${Math.round((1 - classified / det.length) * 100)}% of failures are unclassified.`);
   else if (classified) highlights.push(`${Math.round((infra / classified) * 100)}% of classified failures point at the lab (device, environment, network, framework).`);
 
-  // A scan that stopped at its record limit covers only the newest runs. Said only at the bottom, a report headed
-  // "Last 90 days" can hold only the last few days of a busy project: say it first.
-  const oldest = i.runs.reduce((t, r) => Math.min(t, Date.parse(r.start_time) || t), Infinity);
-  const coverage = i.capped && Number.isFinite(oldest) && dayStart(oldest) > dayStart(i.from)
-    ? { from: oldest, days: Math.max(1, Math.round((dayStart(i.to) - dayStart(oldest)) / DAY) + 1) } : null;
   if (coverage) {
     highlights.unshift(`Only the newest ${plural(c.total, 'run')} were read: the report covers ${longDate(coverage.from)} to ${longDate(i.to)} ` +
       `(${plural(coverage.days, 'day')}), not the ${i.days} days asked for.`);
@@ -285,7 +294,8 @@ export function buildTestSummary(i: TestSummaryInput): RecipeResult {
         `over the whole range, the test trend report (create_test_trend_report) counts every run.` }] }] : []),
     { title: 'At a Glance', blocks: [kpis] },
     { title: `Runs per ${by === 'day' ? 'Day' : 'Week'}`, blocks: [{ type: 'bar', stacked: true, categories: cats, orientation: 'vertical',
-      partial: [cats[cats.length - 1]], partialNote: `The last ${unit} is still in progress`, series: [
+      partial: [...(firstPartial ? [cats[0]] : []), cats[cats.length - 1]],
+      partialNote: firstPartial ? `The first ${unit} was read only in part and the last is still in progress` : `The last ${unit} is still in progress`, series: [
       { name: 'Passed', values: passed, tone: 'pass' }, { name: 'Failed or error', values: failed, tone: 'fail' }, { name: 'Other (incomplete, skipped)', values: other, tone: 'skip' }] }],
     whatItMeans: volumeMeans },
     { title: 'Pass Rate Over Time', blocks: [{ type: 'line', categories: cats, unit: '%', series: [{ name: 'Pass rate', values: rates }],
@@ -579,11 +589,11 @@ export function buildTestBreakdown(i: { rows: BreakdownRow[]; keys: string[]; fr
   const highlights = [
     `${n(all.total)} runs in ${plural(g1.length, `${lower(label1)} group`)}, ${window}; pass rate ${pct1(rate)}.`,
     ...(g1[0] ? [`${g1[0][0]} has the most runs (${n(g1[0][1].total)}, ${share(g1[0][1].total)}%).`] : []),
-    ...(lowest && highest ? [`Lowest pass rate: ${lowest[0]} at ${pct1(lowest[1])} over ${n(verdicts(lowest[2]))} verdicts; highest: ${highest[0]} at ${pct1(highest[1])}.`] : []),
+    ...(lowest && highest ? [`Lowest pass rate: ${lowest[0]} at ${pct1(lowest[1])} over ${n(verdicts(lowest[2]))} verdicts; highest: ${highest[0]} at ${pct1(highest[1])} over ${n(verdicts(highest[2]))} verdicts.`] : []),
   ];
   const means1 = !g1.length ? `No run in this range.` :
     `${g1[0][0]} has ${share(g1[0][1].total)}% of the runs.` +
-    (lowest && highest ? ` Pass rate runs from ${pct1(lowest[1])} (${lowest[0]}, ${n(verdicts(lowest[2]))} verdicts) to ${pct1(highest[1])} (${highest[0]}).` : '') +
+    (lowest && highest ? ` Pass rate runs from ${pct1(lowest[1])} (${lowest[0]}, ${n(verdicts(lowest[2]))} verdicts) to ${pct1(highest[1])} (${highest[0]}, ${n(verdicts(highest[2]))} verdicts).` : '') +
     (g1.length > ranked.length ? ` ${plural(g1.length - ranked.length, 'group')} with fewer than ${MIN_VERDICTS_TO_RANK} verdicts ${g1.length - ranked.length === 1 ? 'is' : 'are'} listed but not ranked: a rate over a handful of runs says little.` : '') +
     (i.passRateGoal != null && ranked.length ? ` ${ranked.filter(([, r]) => r >= i.passRateGoal!).length} of ${ranked.length} ranked groups meet the ${i.passRateGoal}% goal.` : '');
 
@@ -869,6 +879,12 @@ export function buildDeviceHealth(i: { devices: DeviceRow[]; deviceCounts: Group
   const available = n(/^available$/i), inUse = n(/^(in use|reserved)$/i), offline = n(/^(offline|error|unauthorized|disconnected)$/i);
   const longOffline = i.devices.filter((d) => /^(offline|error|unauthorized|disconnected)$/i.test(d.status) && (d.statusAgeMin ?? 0) > 1440)
     .sort((a, b) => (b.statusAgeMin ?? 0) - (a.statusAgeMin ?? 0));
+  // Worded from the statuses actually counted: a count that holds Unauthorized devices says so, as the table title does.
+  const downKinds = (devs: DeviceRow[]) => ['Offline', 'in Error', ...['Unauthorized', 'Disconnected'].filter((st) => devs.some((d) => d.status.toLowerCase() === st.toLowerCase()))];
+  const orList = (k: string[]) => (k.length === 1 ? k[0] : `${k.slice(0, -1).join(', ')} or ${k[k.length - 1]}`);
+  const downAll = i.devices.filter((d) => /^(offline|error|unauthorized|disconnected)$/i.test(d.status));
+  const downWords = orList(downKinds(downAll)).toLowerCase(), longWords = orList(downKinds(longOffline)).toLowerCase();
+  const downLabel = orList(downKinds(downAll).map((k) => (k === 'in Error' ? 'error' : k.toLowerCase()))).replace(/^./, (x) => x.toUpperCase());
   const health = i.deviceCounts ? deviceStats(i.deviceCounts, i.failures) : null;
   const flagged = health ? health.stats.filter((d) => isFlagged(d, health.baseline)).sort((a, b) => b.failRatio - a.failRatio) : [];
   // The reporter keeps a serial in the spelling the client sent, the device list in its own: matched whatever the case,
@@ -880,15 +896,15 @@ export function buildDeviceHealth(i: { devices: DeviceRow[]; deviceCounts: Group
     { value: i.devices.length.toLocaleString('en-US'), label: 'Devices' },
     { value: available.toLocaleString('en-US'), label: 'Available' },
     { value: inUse.toLocaleString('en-US'), label: 'In use or reserved', accent: 'teal' },
-    { value: offline.toLocaleString('en-US'), label: 'Offline or error', accent: 'fail' },
+    { value: offline.toLocaleString('en-US'), label: downLabel, accent: 'fail' },
     ...(health ? [{ value: flagged.length.toLocaleString('en-US'), label: `Devices failing far more often (last ${plural(i.days, 'day')})`, accent: 'fail' as const }] : []),
   ] };
-  highlights.push(`${available} of ${i.devices.length} devices available, ${offline} offline or in error.`);
-  if (longOffline.length) highlights.push(`${plural(longOffline.length, 'device')} offline or in error for more than a day.`);
+  highlights.push(`${available} of ${i.devices.length} devices available, ${offline} ${downWords}.`);
+  if (longOffline.length) highlights.push(`${plural(longOffline.length, 'device')} ${longWords} for more than a day.`);
   if (flagged.length) highlights.push(`${plural(flagged.length, 'device')} fail${flagged.length === 1 ? 's' : ''} far more often than the rest of the pool.`);
 
-  const shareMeans = `${Math.round((available / Math.max(1, i.devices.length)) * 100)}% of the pool is free right now and ${Math.round((offline / Math.max(1, i.devices.length)) * 100)}% is offline or in error.` +
-    (longOffline.length ? ` ${plural(longOffline.length, 'device')} ${longOffline.length === 1 ? 'has' : 'have'} been offline or in error for more than 24 hours and still count toward the pool; a device query can route tests to them.` : '');
+  const shareMeans = `${Math.round((available / Math.max(1, i.devices.length)) * 100)}% of the pool is free right now and ${Math.round((offline / Math.max(1, i.devices.length)) * 100)}% is ${downWords}.` +
+    (longOffline.length ? ` ${plural(longOffline.length, 'device')} ${longOffline.length === 1 ? 'has' : 'have'} been ${longWords} for more than 24 hours and still count toward the pool; a device query can route tests to them.` : '');
   const ageText = (m: number | null) => m == null || m < 1 ? '' : m >= 1440 ? plural(Math.round(m / 1440), 'day') : m >= 60 ? plural(Math.round(m / 60), 'hour') : `${m} min`;
   const tileStatus = (d: DeviceRow) => flaggedSerials.has(sameSerial(d.serial)) && /^available$/i.test(d.status) ? 'Degraded' : d.status || 'Unknown';
   const attention = i.devices.filter((d) => !/^(available|in use|reserved)$/i.test(d.status) || flaggedSerials.has(sameSerial(d.serial)));
@@ -920,19 +936,19 @@ export function buildDeviceHealth(i: { devices: DeviceRow[]; deviceCounts: Group
     const worst = [...regions].filter(([, v]) => v.all >= 5).sort((a, b) => b[1].down / b[1].all - a[1].down / a[1].all)[0];
     labSections.push({ title: 'Lab Health by Region', blocks: [{ type: 'bar', orientation: 'horizontal', stacked: true, categories: regions.map(([k]) => k), series: [
       { name: 'Available', values: regions.map(([, v]) => v.avail), tone: 'pass' }, { name: 'In use or other', values: regions.map(([, v]) => v.all - v.avail - v.down), tone: 'info' },
-      { name: 'Offline or error', values: regions.map(([, v]) => v.down), tone: 'fail' }] }],
-      whatItMeans: worst && worst[1].down ? `${worst[0]} has the largest share of devices offline or in error: ${worst[1].down} of ${worst[1].all} (${Math.round((worst[1].down / worst[1].all) * 100)}%).` +
+      { name: downLabel, values: regions.map(([, v]) => v.down), tone: 'fail' }] }],
+      whatItMeans: worst && worst[1].down ? `${worst[0]} has the largest share of devices ${downWords}: ${worst[1].down} of ${worst[1].all} (${Math.round((worst[1].down / worst[1].all) * 100)}%).` +
         (offline && worst[1].down / offline >= 0.5 ? ` That is ${Math.round((worst[1].down / offline) * 100)}% of all offline devices in one region, which points at the site or its network rather than at single devices.` : '')
-        : 'No region with five or more devices has one offline or in error.' });
+        : `No region with five or more devices has one ${downWords}.` });
   }
   const badAgents = agents.filter(([, v]) => v.down > 0).sort((a, b) => b[1].down - a[1].down);
   if (agents.length > 1 && badAgents.length) {
     const allDown = badAgents.filter(([, v]) => v.down === v.all && v.all >= 2);
     labSections.push({ title: 'Agents with Offline Devices', blocks: [{ type: 'table', maxRows: 100, columns: [
-      { key: 'agent', label: 'Agent' }, { key: 'region', label: 'Region' }, { key: 'devices', label: 'Devices', format: 'number' }, { key: 'down', label: 'Offline or error', format: 'number' },
+      { key: 'agent', label: 'Agent' }, { key: 'region', label: 'Region' }, { key: 'devices', label: 'Devices', format: 'number' }, { key: 'down', label: downLabel, format: 'number' },
       { key: 'share', label: 'Share down', format: 'percent', decimals: 0 }],
     rows: badAgents.slice(0, 100).map(([k, v]) => ({ agent: k, region: i.devices.find((d) => (d.agent || '(not recorded)') === k)?.region ?? '', devices: v.all, down: v.down, share: Math.round((v.down / v.all) * 100) })) }],
-      whatItMeans: `${plural(badAgents.length, 'agent')} of ${agents.length} ${badAgents.length === 1 ? 'has' : 'have'} at least one device offline or in error.` +
+      whatItMeans: `${plural(badAgents.length, 'agent')} of ${agents.length} ${badAgents.length === 1 ? 'has' : 'have'} at least one device ${downWords}.` +
         (allDown.length ? ` On ${plural(allDown.length, 'agent')} every device is down (${allDown.slice(0, 3).map(([k]) => k).join(', ')}${allDown.length > 3 ? ', …' : ''}): check the host machine before the devices.` : '') });
     if (allDown.length) highlights.push(`${plural(allDown.length, 'agent')} ${allDown.length === 1 ? 'has' : 'have'} every device offline: ${allDown.slice(0, 3).map(([k]) => k).join(', ')}.`);
   }
@@ -942,7 +958,7 @@ export function buildDeviceHealth(i: { devices: DeviceRow[]; deviceCounts: Group
     { title: 'Pool Status', columns: 2, blocks: [
       { type: 'share', label: 'Devices by status', parts: statusCounts.map(([label, value]) => ({ label, value, tone: /^available$/i.test(label) ? 'pass' as const : /^(in use|reserved)$/i.test(label) ? 'info' as const : /^(offline|error|unauthorized|disconnected)$/i.test(label) ? 'fail' as const : 'skip' as const })) },
       { type: 'bar', title: 'By Operating System', orientation: 'horizontal', stacked: true, categories: byOs.map(([k]) => k), series: [
-        { name: 'Available', values: osAvail, tone: 'pass' }, { name: 'In use or other', values: osOther, tone: 'info' }, { name: 'Offline or error', values: osOff, tone: 'fail' }] },
+        { name: 'Available', values: osAvail, tone: 'pass' }, { name: 'In use or other', values: osOther, tone: 'info' }, { name: downLabel, values: osOff, tone: 'fail' }] },
     ], whatItMeans: shareMeans },
     ...labSections,
     { title: 'Devices', blocks: [{ type: 'tiles', items: tileSet.map((d) => ({
@@ -953,9 +969,7 @@ export function buildDeviceHealth(i: { devices: DeviceRow[]; deviceCounts: Group
   ];
   if (longOffline.length) {
     // Titled by what the table holds: Unauthorized and Disconnected devices are listed too.
-    const extra = ['Unauthorized', 'Disconnected'].filter((st) => longOffline.some((d) => d.status.toLowerCase() === st.toLowerCase()));
-    const kinds = ['Offline', 'in Error', ...extra];
-    const held = `${kinds.slice(0, -1).join(', ')} or ${kinds[kinds.length - 1]}`;
+    const held = orList(downKinds(longOffline));
     sections.push({ title: `${held} for More Than a Day`, blocks: [{ type: 'table', columns: [
       { key: 'name', label: 'Device' }, { key: 'model', label: 'Model' }, { key: 'status', label: 'Status', format: 'status' }, { key: 'age', label: 'For' }, { key: 'agent', label: 'Agent' }, { key: 'region', label: 'Region' }],
     // Every one of them: the text and the tiles say how many, so a shorter table would contradict both.
@@ -1154,7 +1168,7 @@ export function buildUsageSummary(i: { rows: ReservationRow[]; from: number; to:
       title: 'Usage Summary',
       subtitle: `Device reservations, last ${days} days vs last ${i.recentDays} days`,
       meta: rangeMeta(i.from, i.to, i.projectName, true),
-      headline: { value: `${r1(hoursAll)} hrs`, label: `Reserved over ${days} days` },
+      headline: { value: `${r1(hoursAll).toLocaleString('en-US')} hrs`, label: `Reserved over ${days} days` },
       tabs: [
         { label: 'Executive Overview', sections: [
           { title: 'At a Glance', blocks: [{ type: 'kpis', items: [
@@ -1563,7 +1577,7 @@ export function buildDeviceCoverage(i: { devices: PoolDevice[]; byDevice: GroupC
         (newestGaps.length ? ` That includes the newest ${newestGaps.map(([k]) => k).join(' and ')} in the pool, the version users move to next.` : '') +
         (() => {
           const ranked = verRows.filter(([, s]) => verdicts(s.runs) >= MIN_VERDICTS_TO_RANK).sort((a, b) => (passRate(a[1].runs) ?? 0) - (passRate(b[1].runs) ?? 0));
-          return ranked.length > 1 ? ` Pass rate runs from ${pct1(passRate(ranked[0][1].runs))} on ${ranked[0][0]} (${n(verdicts(ranked[0][1].runs))} verdicts) to ${pct1(passRate(ranked[ranked.length - 1][1].runs))} on ${ranked[ranked.length - 1][0]}.` : '';
+          return ranked.length > 1 ? ` Pass rate runs from ${pct1(passRate(ranked[0][1].runs))} on ${ranked[0][0]} (${n(verdicts(ranked[0][1].runs))} verdicts) to ${pct1(passRate(ranked[ranked.length - 1][1].runs))} on ${ranked[ranked.length - 1][0]} (${n(verdicts(ranked[ranked.length - 1][1].runs))} verdicts).` : '';
         })() +
         (() => { const single = verRows.filter(([, s]) => s.runs.total > 0 && s.tested === 1 && s.inPool > 1); return single.length ? ` ${plural(single.length, 'version')} ran on one device only although the pool has more (${single.slice(0, 3).map(([k]) => k).join(', ')}).` : ''; })() });
     sections.push({ title: 'Device Models', blocks: [{ type: 'table', maxRows: 200, columns: [{ key: 'model', label: 'Model' }, { key: 'os', label: 'Platform' }, { key: 'pool', label: 'Devices in pool', format: 'number' },

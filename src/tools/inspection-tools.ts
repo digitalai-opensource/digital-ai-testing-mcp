@@ -373,6 +373,9 @@ export function noResetFor(args: { app?: string; noReset?: boolean }): boolean {
   return args.noReset ?? !/^cloud:/i.test(args.app?.trim() ?? '');
 }
 
+/** Activities of the phone's home screen (launchers of several makers): the app under test is not in front. */
+const LAUNCHER_ACTIVITY_RE = /launcher|NexusLauncher|TouchWiz|HomeActivity|\.home\./i;
+
 export function registerInspectionTools(server: McpServer): void {
   // ── start_inspection_session ──────────────────────────────────────────────
   server.tool(
@@ -621,11 +624,20 @@ export function registerInspectionTools(server: McpServer): void {
             screenNote =
               `The app is NOT in the foreground: ${foregroundPackage} is (activity "${currentActivity ?? 'unknown'}"). ` +
               `Call launch_app(packageName: "${wantedPackage}"${args.appActivity ? `, activity: "${args.appActivity}"` : ''}) before acting on the app.`;
-          } else if (currentActivity && args.appActivity && !isSameActivity(args.appActivity, currentActivity)) {
+          } else if (!foregroundPackage && currentActivity && LAUNCHER_ACTIVITY_RE.test(currentActivity)) {
+            // No package to compare (the Appium Grid has no shell), but the activity is the phone's home screen.
             screenNote =
-              `The app is showing "${currentActivity}", not the requested "${args.appActivity}": noReset is ${noResetFor(args)}, so a running app ` +
-              'resumed on its last screen. Call get_element_tree before acting on this screen, or stop and start again with noReset: false ' +
-              'to begin from the first screen.';
+              `The app is NOT in the foreground: the phone's home screen is (activity "${currentActivity}"). ` +
+              (wantedPackage
+                ? `Call launch_app(packageName: "${wantedPackage}"${args.appActivity ? `, activity: "${args.appActivity}"` : ''}) before acting on the app.`
+                : 'Call launch_app before acting on the app.');
+          } else if (currentActivity && args.appActivity && !isSameActivity(args.appActivity, currentActivity)) {
+            const noReset = noResetFor(args);
+            screenNote =
+              `The app is showing "${currentActivity}", not the requested "${args.appActivity}"` +
+              (noReset
+                ? ': noReset is true, so a running app resumed on its last screen. Call get_element_tree before acting on this screen, or stop and start again with noReset: false to begin from the first screen.'
+                : '. Call get_element_tree before acting on this screen; if the app is not in front, call launch_app.');
           } else if (!currentActivity) {
             screenNote = 'Could not read the foreground activity — call get_element_tree before assuming which screen is showing.';
           }

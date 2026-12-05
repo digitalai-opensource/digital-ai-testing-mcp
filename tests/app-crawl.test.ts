@@ -990,9 +990,11 @@ describe('a source-gap run on a banking app (made-up data): cancel controls, Com
     assert.equal(classifyTap(el('Show more', null), false).kind, 'navigation');
   });
 
-  it('a balance label that turns from Hide to Show is a change of the app', () => {
+  it('a balance label that turns from Hide to Show is display state, not a change of the app; the control stays a write read-only', async () => {
     const screen = (label: string) => [el(label, 'home.hideBalances')];
-    assert.ok(dataChange(screen('Hide balances'), screen('Show balances')));
+    assert.equal(dataChange(screen('Hide balances'), screen('Show balances')), null);
+    const { classifyTap } = await import('../src/utils/app-exploration.js');
+    assert.equal(classifyTap(screen('Hide balances')[0], false).kind, 'action', 'read-only never taps it');
   });
 
   const C = (inner: string) => `<hierarchy><android.widget.FrameLayout class="android.widget.FrameLayout" package="com.bank.app" bounds="[0,0][1080,2340]" clickable="false" enabled="true">
@@ -1196,4 +1198,84 @@ describe('crawl order: a screen’s own actions before its list rows; rows that 
     assert.equal(skipped.length, 5, home.navigation.map((n) => `${n.label}: ${n.leadsTo ?? n.note}`).join(' | '));
     assert.ok(m.notes.some((n) => /3 rows of its list in a row stayed on the screen .* the other 5 were not tapped/.test(n)), m.notes.join(' | '));
   }, 120_000);
+
+  it('a list (not a menu) whose rows each stay on the screen: after 3 the rest is not probed, and a note says so', async () => {
+    const names = Array.from({ length: 8 }, (_, i) => `Item${i + 1}`);
+    const m = await run(names, '', () => null, 20);
+    const home = m.screens.find((s) => s.title === 'Home')!;
+    const stayed = home.navigation.filter((n) => n.note === 'stays on this screen');
+    assert.equal(stayed.length, 3, home.navigation.map((n) => `${n.label}: ${n.leadsTo ?? n.note}`).join(' | '));
+    assert.ok(m.notes.some((n) => /3 rows of its list in a row stayed on the screen .* the other 5 were not tapped/.test(n)), m.notes.join(' | '));
+  }, 120_000);
+});
+
+describe('crawl order: cards that show a value come after the screen’s own buttons', () => {
+  it('the Transfer button is followed before the account cards', async () => {
+    const A = (inner: string) => `<hierarchy><android.widget.FrameLayout class="android.widget.FrameLayout" package="com.example.app" bounds="[0,0][1080,2340]" clickable="false" enabled="true">${inner}</android.widget.FrameLayout></hierarchy>`;
+    const text = (t: string, y: number) => `<android.widget.TextView class="android.widget.TextView" package="com.example.app" text="${t}" bounds="[60,${y}][900,${y + 40}]" clickable="false" enabled="true"/>`;
+    const card = (slot: number, name: string, digits: string, amount: string) => `<android.view.View class="android.view.View" package="com.example.app" bounds="[0,${300 + slot * 250}][1080,${520 + slot * 250}]" clickable="true" enabled="true">${text(name, 310 + slot * 250)}${text(`••${digits}`, 360 + slot * 250)}${text(`Available ${amount}`, 410 + slot * 250)}</android.view.View>`;
+    const cards = [['Checking', '0954', '$1,000.00'], ['Savings', '1188', '$5,250.10'], ['Credit', '7781', '$320.00']];
+    const home = () => A(`${text('Welcome', 100)}${cards.map(([n, d, a], i) => card(i, n, d, a)).join('')}<android.widget.Button class="android.widget.Button" package="com.example.app" text="Transfer" resource-id="com.example.app:id/transfer" bounds="[40,1200][1040,1300]" clickable="true" enabled="true"/>`);
+    let at = 'home';
+    phone.reads = 0; phone.failAfter = Infinity; phone.ios = false;
+    phone.script = {
+      source: () => (at === 'home' ? home() : A(text(at, 100))),
+      tap: (loc) => { if (at !== 'home') return; if (/transfer/.test(loc)) at = 'Transfer screen'; else { const c = cards.find(([n]) => loc.includes(`'${n}'`)); if (c) at = `${c[0]} account`; } },
+      back: () => { at = 'home'; },
+    };
+    const ticks: string[] = [];
+    try {
+      const m = await exploreApp({ platform: 'android', appId: 'com.example.app', installed: true }, { maxScreens: 20, maxMinutes: 5, maxDepth: 1, allowWritePaths: true }, (t) => ticks.push(t), new AbortController().signal);
+      const transfer = ticks.findIndex((t) => /following "Transfer"/.test(t));
+      const firstCard = ticks.findIndex((t) => /following "Checking/.test(t));
+      assert.ok(transfer >= 0 && firstCard >= 0 && transfer < firstCard, `Transfer at ${transfer}, first card at ${firstCard}`);
+      assert.ok(m.screens.some((s) => s.title === 'Checking account'));
+    } finally { phone.script = undefined; }
+  }, 120_000);
+});
+
+describe('progress text never shows an e-mail address', () => {
+  it('a screen titled with the signed-in address is masked in every progress line and the stop reason', async () => {
+    const xml = home.replace('text="Home"', 'text="pat@example.com"');
+    phone.reads = 0; phone.failAfter = Infinity; phone.ios = false;
+    phone.script = { source: () => xml, tap: () => undefined, back: () => undefined };
+    const ticks: string[] = [];
+    try {
+      const m = await exploreApp({ platform: 'android', appId: 'com.example.app', installed: true }, { maxScreens: 1, maxMinutes: 5, maxDepth: 1, allowWritePaths: false }, (t) => ticks.push(t), new AbortController().signal);
+      assert.ok(ticks.some((t) => /<email>/.test(t)), ticks.join(' | '));
+      assert.ok(!ticks.some((t) => /pat@example\.com/.test(t)), ticks.join(' | '));
+      assert.notMatch(m.stoppedBecause, /@example\.com/);
+    } finally { phone.script = undefined; }
+  }, 60_000);
+});
+
+describe('a screen that never settles is replayed once, not once per route', () => {
+  it('after one replay of its route, its remaining routes are noted and left for a resume', async () => {
+    const A = (inner: string) => `<hierarchy><android.widget.FrameLayout class="android.widget.FrameLayout" package="com.example.app" bounds="[0,0][1080,2340]" clickable="false" enabled="true">${inner}</android.widget.FrameLayout></hierarchy>`;
+    const title = (t: string) => `<android.widget.TextView class="android.widget.TextView" package="com.example.app" text="${t}" bounds="[40,100][600,180]" clickable="false" enabled="true"/>`;
+    const btn = (t: string, id: string, y: number) => `<android.widget.Button class="android.widget.Button" package="com.example.app" text="${t}" resource-id="com.example.app:id/${id}" bounds="[40,${y}][1040,${y + 100}]" clickable="true" enabled="true"/>`;
+    let at = 'home'; let flicker = 0;
+    // The recorder screen draws a level meter that comes and goes on every read: its structure never settles.
+    const recorder = () => A(`${title('Recorder')}${btn('Mode A', 'alpha', 400)}${btn('Mode B', 'beta', 600)}${btn('Mode C', 'gamma', 800)}${flicker++ % 2 ? '<android.widget.ImageView class="android.widget.ImageView" package="com.example.app" bounds="[40,1000][300,1100]" clickable="false" enabled="true"/>' : ''}`);
+    phone.reads = 0; phone.failAfter = Infinity; phone.ios = false;
+    phone.script = {
+      source: () => (at === 'home' ? A(title('Home') + btn('Recorder', 'rec', 400)) : at === 'rec' ? recorder() : A(title('Mode page'))),
+      tap: (loc) => { if (at === 'home' && /:id\/rec$/.test(loc)) at = 'rec'; else if (at === 'rec' && /:id\/(alpha|beta|gamma)$/.test(loc)) at = 'mode'; },
+      // Back from a mode page does not return to the recorder (it goes home): every further route needs a replay.
+      back: () => { at = 'home'; },
+    };
+    const { appControl } = await import('../src/api/webdriver.js');
+    vi.mocked(appControl).mockClear();
+    try {
+      const m = await exploreApp({ platform: 'android', appId: 'com.example.app', installed: true }, { maxScreens: 20, maxMinutes: 5, maxDepth: 2, allowWritePaths: true }, () => undefined, new AbortController().signal);
+      const rec = m.screens.find((s) => s.title === 'Recorder')!;
+      assert.ok(rec?.unstable, m.screens.map((s) => s.title).join(', '));
+      // Each relaunch terminates the app first.
+      const relaunches = vi.mocked(appControl).mock.calls.filter((c) => c[1] === 'terminate').length;
+      assert.equal(relaunches, 1, rec.navigation.map((n) => `${n.label}: ${n.leadsTo ?? n.note}`).join(' | '));
+      assert.match(rec.navigation.find((n) => n.label === 'Mode C')?.note ?? '', /could not be reached again/, rec.navigation.map((n) => `${n.label}: ${n.leadsTo ?? n.note}`).join(' | ') + ' || ' + m.notes.join(' | '));
+      assert.ok(m.notes.some((n) => /keeps changing \(it never settled\).*after one replay of its route/.test(n)), m.notes.join(' | '));
+      assert.ok((m.frontier ?? []).some((f) => f.label === 'Mode C'), 'a resume tries it again');
+    } finally { phone.script = undefined; }
+  }, 180_000);
 });

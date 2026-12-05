@@ -8,8 +8,9 @@
  * taps always need the user's confirmation one by one. A login is done only with a test login the user named.
  */
 import { createInspectionSession, swipeScreen, quitInspectionSession, getPageSource, findFirstElementId, tapElement, typeIntoElement, clearElement, pressBack, launchApp, appControl, getForegroundActivity, getForegroundPackage, getForegroundBundleId, adbShell, getAlertInfo, handleAlert, installedAppVersion } from './webdriver.js';
+import { olderSdk } from '../utils/older-sdk.js';
 import { createRecorder, labelOf, fieldLocator as fieldLocatorFor, choiceLocator as choiceLocatorFor } from './map-recorder.js';
-import { parseScreen, rowTemplate, scrolledView, pageHost, hostAllowed, screenSignature, isLoading, hasWords, baseLabel, backControl, systemDialogAnswer, systemPicker, versionFromDumpsys, installedVersion, crashDialog, candidateTaps, locatorFor, loginParts, screenTitle, unsafeStoredRoute, storedSystemPicker, storedHoldsForm, isCommitLabel, isBackRoute, sameKindOfScreen, startShownById, type ExplorePlatform, type Locator, type ScreenElement, type TapClass } from '../utils/app-exploration.js';
+import { parseScreen, rowTemplate, scrolledView, pageHost, hostAllowed, screenSignature, isLoading, hasWords, baseLabel, backControl, systemDialogAnswer, systemPicker, versionFromDumpsys, installedVersion, crashDialog, candidateTaps, locatorFor, loginParts, screenTitle, unsafeStoredRoute, storedSystemPicker, storedHoldsForm, isCommitLabel, isBackRoute, sameKindOfScreen, startShownById, looksLikeCardLabel, maskEmails, isDisplayToggle, type ExplorePlatform, type Locator, type ScreenElement, type TapClass } from '../utils/app-exploration.js';
 
 export interface ExploreTarget {
   platform: ExplorePlatform;
@@ -97,6 +98,8 @@ export interface ManifestScreen {
     template?: string;
     /** A tab or bottom-navigation item: on screens other than the start screen it is followed from the start screen. */
     tab?: true;
+    /** A card that shows a value (an account with its balance): followed after the screen's own buttons and tabs. */
+    card?: true;
     /** A row added when its list turned out to be a menu: names that menu (where its first row led, else the probe row). */
     menuOf?: string }>;
   /** How long the screen took to stop changing after the tap that first reached it (ms). */
@@ -178,7 +181,7 @@ export function loginMessage(els: ScreenElement[]): string {
 /** Rows of one menu that stay on the screen, one after another, before the rest of that menu is left untapped. */
 export const NOOP_ROWS = 3;
 
-export const RUN_OUTCOME_NOTE = /The run ended early on |did not get past the login screen|could not be reached again|not explored further \(depth limit|did not close back onto the screen|Give a test login to explore past/;
+export const RUN_OUTCOME_NOTE = /The run ended early on |did not get past the login screen|could not be reached again|not explored further \(depth limit|did not close back onto the screen|Give a test login to explore past|after one replay of its route/;
 
 const UNREACHED_NOTE = 'its screen could not be reached again by the stored route';
 
@@ -304,7 +307,9 @@ export const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((re
  *  "phone stopped answering"; newer ones say "phone did not respond". */
 export const TROUBLED_PHONE_NOTE = /could not be reached again|did not come to the front|phone stopped answering|phone did not respond/;
 
-export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, progress: (t: string) => void, signal: AbortSignal): Promise<Manifest> {
+export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, report: (t: string) => void, signal: AbortSignal): Promise<Manifest> {
+  // Progress and status text never carry an e-mail address (a screen titled with the signed-in user's address).
+  const progress = (t: string) => report(maskEmails(t));
   const started = Date.now();
   const deadline = started + opts.maxMinutes * 60_000;
   const p = target.platform;
@@ -328,6 +333,8 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, pr
   }).catch((e: Error) => {
     // Say WHAT was asked for, so a failed start can be acted on.
     const asked = `device query ${deviceQuery ? `"${deviceQuery}"` : `any free ${p === 'ios' ? 'iPhone' : 'Android phone'}`}${forSamePhone(deviceQuery) || !target.region ? '' : ` in ${target.region}`}`;
+    // The build needs a newer Android than the phone has: the message already says what to do; no "try again".
+    if (olderSdk(e.message)) throw new Error(`${e.message} (session start; ${asked}).`);
     // A session for an exact build that cannot start can fail with a generic 500: name the build and what to try.
     if (/could not forward request|HTTP 500(?!:)/i.test(e.message) && (target.appRef || target.appBuildVersion)) {
       throw new Error(`${e.message.replace(/ Diagnostics:.*$/s, '')} — the platform could not start a session with this exact build (${target.appRef ?? `version ${target.appReleaseVersion} build ${target.appBuildVersion}`}; ${asked}). If it repeats, the build itself may not install or launch on these phones: try another build of the app, or retry later.`);
@@ -764,10 +771,18 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, pr
     }
     // The screen's own actions (buttons, tabs, menu entries) first, list rows and rows below the fold after them: a long
     // list followed in screen order used the budget before the buttons under it were reached.
-    const listRow = (n: ManifestScreen['navigation'][number]) => !!(n.template || n.rowProbe || n.menuOf || n.scrollPage);
+    // Cards that show a value (an account with its balance and masked number) count as rows: followed after the buttons.
+    const listRow = (n: ManifestScreen['navigation'][number]) => !!(n.template || n.rowProbe || n.menuOf || n.scrollPage || n.card || (!n.tab && looksLikeCardLabel(n.label)));
     // Rows of a menu that change nothing, one after another: after NOOP_ROWS of them the rest of that menu is not tapped
     // (a long list judged a menu had all its rows followed, each staying put: 118 routes left at the end of a run).
     const noop = new Map<string, number>();
+    // Replays of this screen's route in this visit (each a relaunch). A screen that never settles is replayed once at most.
+    let replays = 0;
+    const leaveUnstable = (why: string) => {
+      const left = screen.navigation.filter((n) => !n.leadsTo && !n.note);
+      for (const n of left) n.note = UNREACHED_NOTE;
+      if (left.length) manifest.notes.push(`"${screen.title}" keeps changing (it never settled) and ${why}: after one replay of its route its remaining ${left.length} route(s) were not followed (a resume tries them again).`);
+    };
     // An index over the live list: rows a menu adds while it is followed are reached in the same pass.
     for (const pass of [1, 2]) for (let k = -1; k < screen.navigation.length; k++) {
       const nav = k < 0 ? null : screen.navigation[k];
@@ -804,6 +819,10 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, pr
         here = await goBack();
       }
       if (!isScreen(here, screen)) {
+        // A screen that never settles (a recorder, a live view) is not left by Back as it was reached, so every route on it
+        // cost a relaunch and a replay (minutes of "relaunching the app to replay …"): one replay, then the rest is left.
+        if (screen.unstable && screen.path.length && replays >= 1) { leaveUnstable('Back did not return to it'); return; }
+        replays++;
         const back = await relaunch(screen.path);
         // A start screen with live content (a map, a feed) shows other rows after a relaunch: with the app in front and
         // the same title, it is the start screen.
@@ -822,7 +841,8 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, pr
           const shared = screen.navigation.filter((n) => shown.has(baseLabel(n.label))).length;
           const saw = back ? `${screenTitle(back.els)}${back.pkg && back.pkg !== target.appId ? ` in ${back.pkg}` : ''}, with ${shared} of this screen's ${screen.navigation.length} routes among its ${shown.size}${shown.size ? ` (e.g. ${[...shown].slice(0, 2).join("; ")})` : ""}` : 'a step of the route was not found';
           manifest.notes.push(`"${screen.title}" could not be reached again${resuming ? ' by its stored route' : ''} (after a relaunch the phone showed: ${saw}); its remaining taps were skipped`);
-          if (resuming) for (const n of screen.navigation) if (!n.leadsTo && !n.note) n.note = UNREACHED_NOTE;
+          // A screen that never settles is not replayed again for each of its routes: they are marked at once.
+          if (resuming || screen.unstable) for (const n of screen.navigation) if (!n.leadsTo && !n.note) n.note = UNREACHED_NOTE;
           return;
         }
         here = back;
@@ -888,6 +908,14 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, pr
         await goBack();
         continue;
       }
+      // A control that shows or hides content ("Show full number", "Expand", "See more") that leaves the same title shows
+      // this screen in another display state, not a screen of its own (one was recorded as "<title> (Show full number)"
+      // and a dozen taps were spent there). Back would leave the screen: nothing to undo.
+      if (isDisplayToggle(nav.label) && screenTitle(next.els) === (screen.rawTitle ?? screen.title)) {
+        nav.note = 'shows or hides content on this screen, not a screen of its own';
+        sawChange(nav, screen, here, next);
+        continue;
+      }
       const seen = known(next);
       if (seen) { nav.leadsTo = seen.title; }
       else {
@@ -908,16 +936,24 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, pr
       if (inApp(back) && isScreen(back, screen)) sawChange(nav, screen, here, back);
       } finally {
         if (!stop && nav.scrollPage && !topped) await toTop(screen).catch(() => undefined);
-        if (!stop) expandMenu(nav, screen);
-        if (!stop && nav.menuOf) {
-          const n = nav.leadsTo ? 0 : nav.note === 'stays on this screen' ? (noop.get(nav.menuOf) ?? 0) + 1 : noop.get(nav.menuOf) ?? 0;
-          noop.set(nav.menuOf, n);
+        // Rows of one list that stay on the screen, one after another: keyed by the menu, else the row template (the first
+        // row and its probes), else the list below the fold. A list's rows that each stayed put were all probed with no note.
+        const list = nav.menuOf ? `menu:${nav.menuOf}` : nav.template ? `row:${nav.template}` : nav.scrollPage ? 'scroll' : undefined;
+        if (!stop && list) {
+          const n = nav.leadsTo ? 0 : nav.note === 'stays on this screen' ? (noop.get(list) ?? 0) + 1 : noop.get(list) ?? 0;
+          noop.set(list, n);
           if (n === NOOP_ROWS) {
-            const left = screen.navigation.filter((x) => x.menuOf === nav.menuOf && !x.leadsTo && !x.note);
+            const same = (x: ManifestScreen['navigation'][number]) => (nav.menuOf ? x.menuOf === nav.menuOf : nav.template ? !x.menuOf && x.template === nav.template : !x.menuOf && !x.template && !!x.scrollPage);
+            const left = screen.navigation.filter((x) => x !== nav && same(x) && !x.leadsTo && !x.note);
             for (const x of left) x.note = `not tapped: the ${NOOP_ROWS} rows of this list before it stayed on this screen`;
-            if (left.length) manifest.notes.push(`"${screen.title}": ${NOOP_ROWS} rows of its list in a row stayed on the screen (they change something in place, not a screen of their own): the other ${left.length} were not tapped.`);
+            // Rows not yet probed or listed (collapsed into this one) are not tapped either.
+            const unprobed = (nav.rowProbe?.rest.length ?? 0) + (nav.rows?.length ?? 0);
+            delete nav.rowProbe; delete nav.rows;
+            const count = left.length + unprobed;
+            if (count) manifest.notes.push(`"${screen.title}": ${NOOP_ROWS} rows of its list in a row stayed on the screen (they change something in place, not a screen of their own): the other ${count} were not tapped.`);
           }
         }
+        if (!stop) expandMenu(nav, screen);
         if (!stop) tick(`"${nav.label.slice(0, 60)}" on "${screen.title}": ${nav.leadsTo ? `leads to "${nav.leadsTo}"` : nav.note ?? 'followed'}`);
       }
     }
@@ -940,7 +976,8 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, pr
     if (nav.rows?.length && (nav.leadsTo || nav.note)) {
       const [second, ...rest] = nav.rows;
       delete nav.rows;
-      screen.navigation.splice(at + 1, 0, { label: second.label, locator: second.locator, ...(second.scrollPage ? { scrollPage: second.scrollPage } : {}), rowProbe: { first: nav.leadsTo ?? '', rest } });
+      // The probe carries the list's template: rows of one list that stay put are counted together (NOOP_ROWS).
+      screen.navigation.splice(at + 1, 0, { label: second.label, locator: second.locator, ...(second.scrollPage ? { scrollPage: second.scrollPage } : {}), ...(nav.template ? { template: nav.template } : {}), rowProbe: { first: nav.leadsTo ?? '', rest } });
     } else if (nav.rowProbe) {
       const { first, rest } = nav.rowProbe;
       const probes = nav.rowProbe.probes ?? 1;
@@ -949,7 +986,7 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, pr
       // (a menu's first rows can open other apps).
       if (!nav.leadsTo && rest.length && probes < 3) {
         const [next, ...more] = rest;
-        screen.navigation.splice(at + 1, 0, { label: next.label, locator: next.locator, ...(next.scrollPage ? { scrollPage: next.scrollPage } : {}), rowProbe: { first, rest: more, probes: probes + 1 } });
+        screen.navigation.splice(at + 1, 0, { label: next.label, locator: next.locator, ...(next.scrollPage ? { scrollPage: next.scrollPage } : {}), ...(nav.template ? { template: nav.template } : {}), rowProbe: { first, rest: more, probes: probes + 1 } });
         return;
       }
       // Another kind of screen than the first row's: a menu. Screens of one template differ in title (each transaction's
@@ -1119,6 +1156,8 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, pr
     }
     // Each run re-adds what it sees (the version note, an answered system dialog): a map resumed twice listed them 3 times.
     manifest.notes = [...new Set(manifest.notes)];
+    // The stop reason is shown as the run's status: no e-mail address in it (screen titles can hold one).
+    manifest.stoppedBecause = maskEmails(manifest.stoppedBecause);
     manifest.finishedAt = new Date().toISOString();
     await quitInspectionSession(h).catch(() => undefined);
   }
