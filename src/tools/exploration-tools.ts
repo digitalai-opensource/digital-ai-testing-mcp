@@ -8,6 +8,7 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync } from 
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { proposeFlows, type ProposedFlow } from '../utils/exploration-flows.js';
+import { maskEmails } from '../utils/app-exploration.js';
 import { explorationRuns } from '../api/exploration-runs.js';
 import { respond, outputFormatParam } from '../utils/output-format.js';
 import { resolveAppLogin, loginEnvRefusal } from '../utils/app-logins.js';
@@ -207,9 +208,17 @@ export function bestMaps(maps: MapEntry[]): Map<string, string> {
   for (const e of maps) if (e.status === 'done') { const k = `${e.platform}|${e.appId}|${e.build}|${e.repositoryId ?? ''}`; groups.set(k, [...(groups.get(k) ?? []), e]); }
   const out = new Map<string, string>();
   for (const list of groups.values()) {
-    const pick = [...list].sort((a, b) => Number(b.accepted > 0) - Number(a.accepted > 0) || b.screens - a.screens || (b.date ?? '').localeCompare(a.date ?? ''))[0];
+    // Maps holding accepted flows: the NEWEST is the user's latest choice (a count alone let an older 1-flow map with
+    // more screens win over a newer one with 3). Without accepted flows: most screens, then newest.
+    const byDate = (a: MapEntry, b: MapEntry) => (b.date ?? '').localeCompare(a.date ?? '');
+    const pick = [...list].sort((a, b) => Number(b.accepted > 0) - Number(a.accepted > 0)
+      || (a.accepted > 0 && b.accepted > 0 ? byDate(a, b) || b.accepted - a.accepted : 0)
+      || b.screens - a.screens || byDate(a, b))[0];
+    const othersWithFlows = list.filter((e) => e !== pick && e.accepted > 0);
     const why = list.length === 1 ? 'the only finished map of this build'
-      : pick.accepted > 0 && list.some((e) => e !== pick && !e.accepted) ? `it holds the ${pick.accepted} accepted flow(s) of this build`
+      : pick.accepted > 0 ? (othersWithFlows.length
+        ? `the newest map of this build with accepted flows (${pick.accepted}); ${othersWithFlows.slice(0, 2).map((e) => `${e.jobId} also holds ${e.accepted}`).join(', ')}${othersWithFlows.length > 2 ? ` and ${othersWithFlows.length - 2} more map(s) hold some` : ''}`
+        : `it holds the ${pick.accepted} accepted flow(s) of this build`)
       : list.some((e) => e !== pick && e.screens < pick.screens) ? `the most screens of this build (${pick.screens})`
       : 'the newest of this build';
     out.set(pick.jobId, why);
@@ -254,8 +263,47 @@ const capped = <T,>(list: T[] | undefined, n: number): { list: T[]; more?: numbe
   return all.length > n ? { list: all.slice(0, n), more: all.length - n } : { list: all };
 };
 
-/** The map in a size an agent can take in: every screen, its first routes, checks and untapped controls, with counts. */
-export function compactManifest(m: Manifest): Record<string, unknown> {
+// The whole default answer: a 40-screen crawl still made 59,000-68,000 characters with the per-screen caps, over the
+// client's limit (it saved the answer to a file of one line and the agent spent about 6 calls searching it).
+export const COMPACT_BUDGET = 20_000;
+
+/**
+ * The map in a size an agent can take in: every screen, its first routes, checks and untapped controls, with counts.
+ * Over COMPACT_BUDGET the screens are given as a digest (title, how it is reached, counts, the destructive controls not
+ * tapped), and if that is still too big the last screens are left out (`screensMore`). E-mail addresses (an account's
+ * address as a screen title) are masked here; the full map keeps them, since locators may hold them.
+ */
+export function compactManifest(m: Manifest, budget = COMPACT_BUDGET): Record<string, unknown> {
+  const mask = (o: Record<string, unknown>) => JSON.parse(maskEmails(JSON.stringify(o))) as Record<string, unknown>;
+  const full = mask(compactScreens(m));
+  if (JSON.stringify(full).length <= budget) return full;
+  const { screens, frontier, ...rest } = m;
+  const f = capped(frontier, COMPACT_FRONTIER);
+  const digest = screens.map((s) => {
+    const destructive = s.notVisited.filter((n) => n.kind === 'destructive').map((n) => n.label);
+    return {
+      title: s.title, ...(s.login ? { login: s.login } : {}),
+      reachedBy: s.path.map((p) => p.label),
+      routes: s.navigation.length, routeLabels: s.navigation.slice(0, 6).map((n) => n.label),
+      checks: s.assertable.length, notTapped: s.notVisited.length,
+      ...(destructive.length ? { destructiveNotTapped: destructive } : {}),
+    };
+  });
+  const out: Record<string, unknown> = {
+    ...rest, frontier: f.list, ...(f.more ? { frontierMore: f.more } : {}), screens: digest,
+    fullMap: `The map is too large to show whole (${screens.length} screens): each screen is a digest here. Every route, check and locator: app_map_status detail: "full", or the saved file.`,
+  };
+  let shown = mask(out);
+  while (JSON.stringify(shown).length > budget && digest.length > 1) {
+    digest.splice(Math.max(1, Math.floor(digest.length * 0.8)));
+    out.screens = digest;
+    out.screensMore = screens.length - digest.length;
+    shown = mask(out);
+  }
+  return shown;
+}
+
+function compactScreens(m: Manifest): Record<string, unknown> {
   const { screens, frontier, ...rest } = m;
   const f = capped(frontier, COMPACT_FRONTIER);
   return {
@@ -310,7 +358,7 @@ function summary(m: Manifest): string {
       ? 'Next: confirm with the user which flows matter (use cases), then write test steps ONLY from the locators of this map (app_map_flows, then get_test_boilerplate mapId with the accepted flows; every locator: app_map_status detail: "full"), and validate_test_script.'
       : 'Nothing was mapped, so no map was saved: tell the user why it stopped (above) and what would fix it, then start again.',
   ];
-  return lines.join('\n');
+  return maskEmails(lines.join('\n'));
 }
 
 let shutdownHooked = false;

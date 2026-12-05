@@ -2424,7 +2424,7 @@ async function deepLinkFront(handle: string, packageName: string | undefined, ur
   await new Promise((r) => setTimeout(r, DEEP_LINK_SETTLE_MS));
   const session = requireSession(handle);
   const front = session.platform === 'ios' ? await getForegroundBundleId(handle) : await getForegroundPackage(handle);
-  if (!front) return ' Check the screen (take_inspection_screenshot) before relying on it.';
+  if (!front) return ' Could not tell which app is in front (the phone did not answer that query): check the screen (take_inspection_screenshot) before relying on it.';
   if (packageName && front !== packageName) return ` But ${front} is in front, not ${packageName}: the link did not open there. Check the screen (take_inspection_screenshot).`;
   return ` ${front} is in front; check that the ${/^https?:/i.test(url) ? 'page' : 'screen'} loaded (take_inspection_screenshot) before relying on it.`;
 }

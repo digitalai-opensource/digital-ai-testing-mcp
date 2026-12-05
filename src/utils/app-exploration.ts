@@ -386,6 +386,9 @@ export function holdsForm(elements: ScreenElement[]): boolean {
 // A whole label (Get, Install, Download, Buy, a free trial), a price, or a store id (offer / purchase / buy button).
 const STORE_LABEL = /^(get|install|download|buy|buy now|purchase|redownload|update|try (it )?free|start (a |your )?(free )?trial|free trial|in-app purchases?|restore purchases?)$/i;
 const STORE_PRICE = /^([$€£¥₹]\s?\d|\d+([.,]\d+)?\s?[$€£¥₹])/;
+// An advertisement, or a link that leaves for another web site: a read-only Google Maps run queued a sponsored card
+// ("Make Your Reservations … Visit Site") and opened its "About this ad" sheet. Never tapped, write paths or not.
+const AD_LINK = /\b(sponsored|promoted|about this ad|why this ad|ad ?choices|visit (the )?(site|website|web site))\b|^ad\b/i;
 const STORE_LINK = /^((view|open|see|show) (it )?(in|on) (the )?(app store|google play|play store)|app store|google play|play store|(get|download) (it )?(on|from) (the )?(app store|google play|play store)|rate (this app|us)( on the (app store|play store))?)$/i;
 const STORE_ID = /\b(offer|purchase|buy|install|download) ?button\b/i;
 
@@ -575,6 +578,7 @@ export function classifyTap(e: ScreenElement, allowWritePaths = false): { kind: 
   // "App Store" row (id ActionRowItemTypeApp) opens the store's notice and product page.
   // Never tapped, write paths or not.
   if (STORE_LINK.test(label)) return { kind: 'action', reason: `"${shown}" opens the app store, outside the app: not mapped` };
+  if (AD_LINK.test(label)) return { kind: 'action', reason: `"${shown}" is an advertisement or a link to another web site, outside the app: not mapped` };
   if (WRITE.test(said) || TRIP_START.test(label) || softWrite(label) || labelParts(e, label).some((p) => SOFT_WRITE.test(p)) || SOFT_WRITE_ID.test(asWords(e.id ?? ''))) {
     if (!allowWritePaths || !e.clickable || !e.enabled) return { kind: 'action', reason: `"${shown}" may change data (write paths not allowed for this session)` };
     return { kind: 'navigation', reason: `"${shown}" may lead to a write path (allowed for this session; nothing is typed or submitted with data)` };
@@ -608,7 +612,7 @@ export function unsafeStoredRoute(label: string, locatorValue?: string, allowWri
   // (such as "Home, Add" or "Pin") is not followed by a read-only resume.
   // A drag handle stored as a route by an older run opens nothing: not followed again either.
   if (c.kind === 'unknown' && /drag handle/.test(c.reason)) return c.reason;
-  return c.kind === 'destructive' || c.kind === 'action' || STORE_LINK.test(label.trim()) ? c.reason : undefined;
+  return c.kind === 'destructive' || c.kind === 'action' || STORE_LINK.test(label.trim()) || AD_LINK.test(label.trim()) ? c.reason : undefined;
 }
 
 /** Whether a STORED screen held a form (judged from what the crawl recorded and left untapped there). */

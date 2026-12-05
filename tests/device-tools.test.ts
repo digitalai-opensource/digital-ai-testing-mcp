@@ -156,9 +156,10 @@ describe('find_available_device skips devices marked do-not-use', () => {
   afterAll(() => { devicesFixture = []; });
 
   it('passes over a tagged device and a device whose name says so, and reports how many were skipped', async () => {
-    devicesFixture = [{ id: 1, deviceName: 'iPad A', deviceOs: 'iOS', osVersion: '17.0', manufacturer: 'Apple', model: 'iPhone', modelName: 'iPhone', tags: ['Team_X', 'DoNotTake'], displayStatus: 'Available', region: 'US1', agentName: 'a', bluetooth: null }, { id: 2, deviceName: 'iPhone DO NOT USE', deviceOs: 'iOS', osVersion: '17.0', manufacturer: 'Apple', model: 'iPhone', modelName: 'iPhone', tags: [], displayStatus: 'Available', region: 'US1', agentName: 'a', bluetooth: null }, { id: 3, deviceName: 'iPhone C', deviceOs: 'iOS', osVersion: '17.0', manufacturer: 'Apple', model: 'iPhone', modelName: 'iPhone', tags: ['POC'], displayStatus: 'Available', region: 'US1', agentName: 'a', bluetooth: null }];
+    devicesFixture = [{ id: 1, deviceName: 'iPad A', deviceOs: 'iOS', osVersion: '17.0', manufacturer: 'Apple', model: 'iPhone', modelName: 'iPhone', tags: ['Team_X', 'DoNotTake'], displayStatus: 'Available', region: 'US1', agentName: 'a', bluetooth: null }, { id: 2, deviceName: 'iPhone DO NOT USE', deviceOs: 'iOS', osVersion: '17.0', manufacturer: 'Apple', model: 'iPhone', modelName: 'iPhone', tags: [], displayStatus: 'Available', region: 'US1', agentName: 'a', bluetooth: null }, { id: 3, udid: 'LAB01SER9X', deviceName: 'iPhone C', deviceOs: 'iOS', osVersion: '17.0', manufacturer: 'Apple', model: 'iPhone', modelName: 'iPhone', tags: ['POC'], displayStatus: 'Available', region: 'US1', agentName: 'a', bluetooth: null }];
     const j = await tools.callJson('find_available_device', { os: 'iOS', preferRegions: [] });
     assert.equal((j.device as { id: number }).id, 3);
+    assert.equal((j.device as { serialNumber: string }).serialNumber, 'LAB01SER9X', 'the serial a crawl pins with @serialnumber');
     assert.equal(j.skippedDoNotUse, 2);
   });
 

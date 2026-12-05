@@ -60,6 +60,8 @@ export function causeGroupKey(cause: string | null | undefined): string {
     .replace(/\s*\((Session|Driver) info:[^)]*\)?.*$/i, '')
     // A port after a host or address (a connection refused to 172.18.2.36:<port>), and dotted build numbers (158.0.8127.42).
     .replace(/\b((?:\d{1,3}\.){3}\d{1,3}|localhost|[\w-]+(?:\.[\w-]+)+):\d{2,5}\b/g, '$1:…')
+    // The device's SDK level in an install refusal: the same build refused on Android 12, 13 and 14 is one cause.
+    .replace(/(current version is #)\d+/gi, '$1…')
     .replace(/\b\d+(?:\.\d+){2,}\b/g, (v) => (v.split('.').some((p) => Number(p) > 255) || v.split('.').length >= 5 ? '…' : v))
     .replace(/CLOUD-SID:[\w:.-]+/gi, 'CLOUD-SID:…')
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '…')

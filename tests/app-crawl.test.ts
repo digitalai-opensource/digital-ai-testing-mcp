@@ -1090,6 +1090,25 @@ describe('a source-gap run on a banking app (made-up data): cancel controls, Com
     assert.match(c.fullMap, /detail: "full"/);
     assert.ok(JSON.stringify(c).length < JSON.stringify(m).length / 2);
   });
+
+  it('a 40-screen map stays under the total budget as a digest, with destructive controls and masked e-mail addresses', () => {
+    const nav = Array.from({ length: 15 }, (_, i) => ({ label: `Statement row with a long label ${i}`, leadsTo: `Detail ${i}`, locator: { using: 'xpath', value: `//*[@resource-id='com.bank.app:id/row_${i}'][.//*[@text='Statement row with a long label ${i}']]` } }));
+    const screens = Array.from({ length: 40 }, (_, i) => ({
+      title: i === 3 ? 'person@example.com' : `Screen ${i}`, signature: `s${i}`,
+      path: Array.from({ length: Math.min(i, 4) }, (_, j) => ({ label: `Step ${j}`, locator: nav[j].locator })),
+      navigation: nav, assertable: nav, notVisited: [{ label: 'Log Out', kind: 'destructive', locator: nav[0].locator }, ...nav.slice(0, 7).map((n) => ({ ...n, kind: 'unknown' }))],
+    }));
+    const m = { app: { platform: 'android', appId: 'com.bank.app' }, device: { name: 'P', os: 'Android', version: '14' }, startedAt: 'x', stoppedBecause: 'budget', taps: 80, notes: [], screens, frontier: [] };
+    assert.ok(JSON.stringify(compactManifest(m as never, Number.MAX_SAFE_INTEGER)).length > 50_000, 'the per-screen caps alone are far over');
+    const c = compactManifest(m as never) as { screens: Array<{ title: string; destructiveNotTapped?: string[]; routes: number }>; screensMore?: number; fullMap: string };
+    const size = JSON.stringify(c).length;
+    assert.ok(size <= 20_000, `${size} characters`);
+    assert.equal(c.screens[0].routes, 15);
+    assert.deepEqual(c.screens[0].destructiveNotTapped, ['Log Out']);
+    assert.equal(c.screens.length + (c.screensMore ?? 0), 40);
+    assert.match(c.fullMap, /detail: "full"/);
+    assert.ok(!JSON.stringify(c).includes('person@example.com'), 'the e-mail address is masked');
+  });
 });
 
 describe('a crawl login that does not get past the login screen says why', () => {

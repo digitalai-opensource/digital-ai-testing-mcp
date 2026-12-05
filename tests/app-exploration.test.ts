@@ -886,6 +886,12 @@ describe('store links and stored store pages, judged before a resume follows any
       assert.equal(classifyTap(btn(label), false).kind, 'action', label);
       assert.ok(unsafeStoredRoute(label), label);
     }
+    // An advertisement or a link to another web site is never tapped either.
+    for (const label of ['Visit Site', 'Make Your Reservations at Example Grill · Visit site', 'About this ad', 'Sponsored', 'Ad · Example Grill']) {
+      assert.equal(classifyTap(btn(label), true).kind, 'action', label);
+      assert.ok(unsafeStoredRoute(label), label);
+    }
+    assert.notEqual(classifyTap(btn('Adjust settings'), true).kind, 'action', '"ad" only as a word of its own');
     // A shop app's own words stay as they were.
     assert.notEqual(classifyTap(btn('Store locator'), true).kind, 'action');
     assert.notEqual(classifyTap(btn('View in store'), true).reason.includes('app store'), true);

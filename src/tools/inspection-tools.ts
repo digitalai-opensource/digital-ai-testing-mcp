@@ -1181,7 +1181,7 @@ export function registerInspectionTools(server: McpServer): void {
           if (args.elementId || args.selector) return { content: [{ type: 'text' as const, text: 'Error: pass either an element (elementId / strategy+selector) or x+y, not both.' }], isError: true };
           await tapAt(args.handle, args.x, args.y);
           // A point is never a route in the map: only the screen reached is recorded.
-          const pointMap = recordAfterAction(args.handle);
+          const pointMap = recordAfterAction(args.handle, null, undefined, `tap at (${args.x}, ${args.y})`);
           return { content: [{ type: 'text' as const, text: `✅ Tapped the point (${args.x}, ${args.y}).${pointMap ? `\n${pointMap}` : ''}\n\nCall take_inspection_screenshot to verify the result.` }] };
         }
         const target = await resolveTargetElement(args);
@@ -1191,8 +1191,8 @@ export function registerInspectionTools(server: McpServer): void {
         const step = await beforeInspectionTap(args.handle, target.elementId);
         await tapElement(args.handle, target.elementId);
         // The screen reached is read in the background: the answer does not wait for it.
-        const mapLine = recordAfterAction(args.handle, step);
         const via = args.elementId ? `element ${args.elementId}` : `${args.strategy}: "${args.selector}"`;
+        const mapLine = recordAfterAction(args.handle, step, undefined, `tap (${args.selector ? `"${args.selector}"` : via})`);
         return {
           content: [
             {
@@ -1451,7 +1451,7 @@ export function registerInspectionTools(server: McpServer): void {
       if (mobileErr) return mobileErr;
       try {
         const result = await pressBack(args.handle);
-        const mapLine = recordAfterAction(args.handle);
+        const mapLine = recordAfterAction(args.handle, null, undefined, 'press_back');
         return {
           content: [{
             type: 'text' as const,

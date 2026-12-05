@@ -68,6 +68,16 @@ describe('app_map_status: which map to use', () => {
     const best = bestMaps([map('newer-small', 100, 4, 0, '2026-12-04'), map('older-full', 100, 28, 0, '2026-12-03')]);
     assert.deepEqual([...best.keys()], ['older-full']);
   });
+
+  it('among maps with accepted flows the newest wins, and the reason names the others', () => {
+    const best = bestMaps([
+      map('newest-none', 100, 30, 0, '2026-12-04T03:00'),
+      map('newer-three', 100, 15, 3, '2026-12-04T02:00'),
+      map('older-one', 100, 40, 1, '2026-12-04T01:00'),
+    ]);
+    assert.deepEqual([...best.keys()], ['newer-three']);
+    assert.match(best.get('newer-three')!, /older-one also holds 1/);
+  });
 });
 
 describe('app_map_status: which repository copy the active project holds', () => {

@@ -43,6 +43,7 @@ describe('install_application with a build the device is too old for', () => {
     api = await startStubApi((req) => {
       if (req.path === '/api/v1/applications/7/install') return reply(400, { status: 'ERROR', code: 'BAD_REQUEST', message: PLATFORM_TEXT });
       if (req.path === '/api/v1/applications/8/install') return { status: 'SUCCESS', code: 'OK', data: { '101': PLATFORM_TEXT } };
+      if (req.path === '/api/v1/applications/9/install') return reply(500, { status: 'ERROR', code: 'INTERNAL', message: LONG_500 });
       return undefined;
     });
     tools = await connectTools(registerApplicationTools);
@@ -60,4 +61,16 @@ describe('install_application with a build the device is too old for', () => {
     const r = await tools.call('install_application', { applicationId: 8, deviceId: '101' });
     assert.match(r.text, /needs Android 15 \(SDK 35\) or newer/);
   });
+
+  it('the platform\'s long 500 chain keeps the SDK numbers through the error-length cap', async () => {
+    const r = await tools.call('install_application', { applicationId: 9, deviceId: '101' });
+    assert.equal(r.res.isError, true);
+    assert.match(r.text, /needs Android 15 \(SDK 35\) or newer; the device has Android 14 \(SDK 34\)/);
+  });
 });
+
+// The shape the platform answers a too-old phone with: the installer code after ~280 characters of prefixes.
+const LONG_500 = 'Failed to install application - Failed to install application - Installation results: Failed to install ' +
+  'applications - Failed installing application: Demo App 1 on device: LAB01SER9X with reason: Failed to install ' +
+  'application: INSTALL_FAILED_OLDER_SDK: Requires newer sdk version #35 (current version is #34)\n' +
+  '        at com.android.server.pm.InstallPackageHelper.preparePackageLI(InstallPackageHelper.java:1234)';

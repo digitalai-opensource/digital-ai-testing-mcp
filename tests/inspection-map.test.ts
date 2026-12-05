@@ -475,7 +475,11 @@ describe('the screen after an action is read in the background', async () => {
     assert.equal(m.screens.find((s) => s.title === 'Home')!.navigation.find((n) => n.label === 'Settings')!.leadsTo, 'Settings');
     assert.deepEqual(m.screens.find((s) => s.title === 'Settings')!.path.map((p) => p.label), ['Settings']);
     // The tap's own line comes with the answer after it, and names the tap it describes.
-    assert.match(recordAfterAction('b2', null) ?? '', /^Map, after your previous tap \("Settings"\): new screen "Settings"/);
+    phone.screen = 'home';
+    assert.match(recordAfterAction('b2', null, undefined, 'press_back') ?? '', /^Map, after your previous tap \("Settings"\): new screen "Settings"/);
+    await inspectionMapIdle('b2');
+    // An action the recorder has no label for is named by the tool's own description, not "your previous action".
+    assert.match(recordAfterAction('b2', null) ?? '', /^Map, after your previous press_back: /);
     await inspectionMapIdle('b2');
     closeInspectionMap('b2', 0);
   });
