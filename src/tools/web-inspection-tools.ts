@@ -315,7 +315,7 @@ export function registerWebInspectionTools(server: McpServer): void {
   // ── get_page_dom ──────────────────────────────────────────────────────────
   server.tool(
     'get_page_dom',
-    'Extract the interactive elements from the current browser page, including React/Angular/Vue components ' +
+    'Extract the interactive elements (and text blocks such as paragraphs and headings, for assertions) from the current browser page, including React/Angular/Vue components ' +
     'that render via Shadow DOM. Returns element tags, IDs, names, data-testid attributes, aria-labels, ' +
     'roles, text, and hrefs — the attributes needed to build CSS/XPath selectors for Selenium tests.\n\n' +
     'By default the interactive elements are extracted on every page; when shadow roots are detected the walker also ' +
@@ -394,7 +394,7 @@ export function registerWebInspectionTools(server: McpServer): void {
             lines.push(`  ${attrs.join(' ')}>${shadowMarker}`);
           }
         } else if (!result.rawHtml) {
-          lines.push('No interactive elements found. The page may still be loading — try take_inspection_screenshot to check.');
+          lines.push('No elements found. The page may still be loading — try take_inspection_screenshot to check.');
         }
         // Raw HTML is printed whenever it was requested or is the only content (shadowMode "never") — never just
         // announced by length with nothing to read.

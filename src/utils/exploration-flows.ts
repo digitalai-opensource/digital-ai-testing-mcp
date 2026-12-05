@@ -165,7 +165,7 @@ export function codegenInput(m: Manifest, ids: string[]): { flows: CodegenFlow[]
     }
     if (f.kind === 'form') {
       const fields = (f.needsData ?? []).map((label) => ({ label, ...loc(label, 'input') }));
-      const choices = (f.choices ?? []).map((c) => ({ label: c.field, ...loc(c.field, 'choice') }));
+      const choices = (f.choices ?? []).map((c) => ({ label: c.field, ...(c.options?.length ? { options: c.options } : {}), ...loc(c.field, 'choice') }));
       // No submit control on the map: the test fills the form and stops (never a guessed submit).
       const action = f.action ? loc(f.action) : undefined;
       if (fields.some((x) => !x.locator) || choices.some((x) => !x.locator) || (f.action && !action)) { skipped.push(`${f.id} (a field or the submit control has no verified locator)`); continue; }

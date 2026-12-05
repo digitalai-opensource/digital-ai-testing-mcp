@@ -973,10 +973,17 @@ describe('no generated file carries the access key', () => {
           assert.match(code, READS_ENV, label);
           if (language.startsWith('java')) assert.match(code, /Objects\.requireNonNull\(System\.getenv\("DIGITAL_AI_ACCESS_KEY"\)/, label);
           if (language === 'python') assert.match(code, /^import os$[\s\S]*os\.environ\["DIGITAL_AI_ACCESS_KEY"\]/m, label);
+          // A missing key stops the module with what to set, before any class reads it (it was a bare KeyError).
+          if (language === 'python') {
+            const guard = code.indexOf('if not os.environ.get("DIGITAL_AI_ACCESS_KEY"):\n    raise RuntimeError("Set the DIGITAL_AI_ACCESS_KEY environment variable');
+            assert.ok(guard > code.lastIndexOf('\nimport ', code.indexOf('\nclass ')) && guard < code.indexOf('\nclass '), `${label}: the guard follows the imports and comes before the class`);
+          }
           if (language === 'nodejs') assert.match(code, /^if \(!process\.env\.DIGITAL_AI_ACCESS_KEY\) throw new Error/m, label);
           if (language === 'robot') assert.match(code, /%\{DIGITAL_AI_ACCESS_KEY\}\n/, label);
           assert.ok(json.files.some((f) => f.filename === '.env.example' && /^DIGITAL_AI_ACCESS_KEY=$/m.test(f.content)), `${label}: .env.example`);
           assert.equal((json as unknown as { credentialSetup: { envVar: string } }).credentialSetup.envVar, 'DIGITAL_AI_ACCESS_KEY');
+          assert.match((json as unknown as { credentialSetup: { serverKey: string } }).credentialSetup.serverKey, /NOT passed to tests run in a terminal/, label);
+          assert.match(human, /NOT passed to tests run in a terminal/, `${label}: human text`);
         }
       }
     }
@@ -988,6 +995,7 @@ describe('no generated file carries the access key', () => {
       const json = JSON.parse(r.content.map((c) => c.text ?? '').join('')) as { files: Array<{ filename: string; content: string }> };
       for (const f of json.files) assert.doesNotMatch(f.content, KEY, `${language}: ${f.filename}`);
       assert.match(json.files.map((f) => f.content).join('\n'), READS_ENV, language);
+      if (language === 'python') assert.match(json.files.map((f) => f.content).join('\n'), /^if not os\.environ\.get\("DIGITAL_AI_ACCESS_KEY"\):$/m, 'web python: the guard');
       const human = await call('get_web_test_boilerplate', { language, outputFormat: 'human' });
       assert.match(human.content[0].text ?? '', /contain no key/, language);
     }

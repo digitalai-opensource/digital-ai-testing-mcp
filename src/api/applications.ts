@@ -1,4 +1,5 @@
 import { createReadStream } from 'fs';
+import { olderSdk, olderSdkAdvice } from '../utils/older-sdk.js';
 import { writeDownloadFile } from '../utils/write-download.js';
 import FormData from 'form-data';
 import { apiGet, apiPost, apiPatch, apiPostForm, apiDownload } from './client.js';
@@ -141,7 +142,9 @@ export async function installApplication(
     );
     return res.data;
   } catch (e) {
-    throw new Error(`installApplication failed: ${(e as Error).message}`);
+    const msg = (e as Error).message;
+    const sdk = olderSdk(msg);
+    throw new Error(`installApplication failed: ${msg}${sdk ? ` ${olderSdkAdvice(sdk)}` : ''}`);
   }
 }
 

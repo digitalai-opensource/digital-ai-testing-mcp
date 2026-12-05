@@ -88,6 +88,12 @@ const DRAWER_TYPES = /NavigationView|DrawerLayout/;
 const NAVBAR_TYPES = /XCUIElementTypeNavigationBar$|Toolbar$|ActionBar/;
 const CHOICE_TYPES = /(^|\.)Spinner$|XCUIElementType(PopUpButton|ComboBox|Picker|PickerWheel)$/;
 
+/**
+ * E-mail addresses in a text shown to the user while a run goes on (progress, status): an account screen can be titled
+ * with the signed-in user's address. The same pattern and mark as the exported map file.
+ */
+export const maskEmails = (text: string) => text.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<email>');
+
 /** Elements of one page source, with their tree position. */
 export function parseScreen(xml: string, platform: ExplorePlatform, opts: { keepSystemUi?: boolean; appPackage?: string } = {}): ScreenElement[] {
   const out: ScreenElement[] = [];
@@ -247,13 +253,18 @@ function markBottomTabs(els: ScreenElement[]): void {
   const labelled = (e: ScreenElement) => e.clickable && e.enabled && !!e.bounds && !e.inNavigation && hasWords(e);
   const right = Math.max(0, ...els.map((e) => e.bounds?.[2] ?? 0));
   const low = els.filter((e) => labelled(e) && e.bounds![1] >= bottom * 0.8);
+  const said = (e: ScreenElement) => (e.text ?? e.description ?? e.innerText ?? '').trim();
   for (const e of low) {
     const [, y1, , y2] = e.bounds!;
+    // A control that starts a trip ("Start", "Go", "Navigate", "Directions") is a sheet's action, never a tab: a row of
+    // them across a directions sheet hugged the bottom and spanned the width, and "Start" was queued as a tab.
+    if (TRIP_START.test(said(e)) || TRIP_SHEET.test(said(e))) continue;
     // A tab bar hugs the bottom edge and spans the width; an action row in a sheet ("Start", "Add stops" on Google Maps'
     // route sheet) does not.
     const row = low.filter((o) => Math.abs(o.bounds![1] - y1) <= 12 && Math.abs((o.bounds![3] - o.bounds![1]) - (y2 - y1)) <= 12);
     const span = row.length ? Math.max(...row.map((o) => o.bounds![2])) - Math.min(...row.map((o) => o.bounds![0])) : 0;
-    const tabBar = row.length >= 3 && y2 >= bottom * 0.94 && span >= right * 0.75;
+    // A row that holds a trip action is that sheet's action row, not a tab bar.
+    const tabBar = row.length >= 3 && y2 >= bottom * 0.94 && span >= right * 0.75 && !row.some((o) => TRIP_START.test(said(o)) || TRIP_SHEET.test(said(o)));
     if (tabBar || /(^|\s)(tab|tabs|bottom nav|navigation bar|nav bar)(\s|$)/i.test(asWords(e.id ?? '').toLowerCase())) e.inNavigation = 'tabs';
   }
 }
@@ -330,8 +341,17 @@ export const labelParts = (e: Pick<ScreenElement, 'innerParts'>, label: string) 
   [...label.split(/[,·•|\n]/), ...(e.innerParts ?? [])].map((p) => p.replace(/^[^\p{L}]+/u, '').trim()).filter(Boolean);
 const endsSomething = (parts: string[]) => parts.some((p) => ENDS_PART.test(p) || ENDS_PHRASE.test(p));
 const clearsSomething = (label: string, id: string) => label.split(/[,·•|\n]/).some((p) => CLEAR_VERB.test(p.replace(/^[^\p{L}]+/u, '').trim())) || /\bclear\b/i.test(id);
-// Account controls (sign in, add account) touch the phone's accounts, not only app data: write paths only.
-const WRITE = /\b(sign ?in|sign ?up|log ?in|register|create account|add account|switch account|pay|send|transfer|buy|purchase|order|checkout|save|submit|confirm|post|publish|call|dial|withdraw|deposit|book|subscribe|approve|accept|decline|share|install|update|apply)\b/i;
+// Account controls (sign in, add account) touch the phone's accounts, not only app data: write paths only. Reserve and
+// book make a booking (a read-only Google Maps run tapped "Reserve a table", a card in a list).
+// A control that starts a trip or turn-by-turn guidance (a directions sheet's "Start", "Go", "Navigate"): it takes over
+// the phone (guidance, location, sound) and is never tapped read-only; never a tab either.
+const TRIP_START = /^(start|go|navigate|begin|start navigation|resume navigation|start route|start trip|start guidance|start driving|start walking)$/i;
+// A directions sheet's other actions: never tabs (they are not the app's navigation).
+const TRIP_SHEET = /^(directions|get directions|route|routes|add stops?|steps)$/i;
+// A sheet's drag handle moves the sheet; it opens nothing, and followed as a route it cost minutes of relaunches.
+const HANDLE_LABEL = /^((drag|sheet|bottom sheet|resize) )?handle$|\bdrag handle\b|\bgrabber\b/i;
+const HANDLE_ID = /\b(drag|sheet|bottom sheet) handle\b|\bgrabber\b|^handle$/i;
+const WRITE = /\b(sign ?in|sign ?up|log ?in|register|create account|add account|switch account|pay|send|transfer|buy|purchase|order|checkout|save|submit|confirm|post|publish|call|dial|withdraw|deposit|book|reserve|subscribe|approve|accept|decline|share|install|update|apply)\b/i;
 // Verbs that keep something on the phone or the account (add, pin, favorite, bookmark, follow, edit, rename, move, report,
 // invite): "Home, Add" opens an add-a-place flow and "Add to
 // Library" saves a guide. They count when a part of the label BEGINS with one ("Add to Library", "Home, Add", "Pin", "Edit list",
@@ -366,6 +386,13 @@ export function holdsForm(elements: ScreenElement[]): boolean {
 // A whole label (Get, Install, Download, Buy, a free trial), a price, or a store id (offer / purchase / buy button).
 const STORE_LABEL = /^(get|install|download|buy|buy now|purchase|redownload|update|try (it )?free|start (a |your )?(free )?trial|free trial|in-app purchases?|restore purchases?)$/i;
 const STORE_PRICE = /^([$€£¥₹]\s?\d|\d+([.,]\d+)?\s?[$€£¥₹])/;
+// An advertisement, or a link that leaves for another web site: a read-only Google Maps run queued a sponsored card
+// ("Make Your Reservations … Visit Site") and opened its "About this ad" sheet. Never tapped, write paths or not.
+// Links to another web site are worded many ways ("Website", "check us out online", "Menu link · example.house"): a
+// label that is or names a web site, or holds a domain name, leaves the app too. ("Order online" / "shop online" are
+// writes already.)
+const AD_MARK = /\b(sponsored|promoted|about this ad|why this ad|ad ?choices)\b|^ad\b/i;
+const AD_LINK = new RegExp(`${AD_MARK.source}|\\b(visit (the |our )?(site|website|web site)|websites?|web site|(check|find) us( out)? online|menu link|[a-z0-9-]+\\.(?:com|net|org|io|co|app|house|shop|store|site|online|info|biz|us|uk|de|fr|eu)(?:/\\S*)?)\\b`, 'i');
 const STORE_LINK = /^((view|open|see|show) (it )?(in|on) (the )?(app store|google play|play store)|app store|google play|play store|(get|download) (it )?(on|from) (the )?(app store|google play|play store)|rate (this app|us)( on the (app store|play store))?)$/i;
 const STORE_ID = /\b(offer|purchase|buy|install|download) ?button\b/i;
 
@@ -377,8 +404,19 @@ const STORE_ID = /\b(offer|purchase|buy|install|download) ?button\b/i;
 const ACCESSORY = /(\s+(chevron(\.(right|forward|backward|left|down|up))?|disclosure ?indicator|detail ?button|more ?info|info\.circle|arrow\.right|forward))+$/i;
 export const baseLabel = (label: string) => label.replace(/ \(\+\d+ similar rows\)$/, '').replace(ACCESSORY, '').replace(/\d+([.,]\d+)*/g, '#');
 
+// Words that only change what a screen SHOWS, not what the app holds: "Show full number" / "Hide full number", "Hide
+// balances" / "Show balances", "Expand" / "Collapse", "See more" / "See less". A label that differs from another only by
+// such a word is the same control in another display state.
+const DISPLAY_WORDS = /\b(show|shown|hide|hidden|reveal|unhide|unmask|mask|masked|expand|expanded|collapse|collapsed|more|less)\b/gi;
+/** A label with its display-state words replaced by one token, so "Show balances" and "Hide balances" compare equal. */
+export const displayLabel = (label: string) => baseLabel(label).replace(DISPLAY_WORDS, '<display>');
+/** A control whose label says it shows or hides content on the screen ("Show full number", "Collapse", "See more"). */
+export const isDisplayToggle = (label: string) => /^(show|hide|reveal|unhide|unmask|mask|expand|collapse)\b|^(see|read|view|load|show) (more|less)$/i.test(baseLabel(label).trim());
+
 /** One side of a screen comparison. liveTitle: the title is live content (titleIsLive). */
-export interface SimilarSide { title: string; fg: string | null; labels: string[]; container?: string; liveTitle?: boolean }
+export interface SimilarSide { title: string; fg: string | null; labels: string[]; container?: string; liveTitle?: boolean;
+  /** The labels of its tab bar (bottom navigation), when it has one. */
+  tabs?: string[] }
 
 /**
  * Whether a screen's title is live content rather than the screen's name: a name the screen also shows heading a longer
@@ -411,11 +449,27 @@ export function similarScreen(a: SimilarSide, b: SimilarSide): boolean {
   // The same title in the same named container is the same screen, however differently its routes were read: a screen
   // that never stops animating is read mid-change, and its routes differ from one read to the next.
   if (a.container && a.container === b.container && a.title === b.title) return true;
-  const x = new Set(a.labels.map(baseLabel));
-  const y = new Set(b.labels.map(baseLabel));
+  // A control in another display state ("Show full number" → "Hide full number") is the same control.
+  const x = new Set(a.labels.map(displayLabel));
+  const y = new Set(b.labels.map(displayLabel));
   let both = 0;
   for (const l of x) if (y.has(l)) both++;
   const jaccard = x.size + y.size - both ? both / (x.size + y.size - both) : 1;
+  // The same title, the same activity and the same tab bar, with the routes of one mostly among the other's: the same
+  // screen read with a route more or less (a card drawn late, a list row more). It was recorded twice ("Welcome, <name>"
+  // and "Welcome, <name> (Home)") when one extra route brought the overlap under the bar. Screens whose title is the app's
+  // name on every tab still differ in their own routes.
+  if (a.title === b.title && a.title !== '(untitled screen)' && a.tabs?.length && b.tabs?.length) {
+    const ta = new Set(a.tabs.map(displayLabel)), tb = new Set(b.tabs.map(displayLabel));
+    if (ta.size === tb.size && [...ta].every((t) => tb.has(t))) {
+      const ox = [...x].filter((l) => !ta.has(l)), oy = new Set([...y].filter((l) => !tb.has(l)));
+      const small = Math.min(ox.length, oy.size);
+      let shared = 0;
+      for (const l of ox) if (oy.has(l)) shared++;
+      // At least two own routes in common: one shared control (a bell on every tab page) says nothing.
+      if (small >= 2 && shared / small >= 0.8) return true;
+    }
+  }
   // A title read from the first text drawn can change between visits (UICatalog's start screen read "UICatalog", then
   // "Buttons" after a relaunch): with a sizeable, nearly identical set of routes it is still the same screen.
   // After a relaunch an iOS table can be drawn only in part, so the routes shown are a subset of the full list (14 of 23
@@ -440,6 +494,20 @@ export function similarScreen(a: SimilarSide, b: SimilarSide): boolean {
   // and had no read-only routes, and would be taken for one screen.
   if (!x.size || !y.size) return false;
   return jaccard >= 0.6;
+}
+
+/**
+ * Whether the screen shown after a relaunch is the stored start screen, judged by the accessibility ids of its routes
+ * (iOS). Ids stay when labels do not: UICatalog's start list, read while it was still being drawn after a relaunch, was
+ * titled by its first row ("Buttons") and only 6 of its 16 labels matched the stored 22, so every route behind it was
+ * reported unreachable (iOS 16.2). At least 5 of the stored routes' ids, and a third of those on the first
+ * screenful, must be on screen. Tabs do not count: a tab bar is on every tab's screen.
+ */
+export function startShownById(els: ScreenElement[], routes: Array<{ locator?: { using: string; value: string } | null; tab?: boolean; scrollPage?: number }>): boolean {
+  const ids = new Set(els.map((e) => e.id).filter((v): v is string => !!v));
+  const firstPage = routes.filter((r) => !r.tab && !r.scrollPage && r.locator && /^(accessibility id|id)$/.test(r.locator.using));
+  const shown = firstPage.filter((r) => ids.has(r.locator!.value)).length;
+  return shown >= 5 && shown * 3 >= firstPage.length;
 }
 
 /** Whether an element carries words a person reads (a label of only "▾", "." or "›" is no label). */
@@ -467,6 +535,21 @@ function namesAValue(e: ScreenElement, label: string): boolean {
   return parts.some((p) => /\p{L}{2,}/u.test(p) && !AMOUNT.test(p)) && parts.some((p) => AMOUNT.test(p));
 }
 
+// A masked account or card number: "••0954", "**** 1234", "XXXX1234".
+const MASKED_NUMBER = /(?:[•●∙·*]{2,}|\b[xX]{3,})\s?\d{2,}/;
+/** A route label that shows a value (an amount, a masked number): a card or row that opens what it shows. */
+export const looksLikeCardLabel = (label: string) => AMOUNT.test(label) || MASKED_NUMBER.test(label);
+/**
+ * A tappable card rather than one of the screen's own buttons: its label holds an amount or a masked number, or it has
+ * no words of its own and several texts inside ("Checking", "••0954", "Available $1,000.00"). A crawl follows such cards
+ * after the screen's buttons and tabs, as list rows: depth-first, the account cards of a home screen used the budget
+ * before its Transfer and Bill Pay buttons were reached.
+ */
+export function cardLike(e: ScreenElement): boolean {
+  if (e.inNavigation) return false;
+  return looksLikeCardLabel((e.text ?? e.description ?? e.innerText ?? '').trim()) || (!e.text && !e.description && (e.innerParts?.length ?? 0) >= 2);
+}
+
 /** Words of a label or id: "logoutButton" → "logout Button", "com.app:id/btn_sign_out" → "btn sign out". */
 export function asWords(text: string): string {
   // Only an id's own package prefix ("com.app:id/"), never the text before it: joined with a label, the old pattern (from
@@ -483,6 +566,10 @@ export function classifyTap(e: ScreenElement, allowWritePaths = false): { kind: 
   if (/EditText|TextField|SecureTextField|SearchField|TextView$/.test(e.type) && /Edit|Field/.test(e.type)) return { kind: 'input', reason: 'a text field: typing is never done without the user' };
   if (e.checkable) return { kind: 'action', reason: 'a switch or check box changes a setting' };
   if (!e.clickable || !e.enabled) return { kind: 'unknown', reason: 'not tappable' };
+  // A sheet's drag handle (by label or id) moves the sheet; it opens nothing.
+  if (HANDLE_LABEL.test(label) || HANDLE_ID.test(asWords(e.id ?? '').trim())) return { kind: 'unknown', reason: `"${label || (e.id ?? '').split('/').pop()}" is a sheet's drag handle: it moves the sheet and opens nothing` };
+  // A label made of punctuation only ("—", "•", "…") names nothing; what the control does cannot be read.
+  if (!label && /\S/.test(e.text ?? e.description ?? e.innerText ?? '')) return { kind: 'unknown', reason: 'a label of punctuation only: its effect cannot be known from the screen' };
   if (e.toggles) return { kind: 'action', reason: `"${label || (e.id ?? '').split('/').pop() || 'this row'}" holds a switch: tapping the row turns a setting on or off` };
   // The safety words are checked on the label AND the id, split into words: "logoutButton", "btn_delete",
   // "com.app:id/sign_out" are destructive too (ExperiBank iOS names its logout control "logoutButton", which a plain word
@@ -495,7 +582,8 @@ export function classifyTap(e: ScreenElement, allowWritePaths = false): { kind: 
   // "App Store" row (id ActionRowItemTypeApp) opens the store's notice and product page.
   // Never tapped, write paths or not.
   if (STORE_LINK.test(label)) return { kind: 'action', reason: `"${shown}" opens the app store, outside the app: not mapped` };
-  if (WRITE.test(said) || softWrite(label) || labelParts(e, label).some((p) => SOFT_WRITE.test(p)) || SOFT_WRITE_ID.test(asWords(e.id ?? ''))) {
+  if (AD_LINK.test(label)) return { kind: 'action', reason: `"${shown}" is an advertisement or a link to another web site, outside the app: not mapped` };
+  if (WRITE.test(said) || TRIP_START.test(label) || softWrite(label) || labelParts(e, label).some((p) => SOFT_WRITE.test(p)) || SOFT_WRITE_ID.test(asWords(e.id ?? ''))) {
     if (!allowWritePaths || !e.clickable || !e.enabled) return { kind: 'action', reason: `"${shown}" may change data (write paths not allowed for this session)` };
     return { kind: 'navigation', reason: `"${shown}" may lead to a write path (allowed for this session; nothing is typed or submitted with data)` };
   }
@@ -526,7 +614,9 @@ export function unsafeStoredRoute(label: string, locatorValue?: string, allowWri
   const c = classifyTap({ type: 'Button', text: label, id, clickable: true, enabled: true } as ScreenElement, allowWritePaths);
   // "action" = a write word under a read-only session, or a store link: a route an older run recorded under older rules
   // (such as "Home, Add" or "Pin") is not followed by a read-only resume.
-  return c.kind === 'destructive' || c.kind === 'action' || STORE_LINK.test(label.trim()) ? c.reason : undefined;
+  // A drag handle stored as a route by an older run opens nothing: not followed again either.
+  if (c.kind === 'unknown' && /drag handle/.test(c.reason)) return c.reason;
+  return c.kind === 'destructive' || c.kind === 'action' || STORE_LINK.test(label.trim()) || AD_LINK.test(label.trim()) ? c.reason : undefined;
 }
 
 /** Whether a STORED screen held a form (judged from what the crawl recorded and left untapped there). */
@@ -583,6 +673,7 @@ export function candidateTaps(elements: ScreenElement[], allowWritePaths = false
   // (an "Add" tile inside a favourites row, a Delete button inside a card) would tap that control: such a container is not
   // tapped either. A favourites row with no label of its own can hold "Home, Add" and "Work, Add" tiles.
   const blocked = unvisited.filter((u) => u.element.clickable && u.element.bounds && (u.kind === 'action' || u.kind === 'destructive'));
+  const adCards = unvisited.filter((u) => u.element.bounds && AD_MARK.test(u.element.text ?? u.element.description ?? u.element.innerText ?? ''));
   const kept = taps.filter((t) => {
     const b = t.element.bounds;
     if (!b) return true;
@@ -600,6 +691,15 @@ export function candidateTaps(elements: ScreenElement[], allowWritePaths = false
       const own = (t.element.text ?? t.element.description ?? t.element.innerText ?? t.element.id ?? '').trim();
       const its = (inside.element.text ?? inside.element.description ?? inside.element.innerText ?? '').trim();
       unvisited.push({ element: t.element, kind: inside.kind, reason: `"${own}" holds "${its}", which is not tapped (${inside.reason})` });
+      return false;
+    }
+    // Inside an advertisement's card (a card that says "Sponsored" / "About this ad"): its photo tiles, headline rows and
+    // Website / Menu buttons belong to the ad and lead out of the app, write paths or not (a read-only Google Maps run
+    // followed an ad's headline row and queued its "Website" button).
+    const ad = !hit ? adCards.find((u) => u.element !== t.element && area(u.element.bounds!) > area(b) && u.element.bounds![0] <= cx && cx <= u.element.bounds![2] && u.element.bounds![1] <= cy && cy <= u.element.bounds![3]) : undefined;
+    if (ad) {
+      const own = (t.element.text ?? t.element.description ?? t.element.innerText ?? t.element.id ?? '').trim();
+      unvisited.push({ element: t.element, kind: 'action', reason: `"${own}" is part of an advertisement, outside the app: not mapped` });
       return false;
     }
     if (!hit) return true;
@@ -620,7 +720,8 @@ export function candidateTaps(elements: ScreenElement[], allowWritePaths = false
 const ONWARD_RANKS: Array<[number, RegExp]> = [
   [0, /^(skip|skip for now|not now|no thanks|no, thanks|maybe later|later)$/i],
   [1, /^(forward|next|next page|[›>→]|go forward)$/i],
-  [2, /^(continue|get started|let.?s go|start exploring|start)$/i],
+  // Not a bare "Start": on a map's directions sheet it starts turn-by-turn navigation (a read-only Google Maps run tapped it).
+  [2, /^(continue|get started|let.?s go|start exploring)$/i],
 ];
 const CONSENT_LABEL = /^(i )?(agree|accept|consent|allow)\b|\bi agree\b|^accept( all)?$/i;
 const GOING_ON_IS_AGREEING = /\bby (continuing|tapping|clicking|proceeding|using (this|the) app)\b[^.]*\b(agree|accept|consent)/i;
@@ -779,14 +880,37 @@ const BACK_ID = /^((nav|navigation|bar|top|toolbar|header) )*(back|close|cancel|
  * shared, at least one of them. A menu's rows open screens with different routes (or only a Back each), so a menu is
  * still a menu. similarScreen asks more (3+ routes, the same title): detail screens of one template differ in title.
  */
+/**
+ * A route's SHAPE, without the words it shows: a collapsed list is one entry keyed by its row template, an id with its
+ * per-row part left out, an xpath with its quoted text left out. Two screens of one template show other rows and other
+ * texts (two statements list other merchants) but have the same shapes.
+ */
+function routeShape(n: { label: string; locator?: { using?: string; value: string } | null; template?: string }): string {
+  if (n.template) return `row:${n.template}`;
+  const v = n.locator?.value;
+  if (!v) return `label:${baseLabel(n.label)}`;
+  if (v.startsWith('/') || v.startsWith('(')) return `xpath:${v.replace(/'[^']*'|"[^"]*"/g, "''")}`;
+  return `id:${rowIdOf(v)}`;
+}
+
 export function sameKindOfScreen(
-  a: { foreground: string | null; container?: string; elements: number; navigation: Array<{ label: string; locator?: { value: string } | null }>; notVisited: Array<{ kind: TapClass; label?: string }> },
-  b: { foreground: string | null; container?: string; elements: number; navigation: Array<{ label: string; locator?: { value: string } | null }>; notVisited: Array<{ kind: TapClass; label?: string }> },
+  a: { foreground: string | null; container?: string; elements: number; navigation: Array<{ label: string; locator?: { using?: string; value: string } | null; template?: string }>; notVisited: Array<{ kind: TapClass; label?: string }> },
+  b: { foreground: string | null; container?: string; elements: number; navigation: Array<{ label: string; locator?: { using?: string; value: string } | null; template?: string }>; notVisited: Array<{ kind: TapClass; label?: string }> },
 ): boolean {
   if (a.foreground !== b.foreground || (a.container ?? '') !== (b.container ?? '')) return false;
-  if (Math.min(a.elements, b.elements) < Math.max(a.elements, b.elements) * 0.6) return false;
   const kinds = (x: typeof a) => [...new Set(x.notVisited.map((n) => n.kind))].sort().join(',');
   if (kinds(a) !== kinds(b)) return false;
+  // Two screens that list rows of the same template and hold the same other controls (by shape, not by text) are one kind,
+  // however many rows each shows: two statements list other transactions (other merchant names, other counts), so their
+  // labels and their element counts differ, and every statement and transaction was followed as a menu.
+  const forward = (x: typeof a) => x.navigation.filter((n) => !isBackRoute(n.label, n.locator?.value ?? undefined));
+  const templates = (x: typeof a) => [...new Set(forward(x).filter((n) => n.template).map((n) => n.template!))].sort().join('\n');
+  const ta = templates(a);
+  if (ta && ta === templates(b)) {
+    const others = (x: typeof a) => [...new Set(forward(x).filter((n) => !n.template).map(routeShape))].sort().join('\n');
+    if (others(a) === others(b)) return true;
+  }
+  if (Math.min(a.elements, b.elements) < Math.max(a.elements, b.elements) * 0.6) return false;
   const routes = (x: typeof a) => new Set(x.navigation.filter((n) => !isBackRoute(n.label, n.locator?.value ?? undefined)).map((n) => baseLabel(n.label)));
   const x = routes(a), y = routes(b);
   // Detail screens often have no route but the way back (a transaction: Back and "Questions about this transaction?"):
@@ -948,6 +1072,9 @@ export function dataChange(before: ScreenElement[], after: ScreenElement[]): str
     // A web address is where a page is, not a control's state ("m.youtube.com" became "m.youtube.com/feed/library").
     const url = (t: string) => /:\/\/|^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(t.trim());
     if (url(words(b)) || url(words(e))) continue;
+    // Show ↔ hide, expand ↔ collapse, more ↔ less: what the screen shows, not what the app holds ("Hide balances" became
+    // "Show balances", "Show full number" became "Hide full number").
+    if (displayLabel(words(b)) === displayLabel(words(e))) continue;
     const gained = [...(y.match(new RegExp(STATE_WORDS, 'gi')) ?? []).map((w) => w.toLowerCase()), ...onOff(y)].sort().join(' ');
     const lost = [...(x.match(new RegExp(STATE_WORDS, 'gi')) ?? []).map((w) => w.toLowerCase()), ...onOff(x)].sort().join(' ');
     if (gained === lost) continue;

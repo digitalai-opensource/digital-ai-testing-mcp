@@ -10,12 +10,14 @@ import { join } from 'node:path';
 import { startStubApi, connectTools, reply, accountInfo, type StubApi, type ToolClient, type StubRequest } from './helpers/offline.js';
 import { registerTestDebugTools, repairHint } from '../src/tools/test-debug-tools.js';
 import { serverGeneratedFailure, gridHandWrittenFailure, PASSWORD, USER } from './helpers/step-fixtures.js';
+import AdmZip from 'adm-zip';
 
 const NOW = Date.now();
 const iso = (minAgo: number) => new Date(NOW - minAgo * 60_000).toISOString();
 const U_FLOW = '11111111-1111-4111-8111-111111111111';
 const U_GRID = '22222222-2222-4222-8222-222222222222';
 const U_OTHER_PROJECT = '33333333-3333-4333-8333-333333333333';
+const U_NO_STEPS = '55555555-5555-4555-8555-555555555555';
 
 type Run = Record<string, unknown> & { test_id: number; uuid: string; name: string; status: string; start_time: string };
 const FLOW_NAME = 'com.example.bank - explored flows';
@@ -34,6 +36,19 @@ const RUNS: Run[] = [
   { test_id: 131, uuid: '00000000-0000-4000-8000-000000000131', name: 'Login and logout', status: 'Passed', start_time: iso(30), 'device.serialNumber': 'SER-H' },
 ];
 RUNS[4].uuid = U_FLOW;
+// An Appium Grid run that recorded no step tree, only the device log: the user name field found, never typed into and
+// still empty; the password field typed into (a run that ended UNKNOWN).
+const NO_STEPS_RUN: Run = { test_id: 140, uuid: U_NO_STEPS, name: 'Open checking', status: 'Failed', start_time: iso(45), 'device.serialNumber': 'SER-K', 'device.os': 'Android', cause: 'An element could not be located on the page using the given search parameters.' };
+const editNode = (at: string, id: string, password = false) => `2026-12-04 ${at}: I/QueryController(1):Matched selector: UiSelector[CLASS=android.widget.EditText, INSTANCE=0] <<==>> [AccessibilityNodeInfo@1; className: android.widget.EditText; text: ; error: null; viewIdResName: ${id}; uniqueId: null; password: ${password}; scrollable: false]`;
+const DEVICE_LOG_ZIP = (() => {
+  const z = new AdmZip();
+  z.addFile('ANDROID_phone_2026-12-04.log', Buffer.from([editNode('02:13:28.790', 'login.username'), editNode('02:13:28.799', 'login.password', true), editNode('02:13:31.134', 'login.password', true), `2026-12-04 02:13:31.140: D/UiObject(1):Setting text to '${PASSWORD}'.`].join('\n')));
+  z.addFile('video.mp4', Buffer.from('x'));
+  return z.toBuffer();
+})();
+
+/** The no-step run's tree: none, or (one test) the Appium Grid's command list. */
+let noStepsTree: () => unknown = () => [];
 
 /** The reporter's list, as far as these calls use it: =, >=, <, contains; sort by start_time or test_id; limit/page. */
 let refuseSort = false;
@@ -91,6 +106,9 @@ beforeAll(async () => {
     if (req.path === `/reporter/api/reports/${U_FLOW}/testdata/steps`) return serverGeneratedFailure();
     if (req.path === `/reporter/api/reports/${U_GRID}`) return report(RUNS[5], { 'test.framework': 'Appium Grid', explorationRun: undefined });
     if (req.path === `/reporter/api/reports/${U_GRID}/testdata/steps`) return gridHandWrittenFailure();
+    if (req.path === `/reporter/api/reports/${U_NO_STEPS}/testdata/steps`) return noStepsTree();
+    if (req.path === `/reporter/api/reports/${U_NO_STEPS}/attachments`) return reply(200, [DEVICE_LOG_ZIP]);
+    if (req.path === `/reporter/api/reports/${U_NO_STEPS}`) return report(NO_STEPS_RUN, { 'test.framework': 'Appium Grid' });
     if (req.path === `/reporter/api/reports/${U_OTHER_PROJECT}`) return reply(403, { detail: 'You have no permission to access the desired project.', status: 403, title: 'Forbidden' });
     const known = RUNS.find((r) => req.path === `/reporter/api/reports/${r.uuid}`);
     if (known) return report(known);
@@ -176,6 +194,31 @@ describe('debug_test_failure', () => {
     const two = await tools.call('debug_test_failure', { uuid: U_FLOW, testName: 'x' });
     assert.equal(two.res.isError, true);
     assert.match(two.text, /exactly one of uuid, reportUrl, testName or failuresOf/);
+  });
+});
+
+describe('debug_test_failure on a run with no step tree', () => {
+  it('reads the device log for the text fields the test typed into, and never quotes what was typed', async () => {
+    const j = await tools.callJson('debug_test_failure', { uuid: U_NO_STEPS });
+    const v = j.verdict as { verdict: string; evidence: string[] };
+    assert.equal(v.verdict, 'unknown');
+    assert.ok(v.evidence.some((e) => /typed into login\.password, never into login\.username \(still empty at its last read at 02:13:28\)/.test(e)), JSON.stringify(v.evidence));
+    assert.ok(!JSON.stringify(j).includes(PASSWORD), 'the typed value never appears');
+  });
+  it('an Appium Grid step tree (commands, no typing detail) is read the same way', async () => {
+    noStepsTree = gridHandWrittenFailure;
+    try {
+      const j = await tools.callJson('debug_test_failure', { uuid: U_NO_STEPS });
+      const v = j.verdict as { verdict: string; evidence: string[] };
+      assert.equal((j.steps as { format: string }).format, 'grid');
+      assert.equal(v.verdict, 'unknown');
+      assert.ok(v.evidence.some((e) => /never into login\.username/.test(e)), JSON.stringify(v.evidence));
+    } finally { noStepsTree = () => []; }
+  });
+  it('a run WITH a step tree is not read for its device log (the log comes inside the ZIP, with the video)', async () => {
+    api.requests.length = 0;
+    await tools.callJson('debug_test_failure', { uuid: U_FLOW });
+    assert.ok(!api.requests.some((r) => r.path.endsWith('/attachments')));
   });
 });
 

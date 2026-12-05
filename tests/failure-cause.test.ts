@@ -52,6 +52,9 @@ describe('failure causes', () => {
     assert.notEqual(causeGroupKey('Connect to http://10.0.0.7:80 failed'), causeGroupKey('Connect to http://10.0.0.8:80 failed'), 'another host is another cause');
     assert.equal(causeGroupKey('Run 20261125211403 failed at 21:14:03'), causeGroupKey('Run 20261124090000 failed at 09:00:00'));
     assert.notEqual(causeGroupKey('Element not found: pay_button'), causeGroupKey('Element not found: login_button'));
+    // The same build refused on Android 12 and 14: one cause (the build's own floor is kept).
+    assert.equal(causeGroupKey('INSTALL_FAILED_OLDER_SDK: Requires newer sdk version #35 (current version is #31)'), causeGroupKey('INSTALL_FAILED_OLDER_SDK: Requires newer sdk version #35 (current version is #34)'));
+    assert.notEqual(causeGroupKey('Requires newer sdk version #35 (current version is #31)'), causeGroupKey('Requires newer sdk version #34 (current version is #31)'));
     assert.equal(causeGroupKey(null), '(no cause recorded)');
     assert.equal(causeGroupKey('\u001b[31mTest timeout\u001b[39m'), causeGroupKey('Test timeout'));
   });

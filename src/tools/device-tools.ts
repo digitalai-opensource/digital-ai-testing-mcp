@@ -851,6 +851,8 @@ export function registerDeviceTools(server: McpServer): void {
             found: true,
             device: {
               id: d.id,
+              // The serial (UDID): a crawl or session pins this phone with "@serialnumber='<serialNumber>'" (not its id).
+              serialNumber: d.udid,
               name: d.deviceName,
               osType: d.deviceOs,
               osVersion: d.osVersion,
@@ -876,6 +878,7 @@ export function registerDeviceTools(server: McpServer): void {
           const humanText = [
             `✅ Available device found:`,
             `  Name:         ${d.deviceName} (ID: ${d.id})`,
+            `  Serial:       ${d.udid} (pin it with deviceQuery "@serialnumber='${d.udid}'")`,
             `  OS:           ${d.deviceOs} ${d.osVersion}`,
             `  Model:        ${d.model}${d.modelName ? ` (${d.modelName})` : ''}`,
             `  Manufacturer: ${d.manufacturer}`,

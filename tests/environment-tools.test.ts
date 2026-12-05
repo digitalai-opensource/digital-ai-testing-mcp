@@ -68,6 +68,15 @@ describe('switch_environment by project name', () => {
     assert.match(none.text, /not found.*project Mobile-Grid-Test/);
   });
 
+  it('a project the ACTIVE profile already works on answers "Already on", without asking which profile', async () => {
+    setAccessLevelOverrideForTests(null);
+    await tools.call('switch_environment', { profileName: 'user' });
+    const r = await tools.call('switch_environment', { profileName: 'Mobile QA' });
+    assert.match(r.text, /Already on "user".*Nothing changed/);
+    assert.doesNotMatch(r.text, /Several profiles/);
+    await tools.call('switch_environment', { profileName: 'griduser' });
+  });
+
   it('a project whose own name holds "project" is found by its name, by the name without the word, and with filler words', async () => {
     setAccessLevelOverrideForTests(null);
     for (const asked of ['Demo Project', 'demo', 'the Demo Project profile', 'my demo project']) {

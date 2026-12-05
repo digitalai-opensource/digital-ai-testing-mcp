@@ -48,8 +48,12 @@ export function viewMain(App: any, doc: any, version: string): void {
     const meta = result?._meta?.['digital-ai-testing/report'];
     if (meta?.fileName) return meta;
     const text = (result?.content ?? []).filter((c: any) => c?.type === 'text').map((c: any) => c.text).join('\n');
-    const found = /Report (?:ready|saved)[^\n]*?([A-Za-z0-9._-]+\.html)/.exec(text);
-    return found ? { fileName: found[1] } : null;
+    // A result can reach the view without its _meta (seen behind a remote bridge): read the name from the text. The
+    // name is everything after the last path separator, spaces included ("Usage Summary 180 days.html").
+    const found = /Report (?:ready|saved)[^\n]*?([^\\/\n:"'`*?<>|]+\.html)/.exec(text);
+    if (!found) return null;
+    const saved = /Report saved[^\n:]*: ([^\n]+?\.html) \(/.exec(text);
+    return { fileName: found[1].trim(), ...(saved ? { savedTo: saved[1] } : {}) };
   };
 
   const render = (fileName: string, html: string) => {
@@ -85,7 +89,8 @@ export function viewMain(App: any, doc: any, version: string): void {
     try {
       const result = await app.callServerTool({ name: 'create_report', arguments: { fileName, attach: true } });
       const html = (result?.content ?? []).find((c: any) => c?.type === 'resource')?.resource?.text;
-      if (!html) throw new Error(String((result?.content ?? []).find((c: any) => c?.type === 'text')?.text ?? 'the server sent no report').slice(0, 300));
+      // The feedback-reporting reminder is put first in a result; show the error itself.
+      if (!html) throw new Error(String((result?.content ?? []).find((c: any) => c?.type === 'text' && !/^\s*\[feedback reporting\]/i.test(String(c.text)))?.text ?? 'the server sent no report').slice(0, 300));
       render(fileName, html);
     } catch (e: any) {
       say(`The report could not be shown here (${e?.message ?? e}).${savedTo ? ` It is saved at ${savedTo}.` : ''}`);

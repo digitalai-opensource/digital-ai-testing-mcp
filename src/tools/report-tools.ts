@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { getDeploymentMode } from '../utils/deployment-mode.js';
 import { configuredReportFolder } from '../utils/report-folder.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { renderReport, type ReportSpec } from '../utils/report-render.js';
+import { renderReport, type ReportSpec, type Section } from '../utils/report-render.js';
 import { validateOutputPath } from '../utils/path-guard.js';
 import { REPORT_META_KEY, REPORT_VIEW_URI, VIEW_MIME_TYPE, clientDeclaresUi, noteViewRead, reportViewHtml, viewActive } from '../utils/report-view.js';
 import { buildTestSummary, buildFailureAnalysis, buildDeviceHealth, buildUsageSummary, buildUsageOverview, buildTestInventory, buildTestBreakdown, buildTestTrend, trendPeriods, trendBy, addCounts, emptyCounts, type BreakdownRow, buildTestReliability, buildReleaseReadiness, buildDeviceCoverage, buildDeviceUtilization, buildLicenseUsage, reportKey, reportKeyLabel, addDays, dayStart, isoDate, type RecipeResult, type ReservationRow } from '../utils/report-recipes.js';
@@ -599,8 +599,13 @@ function scoped(r: RecipeResult, where?: Record<string, string>, exactCase = fal
   // With exactCase only the one written does, while the report still shows spellings merged: say so, or a scoped
   // report reads as all runs of that value.
   const how = exactCase ? ' Only the exact spelling is counted: runs stored in another spelling (upper or lower case) are left out.' : '';
-  return { highlights: [`Scope: only runs where ${text}.${how}`, ...r.highlights],
-    spec: { ...r.spec, meta: [...(r.spec.meta ?? []), { label: 'Only runs where', value: text }],
+  const scopeLine = `Scope: only runs where ${text}.${how}`;
+  // The report itself opens with it too, not only the answer: a saved file read later must not pass for all runs.
+  const scopeSection: Section = { title: 'Scope', blocks: [{ type: 'callout', tone: 'note', title: `Only runs where ${text}`, text: scopeLine }] };
+  const tabs = r.spec.tabs?.length ? r.spec.tabs.map((t, n) => (n === 0 ? { ...t, sections: [scopeSection, ...t.sections] } : t)) : r.spec.tabs;
+  const sections = r.spec.tabs?.length ? r.spec.sections : [scopeSection, ...(r.spec.sections ?? [])];
+  return { highlights: [scopeLine, ...r.highlights],
+    spec: { ...r.spec, ...(tabs ? { tabs } : {}), ...(sections ? { sections } : {}), meta: [...(r.spec.meta ?? []), { label: 'Only runs where', value: text }],
       source: `${r.spec.source ?? ''} Only runs where ${text} are counted; ${exactCase ? 'the value is matched exactly as the platform stores it.' : 'the value is matched whatever its letter case.'}${web}`.trim() } };
 }
 

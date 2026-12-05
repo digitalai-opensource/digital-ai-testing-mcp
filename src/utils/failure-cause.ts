@@ -60,6 +60,8 @@ export function causeGroupKey(cause: string | null | undefined): string {
     .replace(/\s*\((Session|Driver) info:[^)]*\)?.*$/i, '')
     // A port after a host or address (a connection refused to 172.18.2.36:<port>), and dotted build numbers (158.0.8127.42).
     .replace(/\b((?:\d{1,3}\.){3}\d{1,3}|localhost|[\w-]+(?:\.[\w-]+)+):\d{2,5}\b/g, '$1:…')
+    // The device's SDK level in an install refusal: the same build refused on Android 12, 13 and 14 is one cause.
+    .replace(/(current version is #)\d+/gi, '$1…')
     .replace(/\b\d+(?:\.\d+){2,}\b/g, (v) => (v.split('.').some((p) => Number(p) > 255) || v.split('.').length >= 5 ? '…' : v))
     .replace(/CLOUD-SID:[\w:.-]+/gi, 'CLOUD-SID:…')
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '…')
@@ -70,9 +72,23 @@ export function causeGroupKey(cause: string | null | undefined): string {
     .slice(0, 300);
 }
 
+/**
+ * Run-specific ids in a quoted cause, named for what they are: a cloud session id, a UUID, a device serial. The cause
+ * groups already ignore them (causeGroupKey); quoted raw, one run's ids stood for every failure of the group. Ordinary
+ * words, short numbers (HTTP codes, ports) and dotted versions are left as they are.
+ */
+export function maskCauseIds(text: string): string {
+  return text
+    .replace(/CLOUD-SID:[\w:.-]+/gi, '<session>')
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<id>')
+    .replace(/\b((?:device(?:Id|UDID|_?serial(?:Number)?)?|udid|serial(?:Number)?)\s*=\s*)(?!<)[\w.:-]+/gi, '$1<device>')
+    // A serial written on its own: 8 or more capitals AND digits (LAB01SER9X); words and plain numbers stay.
+    .replace(/\b(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{8,}\b/g, '<device>');
+}
+
 /** A cause short enough for a table cell or a sentence: the informative part, cut at a word boundary at the END. */
 export function causeQuote(cause: string, max = 120): string {
-  const inner = causeText(cause) || cause.replace(/\s+/g, ' ').trim();
+  const inner = maskCauseIds(causeText(cause) || cause.replace(/\s+/g, ' ').trim());
   if (inner.length <= max) return inner;
   const cut = inner.slice(0, max);
   const at = cut.lastIndexOf(' ');

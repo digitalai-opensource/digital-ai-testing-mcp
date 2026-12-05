@@ -1352,6 +1352,11 @@ ${text}` : text);
         if (infoOnly) {
           const info = await getTestVideoInfo(ref);
           const mb = info.totalBytes != null ? `${(info.totalBytes / (1024 * 1024)).toFixed(1)} MB` : 'unknown size';
+          // A report with no recording answers with the web app's HTML page (about 11 KB), not a video.
+          if (info.contentType && !/^video\/|octet-stream/i.test(info.contentType)) {
+            const notVideo = `This report has no video: the platform answered with ${info.contentType} (${info.totalBytes ?? '?'} bytes), not a recording. The test may have run without video, or the recording was removed.`;
+            return respond(outputFormat, { ...info, isVideo: false, note: notVideo }, `⚠ ${notVideo}${idNote}`);
+          }
           return respond(outputFormat, { ...info, rangeRequests: true }, `🎬 Video: ${mb} (${info.totalBytes ?? '?'} bytes, ${info.contentType ?? 'unknown type'}). Byte ranges are supported.${idNote}`);
         }
         if (!localPath) return fail('localPath is required unless infoOnly is true.');

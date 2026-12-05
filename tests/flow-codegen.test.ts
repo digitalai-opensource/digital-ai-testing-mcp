@@ -17,7 +17,9 @@ vi.mock('../src/api/users.js', () => ({
   getMyAccountInfo: async () => ({ username: 'h', firstName: 'H', lastName: 'H', role: 'Admin', project: { id: 1, name: 'Default', isAppiumOss: account.isAppiumOss, created: 0, notes: null } }),
 }));
 
-import { renderFlowTests, dataEnv, type CodegenFlow, type CodegenLanguage } from '../src/utils/flow-codegen.js';
+import { renderFlowTests, dataEnv, envVarsFor, optionalEnvVarsFor, optionHintsFor, type CodegenFlow, type CodegenLanguage } from '../src/utils/flow-codegen.js';
+import { envExampleFor } from '../src/utils/credential-env.js';
+import { proposeFlows, codegenInput } from '../src/utils/exploration-flows.js';
 import { registerBoilerplateTools, detectFabricationIssues } from '../src/tools/boilerplate-tools.js';
 import { resetClient } from '../src/api/client.js';
 
@@ -299,6 +301,8 @@ describe('get_test_boilerplate with mapId', () => {
     const env = j.files.find((f: { filename: string }) => f.filename === '.env.example').content as string;
     for (const v of ['DIGITAL_AI_ACCESS_KEY=', 'APP_TEST_USER=', 'APP_TEST_PASSWORD=', 'TEST_DATA_AMOUNT=']) assert.match(env, new RegExp(`^${v}$`, 'm'), `${v} listed, empty`);
     assert.match(j.exploration.next, /already set in your shell[\s\S]*never choose test data/);
+    // The server's saved key is not the test run's: two agents stopped with the variable unset and nothing to tell the user.
+    assert.match(j.exploration.next, /server's own key \(its saved profile, kept in the OS keychain\) is NOT passed to tests run in a terminal[\s\S]*Digital\.ai Testing web portal/);
     // The map is not sent back by default (it made the answer 63 KB, over a client's tool-result limit).
     assert.equal(j.files.some((f: { filename: string }) => f.filename.startsWith('exploration/')), false);
     assert.match(j.exploration.map, /includeMap: true/);
@@ -393,6 +397,74 @@ describe('a locator that holds a line break (a two-line label, an iOS name read 
       assert.match(out, /Offers\\nfor you/);
     });
   }
+});
+
+describe('a drop-down value that matches no option names the field, the value and the options', () => {
+  const withOptions = (options?: string[]): CodegenFlow[] => [{
+    id: 'submit-bill-pay', title: 'Fill and submit Bill Pay', kind: 'form', screen: 'Bill Pay', steps: [],
+    fields: [{ label: 'Amount', locator: id('com.acme.bank:id/amount') }],
+    choices: [{ label: 'Payee', locator: id('com.acme.bank:id/payee'), ...(options ? { options } : {}) }],
+    action: { label: 'Pay', locator: id('com.acme.bank:id/pay') },
+  }];
+  const files: Array<[CodegenLanguage, string, boolean]> = [
+    ['java-junit5', 'Android-Native/Java JUnit5/AndroidNative-oss.java', false],
+    ['java-junit5', 'Android-Native/Java JUnit5/AndroidNative.java', true],
+    ['python', 'Android-Native/Python/AndroidNative-oss.py', false],
+    ['python', 'Android-Native/Python/AndroidNative.py', true],
+    ['nodejs', 'Android-Native/NodeJS (WebDriver)/AndroidNative.js', false],
+    ['robot', 'Android-Native/Robot Framework/AndroidNative-oss.robot', false],
+  ];
+  for (const [lang, file, grid] of files) {
+    it(`${lang}${grid ? ' (Grid)' : ''}`, () => {
+      const raw = readFileSync(join(B, file), 'utf8').replace(/\r\n/g, '\n');
+      const out = renderFlowTests(raw, { language: lang, flows: withOptions(['Alpha Power', 'Beta Water', 'Café Gas']), login, grid })!;
+      assert.match(out, /Payee: no option starts with /, `${lang}: the failure names the field`);
+      assert.match(out, /the exploration saw: Alpha Power, Beta Water, Caf(\\u00e9|é) Gas/, `${lang}: the failure names the options`);
+      assert.match(out, /Set TEST_DATA_PAYEE to the start of one of them/);
+      if (lang === 'robot') {
+        assert.match(out, /\$\{picked\}= {4}Run Keyword And Return Status {4}Wait Until Element Is Visible {4}xpath=[^\n]*TEST_DATA_PAYEE[^\n]* {4}20s\n {8}IF {4}not \$\{picked\} {4}Fail {4}Payee: no option starts with "%\{TEST_DATA_PAYEE\}"/);
+      } else {
+        // The value comes from the environment at run time, between the two literal parts.
+        assert.match(out, lang === 'python' ? /except TimeoutException:\n\s+raise AssertionError\("Payee[^\n]*" \+ os\.environ\["TEST_DATA_PAYEE"\] \+ "[^\n]*"\) from None/
+          : lang === 'nodejs' ? /throw new Error\('Payee[^\n]*' \+ process\.env\['TEST_DATA_PAYEE'\] \+ '[^\n]*', \{ cause: e \}\)/
+            : /catch \(org\.openqa\.selenium\.TimeoutException e\) \{\n\s+throw new AssertionError\("Payee[^\n]*" \+ System\.getenv\("TEST_DATA_PAYEE"\) \+ "[^\n]*", e\);/);
+        assert.doesNotMatch(out, /é/, `${lang}: generated code stays ASCII (Grid Maven compiles with the platform encoding)`);
+      }
+      if (lang === 'python') assert.match(out, /^from selenium\.common\.exceptions import .*TimeoutException/m, 'the exception it catches is imported');
+      const none = renderFlowTests(raw, { language: lang, flows: withOptions(), login, grid })!;
+      assert.match(none, /Payee: no option starts with /, `${lang}: still named without options`);
+      assert.doesNotMatch(none, /the exploration saw/);
+    });
+  }
+
+  it('long option lists are clipped', () => {
+    const raw = readFileSync(join(B, 'Android-Native/Python/AndroidNative-oss.py'), 'utf8').replace(/\r\n/g, '\n');
+    const out = renderFlowTests(raw, { language: 'python', flows: withOptions(Array.from({ length: 14 }, (_, i) => `Payee ${i + 1}`)), login })!;
+    assert.match(out, /Payee 10, \.\.\./);
+    assert.doesNotMatch(out, /Payee 11/);
+  });
+
+  it('.env.example lists the options next to the drop-down variable', () => {
+    const f = withOptions(['Alpha Power', 'Beta Water']);
+    const env = envExampleFor(envVarsFor(f), optionalEnvVarsFor(f), optionHintsFor(f)).content;
+    assert.match(env, /^# TEST_DATA_PAYEE= {3}\(options seen: Alpha Power \| Beta Water\)$/m);
+    assert.match(envExampleFor(envVarsFor(withOptions()), optionalEnvVarsFor(withOptions()), optionHintsFor(withOptions())).content, /^# TEST_DATA_PAYEE=$/m);
+  });
+
+  it('the options read by the exploration reach the generated flow', () => {
+    const m = {
+      app: { id: 'com.acme.bank', platform: 'android' }, screens: [
+        { title: 'Home', path: [], assertable: [], navigation: [{ label: 'Bill Pay', locator: id('com.acme.bank:id/billpay') }], notVisited: [] },
+        { title: 'Bill Pay', path: [{ label: 'Bill Pay', locator: id('com.acme.bank:id/billpay') }], assertable: [], navigation: [], notVisited: [
+          { label: 'Select payee', field: 'Payee', kind: 'choice', locator: id('com.acme.bank:id/payee'), options: ['Alpha Power', 'Beta Water'] },
+          { label: 'Pay', kind: 'action', locator: id('com.acme.bank:id/pay') },
+        ] },
+      ],
+    } as unknown as Parameters<typeof proposeFlows>[0];
+    const proposed = proposeFlows(m).find((f) => f.kind === 'form')!;
+    const { flows: out } = codegenInput(m, [proposed.id]);
+    assert.deepEqual(out[0].choices?.[0].options, ['Alpha Power', 'Beta Water']);
+  });
 });
 
 describe('a form taller than the screen: fields, drop-downs and the submit below the fold', () => {

@@ -648,10 +648,11 @@ describe('test breakdown and trend (counts from the platform, never cut short)',
     const r = buildTestBreakdown({ rows, keys: ['device.os'], from: T0 - 29 * DAY, to: T0, days: 30, projectName: 'Demo', passRateGoal: 85 });
     assert.equal(r.spec.title, 'Test Results by Platform');
     assert.match(r.highlights[0], /^1,506 runs in 3 platform groups, last 30 days; pass rate 80\.1%\./);
-    assert.match(r.highlights[2], /^Lowest pass rate: iOS at 60\.0% over 500 verdicts; highest: Android at 90\.0%\./);
+    assert.match(r.highlights[2], /^Lowest pass rate: iOS at 60\.0% over 500 verdicts; highest: Android at 90\.0% over 1,000 verdicts\./);
     const table = section(r.spec, /Every Platform Group/).blocks[0] as Extract<Section['blocks'][number], { type: 'table' }>;
     assert.deepEqual(table.rows.map((x) => [x.group, x.runs, x.passed, x.failed, x.other, x.rate]), [['Android', 1000, 900, 100, 0, '90.0%'], ['iOS', 500, 300, 200, 0, '60.0%'], ['Web or no device', 6, 5, 0, 1, '100.0%']]);
     const means = String(section(r.spec, /Results by Platform/).whatItMeans);
+    assert.match(means, /Pass rate runs from 60\.0% \(iOS, 500 verdicts\) to 90\.0% \(Android, 1,000 verdicts\)\./);
     assert.match(means, /1 group with fewer than 20 verdicts is listed but not ranked/);
     assert.match(means, /1 of 2 ranked groups meet the 85% goal/);
     assert.match(String(r.spec.source), /counts by platform and status for project Demo, .* \(nothing is sampled or cut off\)/);
@@ -879,7 +880,7 @@ describe('device coverage and device utilization', () => {
       ['Android 15', 1, 0, 0, ''], ['Android 14', 2, 1, 100, '90.0%'], ['Android 13', 0, 0, 5, '100.0%'], ['iOS 18', 1, 0, 0, ''], ['iOS 17', 1, 1, 50, '80.0%']]);
     const means = String(versions.whatItMeans);
     assert.match(means, /2 OS versions that the pool has were not tested: Android 15, iOS 18\. That includes the newest Android 15 and iOS 18 in the pool/);
-    assert.match(means, /Pass rate runs from 80\.0% on iOS 17 \(50 verdicts\) to 90\.0% on Android 14\./);
+    assert.match(means, /Pass rate runs from 80\.0% on iOS 17 \(50 verdicts\) to 90\.0% on Android 14 \(100 verdicts\)\./);
     assert.match(means, /1 version ran on one device only although the pool has more \(Android 14\)\./);
     assert.deepEqual((section(r.spec, /Device Models/).blocks[0] as Table).rows.map((x) => [x.model, x.pool, x.tested, x.runs]), [['Pixel 8', 2, 1, 100], ['iPhone 15', 1, 1, 50], ['Galaxy S25', 1, 0, 0], ['iPhone 16', 1, 0, 0]]);
     assert.deepEqual((section(r.spec, /Devices with No Run/).blocks[0] as Table).rows.map((x) => [x.device, x.status]), [['A2', 'Available'], ['I2', 'Available'], ['A3', 'Offline']], 'online devices first');
@@ -1305,6 +1306,10 @@ describe('release readiness (a period or one build against stated checks)', () =
       assert.deepEqual(before.filter.map((f) => f.property), ['test_id', 'test_id'], 'the period before is the tests\' earlier runs, whatever the build');
       const html = String((r.res.content as unknown as Array<{ type: string; resource?: { text: string } }>).find((x) => x.type === 'resource')?.resource?.text);
       assert.match(html, /Only runs where platform = iOS and build = 412 are counted; the value is matched whatever its letter case\./);
+      // The saved report opens with the scope too, not only the answer.
+      const scopeAt = html.indexOf('Scope: only runs where platform = iOS and build = 412.');
+      assert.ok(scopeAt > 0, 'the report itself states the scope');
+      assert.ok(scopeAt < html.indexOf('>Verdict<'), 'before the first section of the report');
       // exactCase: the filter goes out as written, with no extra grouping, and the report says how it matched.
       api.requests.length = 0;
       const exact = await tools.call('create_release_readiness_report', { where: { platform: 'iOS' }, exactCase: true });
