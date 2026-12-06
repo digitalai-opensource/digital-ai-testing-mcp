@@ -7,7 +7,7 @@ import { fileURLToPath } from 'url';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { getMyAccountInfo } from '../api/users.js';
 import { getApplicationInfo, getApplications } from '../api/applications.js';
-import { getAccessInfo } from '../api/access-level.js';
+import { missingBuildText, BUILD_NOT_FOUND_RE } from '../utils/missing-build.js';
 import type { Application } from '../types/digital-ai.js';
 import { getActiveUrl } from '../api/client.js';
 import { listActiveSessions, AUTOMOTIVE_RESOLUTIONS, type AutomotiveResolution } from '../api/webdriver.js';
@@ -21,7 +21,7 @@ import { explorationDir } from '../utils/data-dir.js';
 import { repairGuardIssues } from '../utils/repair-guard.js';
 import type { Manifest } from '../api/app-crawl.js';
 import { codegenInput } from '../utils/exploration-flows.js';
-import { renderFlowTests, envVarsFor, optionalEnvVarsFor, expectEnvVarsFor, LOGIN_PASSWORD_ENV, type CodegenFlow, type CodegenLogin, type CodegenLanguage } from '../utils/flow-codegen.js';
+import { renderFlowTests, envVarsFor, optionalEnvVarsFor, optionHintsFor, expectEnvVarsFor, LOGIN_PASSWORD_ENV, type CodegenFlow, type CodegenLogin, type CodegenLanguage } from '../utils/flow-codegen.js';
 import { decideFramework, existingFrameworkFits, MOBILE_LANGUAGES, WEB_LANGUAGES } from '../utils/framework-choice.js';
 import { isLocalClient } from './report-tools.js';
 import { projectNoteFor } from './application-tools.js';
@@ -29,6 +29,8 @@ import {
   ACCESS_KEY_ENV,
   JAVA_KEY_EXPR,
   PYTHON_KEY_EXPR,
+  PYTHON_KEY_GUARD,
+  addPythonKeyGuard,
   JS_KEY_EXPR,
   JS_KEY_GUARD,
   ROBOT_KEY_EXPR,
@@ -38,6 +40,7 @@ import {
   envExampleFor,
   CREDENTIAL_SETUP,
   CREDENTIAL_SETUP_TEXT,
+  KEY_NOT_PASSED_NOTE,
 } from '../utils/credential-env.js';
 import {
   AGENT_PROJECT_PATH,
@@ -396,8 +399,10 @@ export function bareAndroidIdIssue(content: string, iosScript: boolean): ScriptI
     /["'`]id=([^"'`\s]+)["'`]/g,                                             // WebdriverIO $('id=x')
     /(?:^|\s{2,}|\t)id[=:]([^\s"'`]+)/gm,                                    // Robot id=x / id:x
   ];
-  for (const re of patterns) for (const m of content.matchAll(re)) values.push(m[1]);
-  const appSet = [...new Set(values)].filter((v) => !v.includes(':id/') && !/[<>${}]/.test(v) && /[^A-Za-z0-9_]/.test(v));
+  // Comment lines are not locators: a demo file's comment ('resource-id ("id=…")') once raised this warning.
+  const code = content.split(/\r?\n/).filter((l) => !/^\s*(?:\/\/|#|\*|\/\*)/.test(l)).join('\n');
+  for (const re of patterns) for (const m of code.matchAll(re)) values.push(m[1]);
+  const appSet = [...new Set(values)].filter((v) => !v.includes(':id/') && !/[<>${}]/.test(v) && /[A-Za-z]/.test(v) && /[^A-Za-z0-9_]/.test(v));
   if (!appSet.length) return undefined;
   const v = appSet[0];
   return {
@@ -1082,7 +1087,7 @@ function substitute(
     .replaceAll(`%{${ACCESS_KEY_ENV}=[Enter Your Access key here]}`, ROBOT_KEY_EXPR)
     .replaceAll('"[Enter Your Access key here]"', language === 'python' ? PYTHON_KEY_EXPR : JAVA_KEY_EXPR)
     .replaceAll("'[Enter Your Access key here]'", JS_KEY_EXPR);
-  if (hadKeyPlaceholder && language === 'python') result = ensurePythonImportOs(result);
+  if (hadKeyPlaceholder && language === 'python') result = addPythonKeyGuard(ensurePythonImportOs(result));
   if (hadKeyPlaceholder && language === 'nodejs') result = addJsKeyGuard(result);
   result = result
     .replaceAll('[Enter Instance here]', vars.instanceUrl)
@@ -1325,24 +1330,8 @@ function setupNote(language: Language, isAppiumOss: boolean, projectType?: Proje
   }
 }
 
-/** The platform's answer for a repository id the key cannot read: a deleted build and another project's build look alike. */
-const BUILD_NOT_FOUND_RE = /does not exist|not found|\b40[34]\b/i;
-
-/**
- * Why a repository build cannot be read. For a project-level key the platform answers the same "does not exist" (403) for
- * a deleted build and for one assigned to another project, so the two are told apart only for a Cloud Admin key, which
- * sees every project's builds.
- */
-export async function missingBuildText(repoId: number, message: string, subject: 'application' | 'explored build'): Promise<string> {
-  const what = subject === 'application' ? `Application ${repoId}` : `The explored build (repository id ${repoId})`;
-  if (!BUILD_NOT_FOUND_RE.test(message)) return `${what} could not be read: ${message}. Check the connection, then verify the app with list_applications.`;
-  const level = await getAccessInfo().then((a) => a.level).catch(() => 'unknown' as const);
-  if (level === 'cloud-admin') {
-    return `${what} is not in the repository (deleted, or the id is wrong): a Cloud Admin key sees every project's builds. list_applications shows the builds there; upload the build again if it is needed.`;
-  }
-  return `${what} was not found in this project (it may be deleted or assigned to another project): list_applications shows this project's builds. ` +
-    'If it is in another project, ASK THE USER whether to assign it to this one (assign_app_to_project) or upload it here. Never switch_environment on your own.';
-}
+// Why a repository build cannot be read: one wording for every tool (src/utils/missing-build.ts).
+export { missingBuildText };
 
 /**
  * The builds of an app (by package / bundle id) in the active project, and the names of other projects that hold one.
@@ -1810,7 +1799,7 @@ export function registerBoilerplateTools(server: McpServer): void {
         if (m.app.repositoryId) {
           const repoId = m.app.repositoryId;
           buildNote = await Promise.race([
-            getApplicationInfo(repoId).then((a) => projectNoteFor(a)).catch(async (e: Error) => (BUILD_NOT_FOUND_RE.test(e.message) ? `${await missingBuildText(repoId, e.message, 'explored build')} Until then the tests cannot install it.` : undefined)),
+            getApplicationInfo(repoId).then((a) => projectNoteFor(a)).catch(async (e: Error) => (BUILD_NOT_FOUND_RE.test(e.message) ? `${await missingBuildText(repoId, e.message, 'explored build', { platform: m.app.platform === 'ios' ? 'ios' : 'android', id: m.app.appId })} Until then the tests cannot install it.` : undefined)),
             new Promise<undefined>((r) => setTimeout(() => r(undefined), 8_000).unref?.()),
           ]);
         }
@@ -2227,7 +2216,7 @@ Nothing was generated; no other app is used in its place.`,
               : explorationFile
                 ? `Read from ${explorationFile}; not sent back.`
                 : `Not included. If the project has no exploration/${mapId}.json yet, call again with includeMap: true to keep it with the tests (another machine can regenerate or compare from it).`,
-            next: (getDeploymentMode() === 'local' ? 'Save the files, then validate_test_script paths: [the saved test file(s)] (the server reads them; do not send their content). ' : '') + 'First check which variables are already set in your shell (names only, never print values): DIGITAL_AI_ACCESS_KEY (the key of the project the tests report into) and the testData variables; ask the user only for the missing ones, and never choose test data (amounts, payees) or result texts yourself or write them into a file. The USER sets the login variables in their own terminal: never read a saved test login (setup app-login) out of the keychain, the credential store or any file to set them, and never ask for the password in the chat. Then run the tests, then call app_map_flows with this jobId: it lists the runs (found by the report key) and their results.' + (flowTests.flows.some((f) => f.kind === 'form') ? ` Form flows: the exploration never submitted the form; ask the USER what the app shows after a successful submit and have them set ${expectEnvVarsFor(flowTests.flows).join(' / ')}.` : ''),
+            next: (getDeploymentMode() === 'local' ? 'Save the files, then validate_test_script paths: [the saved test file(s)] (the server reads them; do not send their content). ' : '') + 'First check which variables are already set in your shell (names only, never print values): DIGITAL_AI_ACCESS_KEY (the key of the project the tests report into) and the testData variables; ask the user only for the missing ones, and never choose test data (amounts, payees) or result texts yourself or write them into a file. ' + KEY_NOT_PASSED_NOTE + ' The USER sets the login variables in their own terminal: never read a saved test login (setup app-login) out of the keychain, the credential store or any file to set them, and never ask for the password in the chat. Then run the tests, then call app_map_flows with this jobId: it lists the runs (found by the report key) and their results.' + (flowTests.flows.some((f) => f.kind === 'form') ? ` Form flows: the exploration never submitted the form; ask the USER what the app shows after a successful submit and have them set ${expectEnvVarsFor(flowTests.flows).join(' / ')}.` : ''),
           } } : {}),
           // A client in a cloud sandbox cannot run the test it wrote: say so and give the run command.
           ...(isLocalClient() ? {} : { runNote: RUN_NOTE }),
@@ -2259,7 +2248,7 @@ Nothing was generated; no other app is used in its place.`,
           ...(language.startsWith('java') ? { projectType: effProjectType } : {}),
           structure: pageObjectsApplied ? 'page-objects' : 'flat',
           ...(structureNote ? { structureNote } : {}),
-          files: [...resolved.map(f => ({ filename: f.filename, content: f.content })), ...(addToExisting ? [] : [flowTests ? envExampleFor(envVarsFor(flowTests.flows, flowTests.login), [...optionalEnvVarsFor(flowTests.flows), ...expectEnvVarsFor(flowTests.flows)]) : ENV_EXAMPLE_FILE]), ...(explorationMap ? [explorationMap] : [])],
+          files: [...resolved.map(f => ({ filename: f.filename, content: f.content })), ...(addToExisting ? [] : [flowTests ? envExampleFor(envVarsFor(flowTests.flows, flowTests.login), [...optionalEnvVarsFor(flowTests.flows), ...expectEnvVarsFor(flowTests.flows)], optionHintsFor(flowTests.flows)) : ENV_EXAMPLE_FILE]), ...(explorationMap ? [explorationMap] : [])],
           ...(reference.length ? { referenceFiles: reference.map((f) => ({ filename: f.filename, content: f.content })) } : {}),
           orchestration: orchestrationInfo,
           ...(automotive ? { automotive } : {}),
@@ -2998,6 +2987,8 @@ Nothing was generated; no other app is used in its place.`,
           `from selenium.webdriver.common.options import ArgOptions`,
           `from selenium.webdriver.support.ui import WebDriverWait`,
           `from selenium.webdriver.support import expected_conditions as EC`,
+          ``,
+          PYTHON_KEY_GUARD,
           ``,
           ``,
           `class ${testClass}(unittest.TestCase):`,

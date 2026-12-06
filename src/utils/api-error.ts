@@ -11,8 +11,19 @@ const MAX_DETAIL_CHARS = 300;
 
 const MESSAGE_FIELDS = ['message', 'error', 'errorMessage', 'description', 'detail', 'data'] as const;
 
+// Android installer codes come last in a long chain of "Failed to install application - …" prefixes; the reason (and,
+// for INSTALL_FAILED_OLDER_SDK, the two SDK numbers callers parse) was cut off by the length cap.
+const INSTALLER_CODE_RE = /INSTALL_(?:FAILED|PARSE_FAILED)_[A-Z_]+/;
+
 function truncate(s: string): string {
-  return s.length > MAX_DETAIL_CHARS ? `${s.slice(0, MAX_DETAIL_CHARS)}…` : s;
+  if (s.length <= MAX_DETAIL_CHARS) return s;
+  const code = INSTALLER_CODE_RE.exec(s);
+  if (code && code.index + 120 > MAX_DETAIL_CHARS) {
+    const head = s.slice(0, Math.max(0, MAX_DETAIL_CHARS - 200)).trimEnd();
+    const tail = s.slice(code.index, code.index + 200);
+    return `${head} … ${tail}${code.index + 200 < s.length ? '…' : ''}`;
+  }
+  return `${s.slice(0, MAX_DETAIL_CHARS)}…`;
 }
 
 function isBinary(value: unknown): value is ArrayBuffer | ArrayBufferView {

@@ -1,4 +1,5 @@
 import { deviceNameHint } from './device-name-hint.js';
+import { olderSdk, olderSdkAdvice } from '../utils/older-sdk.js';
 import axios, { AxiosInstance } from 'axios';
 import type { InspectionSession } from '../types/digital-ai.js';
 import { deleteTests, listTests } from './reporting.js';
@@ -257,6 +258,10 @@ export async function createInspectionSession(
     // A start that fails after a device was allocated still leaves an "Error" report.
     const leftover = await cleanUpFailedSessionReport(testName, projectName, requestedAt);
     // Automotive projection failures have specific causes the generic advice below doesn't cover.
+    // The platform already said what is wrong: the build needs a newer Android. The generic advice below (busy pool,
+    // retry shortly) sent agents to retry on the same device.
+    const sdk = olderSdk(detail);
+    if (sdk) throw new Error(`Session creation failed: ${detail}. ${olderSdkAdvice(sdk, opts.appReleaseVersion || opts.appBuildVersion ? undefined : opts.app)}${leftover}`);
     const automotive = automotiveSessionHint(detail);
     if (automotive) throw new Error(`Session creation failed: ${detail}. ${automotive}${leftover}`);
     // An emulator/simulator query is not helped by the real-device advice below: idle templates are not devices, so
@@ -617,15 +622,33 @@ export interface WdElement {
 export interface FindElementsOptions {
   /** Fetch attributes for at most this many matches (default 20); the rest come back as IDs only. */
   maxEnriched?: number;
-  /** Stop fetching attributes after this long (default 35 s) so the call stays under MCP client timeouts (~60 s). */
+  /** Stop fetching attributes after this long (default 35 s; 12 s on the Appium Grid) so the call stays under MCP client timeouts (~60 s). */
   budgetMs?: number;
 }
 
-/** Client timeouts of a native find and of its one retry after a timeout. */
-const findTimeouts = { first: 20_000, retry: 25_000 };
+/**
+ * Attribute budget of a find on an Appium Grid session. The Grid answers each attribute read slowly (7 reads per Android
+ * element; 7–12 s for one find of a few matches, on a real Grid) and runs one session's commands one after another,
+ * so a find that spent 35 s on attributes held up the agent's next finds: three parallel finds on one Grid session all hit
+ * the 20 s find timeout, a find of an absent element too. Partial results (the rest as element ids) come back instead.
+ */
+export const GRID_FIND_BUDGET_MS = 12_000;
+
+/** How long a find may spend reading attributes: the caller's budget, else 12 s on the Appium Grid and 35 s elsewhere. */
+export function findAttributeBudgetMs(sessionFormat: InspectionSession['sessionFormat'], budgetMs?: number): number {
+  return budgetMs ?? (sessionFormat === 'jwp' ? GRID_FIND_BUDGET_MS : 35_000);
+}
+
+/**
+ * Client timeouts of a native find and of its one retry after a timeout. The Appium Grid (`grid`) gets one longer try
+ * and no retry: it runs one command at a time, so a retry only queued behind the find it abandoned (a find of 123
+ * matches answered after 51 s that way, with no time left for any detail).
+ */
+const FIND_TIMEOUTS = { first: 20_000, retry: 25_000, grid: 45_000 };
+const findTimeouts = { ...FIND_TIMEOUTS };
 /** Test seam: shorter find timeouts so a timed-out find can be tested quickly. */
-export function setFindTimeoutsForTests(t: { first: number; retry: number } | null): void {
-  Object.assign(findTimeouts, t ?? { first: 20_000, retry: 25_000 });
+export function setFindTimeoutsForTests(t: { first: number; retry: number; grid?: number } | null): void {
+  Object.assign(findTimeouts, FIND_TIMEOUTS, t ?? {});
 }
 
 /**
@@ -692,10 +715,13 @@ export async function findElements(
     res = await client.post(
       `/session/${sid}/elements`,
       { using, value },
-      // A WEBVIEW find on a heavy page can exceed 20 s; native finds answer in well under 1 s.
-      { timeout: inWebview ? 60_000 : findTimeouts.first }
+      // A WEBVIEW find on a heavy page can exceed 20 s; native finds answer in well under 1 s (the Grid: see findTimeouts).
+      { timeout: inWebview ? 60_000 : session.sessionFormat === 'jwp' ? findTimeouts.grid : findTimeouts.first }
     );
   } catch (e) {
+    if (session.sessionFormat === 'jwp' && !inWebview && isClientTimeout(e)) {
+      throw new Error(`${sessionAwareError(e, handle)} (the Appium Grid did not answer the find within ${Math.round(findTimeouts.grid / 1000)} s: a selector matching many elements, such as //*, is slow there; narrow it, e.g. by id or a class name)`);
+    }
     // A native find that hit the client timeout right after a screen change: the driver was still waiting for the new
     // screen to go idle, and the same find answers once it has (a screenshot and a retry worked). One retry, with a
     // shorter attribute budget below so the call stays under the MCP client's timeout.
@@ -723,6 +749,21 @@ export async function findElements(
     elementId, className: null, resourceId: null, contentDesc: null, text: null, bounds: null,
     clickable: null, enabled: null, name: null, label: null, value: null, enriched: false,
   });
+
+  // Attribute reads of one element. W3C: together. JWP (Appium Grid): the Grid answers one command at a time, so reads
+  // sent together only queue up and the budget was overrun by a whole batch (123 matches: 4 detailed in 53 s); there
+  // they go one by one, and an element the deadline cuts short comes back null (listed by id, not half-filled).
+  const readAll = async (reads: Array<() => Promise<unknown>>): Promise<unknown[] | null> => {
+    if (session.sessionFormat !== 'jwp') {
+      return Promise.allSettled(reads.map((f) => f())).then((rs) => rs.map((r) => (r.status === 'fulfilled' ? r.value : null)));
+    }
+    const out: unknown[] = [];
+    for (const f of reads) {
+      if (Date.now() >= deadline) return null;
+      out.push(await f().catch(() => null));
+    }
+    return out;
+  };
 
   const enrich = async (elementId: string): Promise<WdElement> => {
     const raw = rawById.get(elementId) ?? {};
@@ -783,24 +824,20 @@ export async function findElements(
       // iOS attribute model: name/label/value/type. XCUITest rejects Android
       // names (class, text, bounds) outright; the Grid exposes `class` instead
       // of `type` — fetch both and take whichever resolves.
-      const [name, label, val, type, cls, enabled, visible, hittable] =
-        await Promise.allSettled([
-          getAttr(client, sid, elementId, 'name'),
-          getAttr(client, sid, elementId, 'label'),
-          getAttr(client, sid, elementId, 'value'),
-          getAttr(client, sid, elementId, 'type'),
-          getAttr(client, sid, elementId, 'class'),
-          getAttr(client, sid, elementId, 'enabled'),
-          getAttr(client, sid, elementId, 'visible'),
-          getAttr(client, sid, elementId, 'hittable'),
-        ]).then((rs) => rs.map((r) => (r.status === 'fulfilled' ? r.value : null)));
+      const read = await readAll(['name', 'label', 'value', 'type', 'class', 'enabled', 'visible', 'hittable']
+        .map((a) => () => getAttr(client, sid, elementId, a)));
+      if (!read) return bare(elementId);
+      const [name, label, val, type, cls, enabled, visible, hittable] = read as Array<string | null>;
 
       let bounds: string | null = null;
-      try {
-        const { x, y, width, height } = await elementRect(client, session, elementId);
-        bounds = `[${x},${y}][${x + width},${y + height}]`;
-      } catch {
-        // Non-fatal — element is still usable without geometry
+      // On the Grid the geometry is one or two more commands: skipped once the budget is spent.
+      if (session.sessionFormat !== 'jwp' || Date.now() < deadline) {
+        try {
+          const { x, y, width, height } = await elementRect(client, session, elementId);
+          bounds = `[${x},${y}][${x + width},${y + height}]`;
+        } catch {
+          // Non-fatal — element is still usable without geometry
+        }
       }
 
       return {
@@ -821,16 +858,10 @@ export async function findElements(
     }
 
     // Android: Appium 1.x JWP uses XML-matching hyphenated attribute names
-    const [className, resourceId, contentDesc, text, bounds, clickable, enabled] =
-      await Promise.allSettled([
-        getAttr(client, sid, elementId, 'class'),
-        getAttr(client, sid, elementId, 'resource-id'),
-        getAttr(client, sid, elementId, 'content-desc'),
-        getAttr(client, sid, elementId, 'text'),
-        getAttr(client, sid, elementId, 'bounds'),
-        getAttr(client, sid, elementId, 'clickable'),
-        getAttr(client, sid, elementId, 'enabled'),
-      ]).then((rs) => rs.map((r) => (r.status === 'fulfilled' ? r.value : null)));
+    const read = await readAll(['class', 'resource-id', 'content-desc', 'text', 'bounds', 'clickable', 'enabled']
+      .map((a) => () => getAttr(client, sid, elementId, a)));
+    if (!read) return bare(elementId);
+    const [className, resourceId, contentDesc, text, bounds, clickable, enabled] = read as Array<string | null>;
 
     return {
       elementId,
@@ -850,9 +881,11 @@ export async function findElements(
 
   const maxEnriched = Math.max(0, opts.maxEnriched ?? 20);
   // After a retried find, the attribute reads get what is left of ~50 s since the call began.
-  const budget = opts.budgetMs ?? 35_000;
-  const deadline = retried ? Math.min(Date.now() + budget, started + 50_000) : Date.now() + budget;
-  const concurrency = session.platform === 'ios' ? 2 : 4;
+  const budget = findAttributeBudgetMs(session.sessionFormat, opts.budgetMs);
+  // The same 50 s cap on the Grid, whose single find may take most of its 45 s.
+  const deadline = retried || session.sessionFormat === 'jwp' ? Math.min(Date.now() + budget, started + 50_000) : Date.now() + budget;
+  // JWP: one element at a time (see readAll).
+  const concurrency = session.sessionFormat === 'jwp' ? 1 : session.platform === 'ios' ? 2 : 4;
   const elements = ids.map(bare);
   let next = 0;
   const worker = async () => {
@@ -2355,15 +2388,25 @@ export async function appControl(
         try {
           await execScript(client, session, 'mobile: deepLink', [args]);
         } catch (e) {
-          // The bare "status code 500" hid the driver's reason. Opening a URL in a named app needs iOS 16.4+ (a
-          // run on iOS 16.2 failed this way), so an older phone is named as the likely cause.
+          // The bare "status code 500" hid the driver's reason. Below iOS 16.4 the driver cannot open a URL at all: an
+          // iPhone on 16.0 refused it both in a named app and in the default app ("Device does not have the capability
+          // to open the default app from a url"), so there is nothing to retry and the phone is named as the cause.
           const ver = parseFloat(session.deviceVersion ?? '');
-          const old = isIos && packageName && ver > 0 && ver < 16.4
-            ? ` This phone runs iOS ${session.deviceVersion}: opening a URL in a named app needs iOS 16.4 or later. Use a newer iPhone, or leave packageName out to let iOS choose the app.`
-            : '';
-          throw new Error(`deep_link failed: ${describeWdError(e)}${old}`);
+          const old = isIos && ver > 0 && ver < 16.4;
+          if (old) {
+            throw new Error(`deep_link failed: ${describeWdError(e)} This phone runs iOS ${session.deviceVersion}: the driver opens URLs only on iOS 16.4 or later (in a named app or in the default one). Use a newer iPhone; for a web page, open Safari (launch_app com.apple.mobilesafari) and go to the address there.`);
+          }
+          // iOS 16.4+: once more without the app's bundle id, so iOS picks the app (a web URL opens in Safari unless an
+          // app claims it). Agents made that second call themselves, every time.
+          if (isIos && packageName) {
+            try {
+              await execScript(client, session, 'mobile: deepLink', [{ url }]);
+              return `Opened deep link ${url}, chosen by iOS: naming the app (${packageName}) failed (${describeWdError(e)}). Check that the app you meant is in front (take_inspection_screenshot).`;
+            } catch { /* report the first failure below */ }
+          }
+          throw new Error(`deep_link failed: ${describeWdError(e)}`);
         }
-        return `Opened deep link ${url}.`;
+        return `Opened deep link ${url}.${await deepLinkFront(handle, packageName, url)}`;
       }
       // Best-effort on the Grid: seetest:client.launch accepts URLs but depends
       // on the device's default handler being in a usable state.
@@ -2372,6 +2415,22 @@ export async function appControl(
     }
   }
 }
+
+/**
+ * What is in front after a deep link: the driver accepts the command before anything opens, and a run once answered
+ * "Opened" over a blank page. Names the app in front (a different one than asked is said plainly) and asks for a look.
+ */
+async function deepLinkFront(handle: string, packageName: string | undefined, url: string): Promise<string> {
+  await new Promise((r) => setTimeout(r, DEEP_LINK_SETTLE_MS));
+  const session = requireSession(handle);
+  const front = session.platform === 'ios' ? await getForegroundBundleId(handle) : await getForegroundPackage(handle);
+  if (!front) return ' Could not tell which app is in front (the phone did not answer that query): check the screen (take_inspection_screenshot) before relying on it.';
+  if (packageName && front !== packageName) return ` But ${front} is in front, not ${packageName}: the link did not open there. Check the screen (take_inspection_screenshot).`;
+  return ` ${front} is in front; check that the ${/^https?:/i.test(url) ? 'page' : 'screen'} loaded (take_inspection_screenshot) before relying on it.`;
+}
+let DEEP_LINK_SETTLE_MS = 1500;
+/** Tests: no wait after a deep link. */
+export function setDeepLinkSettleForTests(ms: number): void { DEEP_LINK_SETTLE_MS = ms; }
 
 // ─── Device control ──────────────────────────────────────────────────────────
 
@@ -2549,14 +2608,25 @@ export async function installedAppVersion(handle: string, appId: string): Promis
     return { ...installedVersion(out), source: 'dumpsys package' };
   }
   const client = makeClient();
-  let apps: unknown;
+  // The user apps first, then the system apps: Apple's own apps (Maps, Safari …) are only in the second list, and an
+  // Apple Maps run was stopped as "not installed" on a phone that had it. Neither list decides that alone:
+  // mobile: isAppInstalled does.
+  const listed = async (applicationType: 'User' | 'System') => {
+    const apps = (await execScript(client, session, 'mobile: listApps', [{ applicationType }], 30_000)).data.value;
+    return apps && typeof apps === 'object' ? (apps as Record<string, Record<string, unknown>>)[appId] : undefined;
+  };
+  let rec: Record<string, unknown> | undefined;
   try {
-    apps = (await execScript(client, session, 'mobile: listApps', [{ applicationType: 'User' }], 30_000)).data.value;
+    rec = (await listed('User')) ?? (await listed('System').catch(() => undefined));
   } catch (e) {
     throw new Error(`the app version is unavailable on this iOS session (mobile: listApps failed: ${describeWdError(e)}).`);
   }
-  const rec = apps && typeof apps === 'object' ? (apps as Record<string, Record<string, unknown>>)[appId] : undefined;
-  if (!rec) throw new Error(`${appId} is not in the device's list of user apps (mobile: listApps).`);
+  if (!rec) {
+    const installed = await execScript(client, session, 'mobile: isAppInstalled', [{ bundleId: appId }], 30_000)
+      .then((r) => r.data.value as unknown).catch(() => undefined);
+    if (installed === false) throw new Error(`${appId} is not installed on this iPhone (mobile: isAppInstalled).`);
+    throw new Error(`the version of ${appId} is unavailable: the phone's app lists (mobile: listApps) do not name it${installed === true ? ', though it is installed' : ''}.`);
+  }
   const str = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
   return { name: str(rec.CFBundleShortVersionString), code: str(rec.CFBundleVersion), source: 'mobile: listApps' };
 }

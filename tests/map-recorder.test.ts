@@ -52,6 +52,17 @@ describe('map recorder', () => {
     assert.throws(() => rec.record(read(A(title('X'))), []), /the app crashed \("App keeps stopping"\)/);
   });
 
+  it('the login button the crawl logged in with is the login, not a control whose effect is unknown', () => {
+    const field = (id: string, y: number, password = false) => `<android.widget.EditText class="android.widget.EditText" package="com.example.app" text="" resource-id="com.example.app:id/${id}" password="${password}" bounds="[40,${y}][1040,${y + 100}]" clickable="true" enabled="true"/>`;
+    const screen = () => read(A(title('Welcome') + field('user', 300) + field('pass', 450, true) + button('Sign In', 'signin', 600)));
+    const done = createRecorder({ manifest: fresh(), platform: 'android', allowWritePaths: false, domains: null, inApp: () => true }).record(screen(), [], 'done');
+    assert.equal(done.loginLocators?.submit?.value, 'com.example.app:id/signin');
+    assert.ok(!done.notVisited.some((n) => n.label === 'Sign In'), JSON.stringify(done.notVisited));
+    // A login screen the crawl could NOT pass keeps it listed: it is what the user has to look at.
+    const needed = createRecorder({ manifest: fresh(), platform: 'android', allowWritePaths: false, domains: null, inApp: () => true }).record(screen(), [], 'needed');
+    assert.ok(needed.notVisited.some((n) => n.label === 'Sign In'));
+  });
+
   it('records a change a route left on its screen (the change guard), and the default web domain', () => {
     const m = fresh();
     const rec = createRecorder({ manifest: m, platform: 'android', allowWritePaths: false, domains: null, inApp: () => true });
@@ -138,5 +149,19 @@ describe('screen identity', () => {
     r.record(read(A(title('Maps') + button('Home', 'home', 400))), []);
     const s = r.record(read(A(title('Maps') + button('Close', 'close', 400) + button('Share', 'share', 600))), [{ label: 'Heilbronner Straße, 53 min (+1 similar rows)', locator: { using: 'id', value: 'row' } }]);
     assert.equal(s.title, 'Maps (Heilbronner Straße, 53 min)');
+  });
+
+  it('a home screen read with one route more is the same screen: rows a menu added do not count, and is not recorded twice with a suffix', () => {
+    const m = fresh();
+    const r = rec(m);
+    const tabBar = `<com.google.android.material.bottomnavigation.BottomNavigationView class="com.google.android.material.bottomnavigation.BottomNavigationView" package="com.example.app" bounds="[0,2100][1080,2340]" clickable="false" enabled="true">${button('Home', 'tab_home', 2120)}${button('Cards', 'tab_cards', 2120)}${button('More', 'tab_more', 2120)}</com.google.android.material.bottomnavigation.BottomNavigationView>`;
+    const own = button('Statements', 'statements', 400) + button('Help', 'help', 600);
+    const s = r.record(read(A(title('Welcome, Pat') + own + tabBar)), []);
+    // The crawl expanded a list of this screen as a menu: its rows were added to the stored routes.
+    for (const k of [1, 2, 3, 4]) s.navigation.push({ label: `Account ${k}`, locator: { using: 'id', value: `acc${k}` }, menuOf: 'Account 0' });
+    const again = read(A(title('Welcome, Pat') + own + button('Offers', 'offers', 800) + tabBar));
+    assert.notEqual(again.sig, s.signature);
+    assert.equal(r.known(again), s);
+    assert.equal(m.screens.length, 1);
   });
 });

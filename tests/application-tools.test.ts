@@ -8,7 +8,9 @@
 import { describe, it, beforeAll, afterAll } from 'vitest';
 import assert from 'node:assert/strict';
 import { registerApplicationTools } from '../src/tools/application-tools.js';
-import { startStubApi, connectTools, type StubApi, type ToolClient } from './helpers/offline.js';
+import { startStubApi, connectTools, reply, type StubApi, type ToolClient } from './helpers/offline.js';
+import { setAccessLevelOverrideForTests } from '../src/utils/access-level.js';
+import { missingBuildText } from '../src/utils/missing-build.js';
 
 const app = (id: number, applicationName: string, name: string, osType: 'IOS' | 'ANDROID', ids: { packageName?: string; bundleIdentifier?: string }) => ({
   id, applicationName, name, osType, version: '1', buildVersion: '1', releaseVersion: '1.0', fileType: osType === 'IOS' ? 'ipa' : 'apk',
@@ -41,7 +43,8 @@ beforeAll(async () => {
   api = await startStubApi((req) => {
     if (req.path === '/api/v1/users/my-account-info') return account ? { status: 'SUCCESS', data: account } : undefined;
     const one = /^\/api\/v1\/applications\/(\d+)$/.exec(req.path);
-    if (one) return APPS.find((a) => a.id === Number(one[1]));
+    // An id the key cannot read: the platform answers 403 "does not exist" (deleted, or another project's build).
+    if (one) return APPS.find((a) => a.id === Number(one[1])) ?? reply(403, { message: 'The application does not exist' });
     if (req.path !== '/api/v1/applications') return undefined;
     const os = req.query.get('osType')?.toUpperCase();
     const pkg = req.query.get('packageName');
@@ -157,5 +160,33 @@ describe('a project role sees builds without their project list', () => {
       assert.deepEqual((j.applications as Array<Record<string, unknown>>)[0].projects, []);
       assert.equal(j.projectsNote, undefined);
     } finally { account = undefined; }
+  });
+});
+
+describe('a build the key cannot read (403 "does not exist")', () => {
+  // A project key gets the same answer for a deleted build and for one assigned to another project; agents told
+  // "deleted" stopped looking for a build that existed.
+  it('get_application_info calls it deleted only for a Cloud Admin key', async () => {
+    try {
+      setAccessLevelOverrideForTests('project-user');
+      const { res, text } = await tools.call('get_application_info', { applicationId: 4040, outputFormat: 'human' });
+      assert.equal(res.isError, true);
+      assert.match(text, /The application does not exist/);
+      assert.match(text, /not found in this project \(it may be deleted or assigned to another project\)/);
+      assert.doesNotMatch(text, /deleted or never uploaded/);
+      setAccessLevelOverrideForTests('cloud-admin');
+      assert.match((await tools.call('get_application_info', { applicationId: 4040, outputFormat: 'human' })).text, /is not in the repository \(deleted, or the id is wrong\)/);
+    } finally { setAccessLevelOverrideForTests(null); }
+  });
+
+  it('names the builds of the same app the key can read, newest first, never the missing one', async () => {
+    try {
+      setAccessLevelOverrideForTests('project-user');
+      const text = await missingBuildText(10, 'Digital.ai API Error [403]: The application does not exist', 'explored build', { platform: 'android', id: 'com.daibank.mobile' });
+      assert.match(text, /This project holds other builds of com\.daibank\.mobile: 11 \(version 2\.0 build 2\), 3 \(version 1\.0 build 1\)\./);
+      assert.match(text, /ASK THE USER/);
+      // No other build of the app: nothing is named.
+      assert.doesNotMatch(await missingBuildText(12, '403 The application does not exist', 'explored build', { platform: 'android', id: 'com.only.elsewhere' }), /This project holds/);
+    } finally { setAccessLevelOverrideForTests(null); }
   });
 });

@@ -1,3 +1,4 @@
+import { olderSdk, olderSdkAdvice } from '../utils/older-sdk.js';
 import { z } from 'zod';
 import { osTypeLower } from '../utils/schema.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -30,6 +31,7 @@ import { commandPayload, PLAINTEXT_KEY_WARNING } from '../utils/command-payload.
 import { getActiveAccessKey, getActiveUrl, getActiveAuthScheme } from '../api/client.js';
 import { peekActiveAccessInfo } from '../api/access-level.js';
 import { isKnownNotCloudAdmin } from '../utils/access-level.js';
+import { missingBuildText } from '../utils/missing-build.js';
 
 // Structured (not prose) test-creation guidance, attached to the entry-point
 // tools an agent calls first when building a test. Agents treat a
@@ -294,11 +296,12 @@ export function registerApplicationTools(server: McpServer): void {
         return respond(outputFormat, { ...(projectNote && { projectWarning: projectNote }), ...app, ...(projectsNote && { projectsNote }), _testCreationGuidance: testCreationGuidance() }, humanText);
       } catch (e) {
         const msg = (e as Error).message;
-        // The platform answers 403 "does not exist" for a deleted build: say it is gone and how to find the current one.
-        const gone = /does not exist/i.test(msg)
-          ? `${/[.!?]$/.test(msg.trim()) ? '' : '.'} Application ${applicationId} is not in the repository (deleted or never uploaded). Find the current build with find_latest_application or list_applications by package name.`
+        // The platform answers 403 "does not exist" both for a deleted build and, to a project-level key, for a build of
+        // another project: only a Cloud Admin key can call it deleted (src/utils/missing-build.ts).
+        const why = /does not exist/i.test(msg)
+          ? `${/[.!?]$/.test(msg.trim()) ? '' : '.'} ${await missingBuildText(applicationId, msg, 'application')} find_latest_application or list_applications by package name finds the current build.`
           : '';
-        return { content: [{ type: 'text', text: `Error: ${msg}${gone}` }], isError: true };
+        return { content: [{ type: 'text', text: `Error: ${msg}${why}` }], isError: true };
       }
     }
   );
@@ -680,11 +683,12 @@ export function registerApplicationTools(server: McpServer): void {
           keepData,
         });
         const lines = Object.entries(result).map(([device, status]) => `  • Device ${device}: ${status}`);
+        const sdk = Object.values(result).map((st) => olderSdk(String(st))).find(Boolean);
         return {
           content: [
             {
               type: 'text',
-              text: `✅ Install results for app ${applicationId}:\n${lines.join('\n')}`,
+              text: `✅ Install results for app ${applicationId}:\n${lines.join('\n')}${sdk ? `\n${olderSdkAdvice(sdk)}` : ''}`,
             },
           ],
         };
@@ -694,6 +698,8 @@ export function registerApplicationTools(server: McpServer): void {
         if (msg.includes("long parameter 'deviceId' is invalid")) {
           hint = ' — deviceId must be the numeric platform ID (e.g. 12345), not the device serial number. ' +
             'Pass the serial as deviceId and this tool will resolve it, or use list_devices(@serialNumber=\'...\') to look up the ID.';
+        } else if (olderSdk(msg)) {
+          // installApplication already added what to do; the generic 400 advice (assign, retry) would contradict it.
         } else if (msg.includes('400')) {
           hint = ' — 400 errors on install usually mean the app is not assigned to the target device\'s project ' +
             '(call assign_app_to_project(projectId, applicationId) and retry), or the device is currently reserved ' +

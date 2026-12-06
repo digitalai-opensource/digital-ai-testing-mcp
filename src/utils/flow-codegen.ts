@@ -11,7 +11,8 @@ export type CodegenLanguage = 'java-junit5' | 'java-testng' | 'python' | 'nodejs
 
 /** A tap, with the title of the screen it led to in the exploration (the step's expected outcome). */
 /** once: the way past a first-launch screen; the app shows that screen once, so the test taps it only when it is shown. */
-export interface FlowStep { label: string; locator: Locator; leadsTo?: string; scrollPage?: number; once?: true }
+/** options: a drop-down's options as the exploration read them (named in the failure when no option matches). */
+export interface FlowStep { label: string; locator: Locator; leadsTo?: string; scrollPage?: number; once?: true; options?: string[] }
 export interface CodegenFlow {
   id: string;
   title: string;
@@ -97,7 +98,7 @@ function robotLoc(l: Locator): string {
   return `xpath=${v}`;
 }
 
-type Op = ({ kind: 'tap' | 'check'; at: Locator; note: string; scroll?: number; once?: true } | { kind: 'type' | 'choose'; at: Locator; env: string; note: string; scroll?: number } | { kind: 'expect'; env: string; note: string }) & { phase: string };
+type Op = ({ kind: 'tap' | 'check'; at: Locator; note: string; scroll?: number; once?: true } | { kind: 'type'; at: Locator; env: string; note: string; scroll?: number } | { kind: 'choose'; at: Locator; env: string; note: string; scroll?: number; field: string; options?: string[] } | { kind: 'expect'; env: string; note: string }) & { phase: string };
 
 /**
  * Variable for the text a form flow's result must show: TEST_EXPECT_<FLOW>. The exploration never submits a form, so it
@@ -149,7 +150,7 @@ export function flowOps(f: CodegenFlow, login?: CodegenLogin): Op[] {
   // A control the exploration found below the fold is scrolled to first (the pages it was down, plus two for a smaller phone).
   const scrollOf = (st: FlowStep) => (st.scrollPage ? { scroll: st.scrollPage + 2 } : {});
   for (const fld of f.fields ?? []) ops.push({ phase: fill, kind: 'type', at: fld.locator, env: dataEnv(fld.label), ...scrollOf(fld), note: `Enter "${fld.label}" (${dataEnv(fld.label)}${SECRET_FIELD.test(`${fld.label} ${dataEnv(fld.label)}`) ? `; ${REPORT_NOTE}` : ''})${byPosition(fld.locator)} -> expect: the field holds it` });
-  for (const c of f.choices ?? []) ops.push({ phase: fill, kind: 'choose', at: c.locator, env: dataEnv(c.label), ...scrollOf(c), note: `${c.label} (drop-down)` });
+  for (const c of f.choices ?? []) ops.push({ phase: fill, kind: 'choose', at: c.locator, env: dataEnv(c.label), field: c.label, ...(c.options?.length ? { options: c.options } : {}), ...scrollOf(c), note: `${c.label} (drop-down)` });
   if (f.action) {
     const phase = f.kind === 'destructive' ? f.action.label : `Submit (${f.action.label})`;
     const after = f.kind === 'form' ? 'the app accepts the form' : 'the action is carried out';
@@ -441,6 +442,28 @@ function sheetHelper(lang: CodegenLanguage, ind: string, grid: boolean): string 
  */
 const OPTION_XPATH = '//*[not(contains(@class,"EditText"))][starts-with(@text,"%s") or starts-with(@label,"%s")]';
 
+/** At most this many options are named in a drop-down's failure message and in .env.example. */
+const MAX_OPTIONS_NAMED = 10;
+
+/** The options a drop-down step names, clipped (ASCII "..." after the first MAX_OPTIONS_NAMED). */
+export function optionList(options: string[] | undefined, sep = ', '): string {
+  if (!options?.length) return '';
+  const named = options.slice(0, MAX_OPTIONS_NAMED).map((o) => o.replace(/\s+/g, ' ').trim());
+  return named.join(sep) + (options.length > MAX_OPTIONS_NAMED ? `${sep}...` : '');
+}
+
+/** Non-ASCII written as \uXXXX in a Java/Python/JavaScript string literal (a Grid Maven project compiles with the platform encoding). */
+const asciiOnly = (lit: string) => lit.replace(/[^\x00-\x7f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+
+/**
+ * A drop-down's failure when no option starts with the test value: the field, the value and the options the exploration
+ * saw, so the run says what to change instead of a bare wait timeout. Returned as the text before and after the value.
+ */
+function optionMiss(op: { field: string; env: string; options?: string[] }): [string, string] {
+  const saw = optionList(op.options);
+  return [`${op.field}: no option starts with "`, `"${saw ? `; the exploration saw: ${saw}` : ''}. Set ${op.env} to the start of one of them.`];
+}
+
 const clip = (s: string) => s.replace(/\s+/g, ' ').replace(/\*\//g, '').slice(0, 140);
 
 /**
@@ -509,7 +532,11 @@ function body(lang: CodegenLanguage, ops: Op[], indent: string, f: CodegenFlow, 
         else if (op.kind === 'choose') out.push(
           `${indent}if (System.getenv(${jstr(op.env)}) != null) { // ${note}: pick the option named in ${op.env}, else keep the value shown`,
           `${indent}    find(${jBy(op.at)}).click(); // Open the drop-down -> expect: its options`,
-          `${indent}    find(By.xpath(${jstr(OPTION_XPATH)}.replace("%s", System.getenv(${jstr(op.env)})))).click(); // Pick that option -> expect: the field shows it`,
+          `${indent}    try {`,
+          `${indent}        find(By.xpath(${jstr(OPTION_XPATH)}.replace("%s", System.getenv(${jstr(op.env)})))).click(); // Pick that option -> expect: the field shows it`,
+          `${indent}    } catch (org.openqa.selenium.TimeoutException e) {`,
+          `${indent}        throw new AssertionError(${asciiOnly(jstr(optionMiss(op)[0]))} + System.getenv(${jstr(op.env)}) + ${asciiOnly(jstr(optionMiss(op)[1]))}, e);`,
+          `${indent}    }`,
           `${indent}}`);
         else out.push(`${indent}${jFind}(${jBy(op.at)}); // ${note} (waits until visible)`);
         break;
@@ -520,7 +547,10 @@ function body(lang: CodegenLanguage, ops: Op[], indent: string, f: CodegenFlow, 
         else if (op.kind === 'choose') out.push(
           `${indent}if os.environ.get(${pystr(op.env)}):  # ${note}: pick the option named in ${op.env}, else keep the value shown`,
           `${indent}    ${pyFind}(${pyBy(op.at)}).click()  # Open the drop-down -> expect: its options`,
-          `${indent}    ${pyFind}(By.XPATH, ${pystr(OPTION_XPATH)}.replace("%s", os.environ[${pystr(op.env)}])).click()  # Pick that option -> expect: the field shows it`);
+          `${indent}    try:`,
+          `${indent}        ${pyFind}(By.XPATH, ${pystr(OPTION_XPATH)}.replace("%s", os.environ[${pystr(op.env)}])).click()  # Pick that option -> expect: the field shows it`,
+          `${indent}    except TimeoutException:`,
+          `${indent}        raise AssertionError(${asciiOnly(pystr(optionMiss(op)[0]))} + os.environ[${pystr(op.env)}] + ${asciiOnly(pystr(optionMiss(op)[1]))}) from None`);
         else out.push(`${indent}${pyStep}(${pyBy(op.at)})  # ${note} (waits until visible)`);
         break;
       case 'nodejs':
@@ -530,7 +560,13 @@ function body(lang: CodegenLanguage, ops: Op[], indent: string, f: CodegenFlow, 
         else if (op.kind === 'choose') out.push(
           `${indent}if (process.env[${jsstr(op.env)}]) { // ${note}: pick the option named in ${op.env}, else keep the value shown`,
           `${indent}  await (await find(${jsSel(op.at)})).click(); // Open the drop-down -> expect: its options`,
-          `${indent}  await (await find(${jsstr(OPTION_XPATH)}.replaceAll('%s', process.env[${jsstr(op.env)}]))).click(); // Pick that option -> expect: the field shows it`,
+          `${indent}  let option;`,
+          `${indent}  try {`,
+          `${indent}    option = await find(${jsstr(OPTION_XPATH)}.replaceAll('%s', process.env[${jsstr(op.env)}]));`,
+          `${indent}  } catch (e) {`,
+          `${indent}    throw new Error(${asciiOnly(jsstr(optionMiss(op)[0]))} + process.env[${jsstr(op.env)}] + ${asciiOnly(jsstr(optionMiss(op)[1]))}, { cause: e });`,
+          `${indent}  }`,
+          `${indent}  await option.click(); // Pick that option -> expect: the field shows it`,
           `${indent}}`);
         else out.push(`${indent}await ${jsFind}(${jsSel(op.at)}); // ${note} (waits until displayed)`);
         break;
@@ -547,8 +583,10 @@ function body(lang: CodegenLanguage, ops: Op[], indent: string, f: CodegenFlow, 
           `${indent}IF    os.environ.get('${op.env}')`,
           `${indent}    # Open the drop-down -> expect: its options`,
           `${indent}    Wait And Click    ${robotLoc(op.at)}`,
+          `${indent}    \${picked}=    Run Keyword And Return Status    Wait Until Element Is Visible    xpath=${OPTION_XPATH.split('%s').join(`%{${op.env}}`)}    20s`,
+          `${indent}    IF    not \${picked}    Fail    ${robotText(optionMiss(op)[0])}%{${op.env}}${robotText(optionMiss(op)[1])}`,
           `${indent}    # Pick that option -> expect: the field shows it`,
-          `${indent}    Wait And Click    xpath=${OPTION_XPATH.split('%s').join(`%{${op.env}}`)}`,
+          `${indent}    Click Element    xpath=${OPTION_XPATH.split('%s').join(`%{${op.env}}`)}`,
           `${indent}END`);
         else out.push(`${indent}Wait Until Element Is Visible    ${robotLoc(op.at)}    20s`);
         break;
@@ -556,6 +594,11 @@ function body(lang: CodegenLanguage, ops: Op[], indent: string, f: CodegenFlow, 
   }
   if (groups && phase !== null) out.push(...groupLines(lang, indent, null, grid));
   return out.join('\n');
+}
+
+/** Literal text in a Robot argument: no variable syntax, no comment sign, no run of spaces (a cell separator). */
+function robotText(s: string): string {
+  return s.replace(/\s+/g, ' ').replace(/[\\#$@%&]/g, (c) => `\\${c}`);
 }
 
 /** The outcome check of a form flow: the text named in its TEST_EXPECT_ variable, else a warning that it is missing. */
@@ -626,6 +669,13 @@ export function optionalEnvVarsFor(flows: CodegenFlow[]): string[] {
   return [...new Set(flows.flatMap((f) => (f.choices ?? []).map((c) => dataEnv(c.label))))];
 }
 
+/** The options the exploration read for each drop-down variable, for the comments of .env.example. */
+export function optionHintsFor(flows: CodegenFlow[]): Record<string, string> {
+  const hints: Record<string, string> = {};
+  for (const f of flows) for (const c of f.choices ?? []) if (c.options?.length && !hints[dataEnv(c.label)]) hints[dataEnv(c.label)] = `options seen: ${optionList(c.options, ' | ')}`;
+  return hints;
+}
+
 /** Result checks of form flows: TEST_EXPECT_<FLOW> = a text the app shows after a successful submit (optional). */
 export function expectEnvVarsFor(flows: CodegenFlow[]): string[] {
   return flows.filter((f) => f.kind === 'form' && f.action).map((f) => expectEnv(f.id));
@@ -671,7 +721,8 @@ export function renderFlowTests(template: string, input: CodegenInput): string |
     const ind = m[1];
     const methods = flows.map((f) => `${ind}def ${methodName(language, f.title, used)}(self):\n${intentBlock(language, flowIntent(f, login), ind + '    ')}${decorate(body(language, flowOps(f, login), ind + '    ', f, input.grid, groups, sheet), ind + '    ')}\n`).join('\n');
     out = out.replace(re, () => helpers(ind) + methods);
-    if ((once || sheet) && !/^from selenium\.common\.exceptions import .*\bTimeoutException\b/m.test(out)) out = out.replace(/^(from selenium\.webdriver\.support\.ui import WebDriverWait\n)/m, '$1from selenium.common.exceptions import TimeoutException\n');
+    const choose = flows.some((f) => f.choices?.length);
+    if ((once || sheet || choose) && !/^from selenium\.common\.exceptions import .*\bTimeoutException\b/m.test(out)) out = out.replace(/^(from selenium\.webdriver\.support\.ui import WebDriverWait\n)/m, '$1from selenium.common.exceptions import TimeoutException\n');
     if (/AppiumBy\./.test(methods) && !/from appium\.webdriver\.common\.appiumby import AppiumBy/.test(out)) out = out.replace(/^(from appium import webdriver\n)/m, '$1from appium.webdriver.common.appiumby import AppiumBy\n');
     if (/os\.environ/.test(methods) && !/^import os$/m.test(out)) out = `import os\n${out}`;
     return out;

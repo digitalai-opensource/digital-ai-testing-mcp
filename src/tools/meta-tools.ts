@@ -551,7 +551,12 @@ export function registerMetaTools(server: McpServer): void {
           const wanted = strip(lower);
           const exact = norm(lower) ? all.filter(p => norm(projectOf(p)) === norm(lower)) : [];
           const byProject = exact.length ? exact : wanted ? all.filter(p => norm(projectOf(p)) === wanted || strip(projectOf(p)) === wanted) : [];
-          if (byProject.length === 1) {
+          // The active profile already works on that project: stay on it rather than asking which one.
+          const active = getActiveProfileName()?.toLowerCase();
+          const current = byProject.find(p => p.name.toLowerCase() === active);
+          if (current) {
+            resolvedName = current.name;
+          } else if (byProject.length === 1) {
             resolvedName = byProject[0].name;
           } else if (byProject.length > 1) {
             const names = byProject.map(p => `"${p.name}" (${describeLevel(p.info)})`).join(', ');

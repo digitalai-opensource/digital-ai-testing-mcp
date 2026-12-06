@@ -292,14 +292,19 @@ export async function afterInspectionAction(handle: string, step?: ManifestStep 
  * until it settles takes seconds, most of all on iOS). Returns what there is to say NOW: the alert that recording
  * stopped, else the line of the action before this one once its read has finished, else null.
  */
-export function recordAfterAction(handle: string, step?: ManifestStep | null, how?: 'launch'): string | null {
+export function recordAfterAction(handle: string, step?: ManifestStep | null, how?: 'launch', action?: string): string | null {
   const m = maps.get(handle);
   if (!m) return null;
   if (m.stopped) { const alert = m.alert; m.alert = undefined; return alert ?? null; }
   const earlier = m.unreported;
   m.unreported = undefined;
-  void inOrder(m, () => recordReached(handle, m, step, how)).then((line) => { if (line) m.unreported = line; }, () => undefined);
-  return earlier ? earlier.replace(/^Map: /, 'Map (the action before this one): ') : null;
+  // The line describes THIS action's result but is shown with the NEXT answer: name the action, or an agent reads it
+  // as the result of the call it came with (a tap was reported as leading to the screen of the tap before it).
+  // `action` is the tool's own description of the call (never typed text) for a tap the recorder has no label for.
+  const what = step?.label ? `your previous tap ("${step.label}")` : how === 'launch' ? 'the app launch before this action'
+    : action ? `your previous ${action}` : 'your previous action';
+  void inOrder(m, () => recordReached(handle, m, step, how)).then((line) => { if (line) m.unreported = line.replace(/^Map: /, `Map, after ${what}: `); }, () => undefined);
+  return earlier ?? null;
 }
 
 async function recordReached(handle: string, m: GuidedMap, step?: ManifestStep | null, how?: 'launch'): Promise<string | null> {

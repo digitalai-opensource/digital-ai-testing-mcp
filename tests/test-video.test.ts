@@ -27,6 +27,8 @@ beforeAll(async () => {
     const url = req.url ?? '';
     const range = req.headers.range;
     seen.push({ url, range });
+    // A report with no recording: the platform answers with the web app's page.
+    if (url === '/reporter/api/tests/43/video') { res.setHeader('Content-Type', 'text/html'); return void res.end('<!doctype html><html></html>'); }
     if (url !== `/reporter/api/reports/${UUID}/video` && url !== '/reporter/api/tests/42/video') {
       res.statusCode = 404;
       return void res.end('{"detail":"not found"}');
@@ -74,6 +76,14 @@ describe('download_test_video', () => {
     assert.notEqual(res.isError, true, text);
     assert.equal(JSON.parse(text).totalBytes, 1000);
     assert.deepEqual(seen, [{ url: `/reporter/api/reports/${UUID}/video`, range: 'bytes=0-0' }]);
+  });
+
+  it('infoOnly says plainly when the answer is a web page, not a video', async () => {
+    const { res, text } = await call({ report: '43', infoOnly: true });
+    assert.notEqual(res.isError, true, text);
+    const j = JSON.parse(text);
+    assert.equal(j.isVideo, false);
+    assert.match(j.note, /has no video.*text\/html/);
   });
 
   it('downloads the whole video', async () => {
