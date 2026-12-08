@@ -8,18 +8,18 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync } from 
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { proposeFlows, type ProposedFlow } from '../utils/exploration-flows.js';
-import { maskEmails } from '../utils/app-exploration.js';
+import { maskEmails, maskEmailsDeep } from '../utils/app-exploration.js';
 import { explorationRuns } from '../api/exploration-runs.js';
 import { respond, outputFormatParam } from '../utils/output-format.js';
 import { resolveAppLogin, loginEnvRefusal } from '../utils/app-logins.js';
 import { setupCommand } from '../cli/clients.js';
-import { parseExplorationFile, exportManifest, compareManifests } from '../utils/exploration-files.js';
+import { parseExplorationFile, exportManifest, withoutAddresses, compareManifests } from '../utils/exploration-files.js';
 import { validateInputPath, validateOutputPath } from '../utils/path-guard.js';
 import { explorationDir, legacyExplorationDir } from '../utils/data-dir.js';
 import { applyLocatorRepair, applyRouteRepair, findMovedScreen } from '../utils/map-repair.js';
 import { mapStorageWarning } from '../utils/map-storage.js';
 import { getDeploymentMode } from '../utils/deployment-mode.js';
-import { missingBuildText, BUILD_NOT_FOUND_RE, projectBuildIdsOf } from '../utils/missing-build.js';
+import { missingBuildText, projectBuildIdsOf } from '../utils/missing-build.js';
 
 /**
  * App exploration: map the USER'S app read-only into a manifest of screens, navigation and verified
@@ -197,34 +197,52 @@ export async function waitForMilestone(job: () => { status: string; progress: st
 }
 
 /**
- * The map to use for each app + build, with why (one line): the one holding accepted flows (tests are written from them),
+ * The map to use for each app, with why (one line): the one holding accepted flows (tests are written from them),
  * else the one with the most screens, else the newest. A newer but smaller map (a short re-run) must not hide a fuller
  * one. Only finished maps count. `maps` is newest first. Copies of one version in different repository builds (two
- * projects each hold one) are kept apart: a project key can install only its own, and a map of the other project's copy
- * was marked "use this" on the Grid project.
+ * projects each hold one) are told apart by `held`: a project key can install only its own, and a map of the other
+ * project's copy was marked "use this" on the Grid project.
  */
-export function bestMaps(maps: MapEntry[]): Map<string, string> {
-  const groups = new Map<string, MapEntry[]>();
-  for (const e of maps) if (e.status === 'done') { const k = `${e.platform}|${e.appId}|${e.build}|${e.repositoryId ?? ''}`; groups.set(k, [...(groups.get(k) ?? []), e]); }
+export function bestMaps(maps: MapEntry[], held: Map<string, boolean> = new Map()): Map<string, string> {
+  // ONE map per app. A pick per build marked two maps of one app "use this": the one with the accepted flows, and a
+  // guided-session map whose build is not known as "the most screens of this build". `held` (jobId → the active
+  // project holds that repository build) leaves out another project's copy and prefers this project's.
+  const apps = new Map<string, MapEntry[]>();
+  for (const e of maps) if (e.status === 'done' && held.get(e.jobId) !== false) { const k = `${e.platform}|${e.appId}`; apps.set(k, [...(apps.get(k) ?? []), e]); }
   const out = new Map<string, string>();
-  for (const list of groups.values()) {
-    // Maps holding accepted flows: the NEWEST is the user's latest choice (a count alone let an older 1-flow map with
-    // more screens win over a newer one with 3). Without accepted flows: most screens, then newest.
-    const byDate = (a: MapEntry, b: MapEntry) => (b.date ?? '').localeCompare(a.date ?? '');
-    const pick = [...list].sort((a, b) => Number(b.accepted > 0) - Number(a.accepted > 0)
-      || (a.accepted > 0 && b.accepted > 0 ? byDate(a, b) || b.accepted - a.accepted : 0)
-      || b.screens - a.screens || byDate(a, b))[0];
+  const byDate = (a: MapEntry, b: MapEntry) => (b.date ?? '').localeCompare(a.date ?? '');
+  const sameBuild = (a: MapEntry, b: MapEntry) => a.build === b.build && (a.repositoryId ?? 0) === (b.repositoryId ?? 0);
+  // This project's build, then any known build, then a map whose build is not known.
+  const tier = (e: MapEntry) => (held.get(e.jobId) ? 2 : e.build !== 'unknown' ? 1 : 0);
+  for (const all of apps.values()) {
+    // Maps holding accepted flows first: the NEWEST is the user's latest choice (a count alone let an older 1-flow map
+    // with more screens win over a newer one with 3). Without accepted flows: the build mapped last, there the most
+    // screens, then the newest.
+    const withFlows = all.filter((e) => e.accepted > 0);
+    const pool = withFlows.length ? withFlows : all;
+    const top = Math.max(...pool.map(tier));
+    const first = pool.filter((e) => tier(e) === top);
+    const newest = [...first].sort(byDate)[0];
+    const pick = withFlows.length
+      ? [...first].sort((a, b) => byDate(a, b) || b.accepted - a.accepted)[0]
+      : first.filter((e) => sameBuild(e, newest)).sort((a, b) => b.screens - a.screens || byDate(a, b))[0];
+    const list = all.filter((e) => sameBuild(e, pick));
+    const of = pick.build === 'unknown' ? 'of this app (its build is not known)' : 'of this build';
     const othersWithFlows = list.filter((e) => e !== pick && e.accepted > 0);
-    const why = list.length === 1 ? 'the only finished map of this build'
+    const why = list.length === 1 ? `the only finished map ${of}`
       : pick.accepted > 0 ? (othersWithFlows.length
-        ? `the newest map of this build with accepted flows (${pick.accepted}); ${othersWithFlows.slice(0, 2).map((e) => `${e.jobId} also holds ${e.accepted}`).join(', ')}${othersWithFlows.length > 2 ? ` and ${othersWithFlows.length - 2} more map(s) hold some` : ''}`
-        : `it holds the ${pick.accepted} accepted flow(s) of this build`)
-      : list.some((e) => e !== pick && e.screens < pick.screens) ? `the most screens of this build (${pick.screens})`
-      : 'the newest of this build';
+        ? `the newest map ${of} with accepted flows (${pick.accepted}); ${othersWithFlows.slice(0, 2).map((e) => `${e.jobId} also holds ${e.accepted}`).join(', ')}${othersWithFlows.length > 2 ? ` and ${othersWithFlows.length - 2} more map(s) hold some` : ''}`
+        : `it holds the ${pick.accepted} accepted flow(s) ${of}`)
+      : list.some((e) => e !== pick && e.screens < pick.screens) ? `the most screens ${of} (${pick.screens})`
+      : `the newest ${of}`;
     out.set(pick.jobId, why);
   }
   return out;
 }
+
+// Maps listed in full per app by app_map_status without jobId: one app's 49 maps answered 13,255 characters to find one.
+const LIST_PER_APP = 8;
+const LIST_PER_APP_ALL_APPS = 3;
 
 /** Every map this server holds (running and finished in this run, and saved in the maps folder), newest first. */
 export function listMaps(): MapEntry[] {
@@ -271,7 +289,8 @@ export const COMPACT_BUDGET = 20_000;
  * The map in a size an agent can take in: every screen, its first routes, checks and untapped controls, with counts.
  * Over COMPACT_BUDGET the screens are given as a digest (title, how it is reached, counts, the destructive controls not
  * tapped), and if that is still too big the last screens are left out (`screensMore`). E-mail addresses (an account's
- * address as a screen title) are masked here; the full map keeps them, since locators may hold them.
+ * address as a screen title) are masked here, and in the full view too (withoutAddresses); only the server's saved map
+ * keeps them, since its locators may hold them.
  */
 export function compactManifest(m: Manifest, budget = COMPACT_BUDGET): Record<string, unknown> {
   const mask = (o: Record<string, unknown>) => JSON.parse(maskEmails(JSON.stringify(o))) as Record<string, unknown>;
@@ -280,12 +299,12 @@ export function compactManifest(m: Manifest, budget = COMPACT_BUDGET): Record<st
   const { screens, frontier, ...rest } = m;
   const f = capped(frontier, COMPACT_FRONTIER);
   const digest = screens.map((s) => {
-    const destructive = s.notVisited.filter((n) => n.kind === 'destructive').map((n) => n.label);
+    const destructive = untapped(s).filter((n) => n.kind === 'destructive').map((n) => n.label);
     return {
       title: s.title, ...(s.login ? { login: s.login } : {}),
       reachedBy: s.path.map((p) => p.label),
       routes: s.navigation.length, routeLabels: s.navigation.slice(0, 6).map((n) => n.label),
-      checks: s.assertable.length, notTapped: s.notVisited.length,
+      checks: s.assertable?.length ?? 0, notTapped: untapped(s).length,
       ...(destructive.length ? { destructiveNotTapped: destructive } : {}),
     };
   });
@@ -305,6 +324,7 @@ export function compactManifest(m: Manifest, budget = COMPACT_BUDGET): Record<st
 
 function compactScreens(m: Manifest): Record<string, unknown> {
   const { screens, frontier, ...rest } = m;
+  const writes = m.settings?.allowWritePaths ?? false;
   const f = capped(frontier, COMPACT_FRONTIER);
   return {
     ...rest,
@@ -316,7 +336,7 @@ function compactScreens(m: Manifest): Record<string, unknown> {
     screens: screens.map((s) => {
       const nav = capped(s.navigation, COMPACT_ROUTES);
       const checks = capped(s.assertable, COMPACT_CHECKS);
-      const nv = capped(s.notVisited, COMPACT_CHECKS);
+      const nv = capped(untapped(s), COMPACT_CHECKS);
       return {
         ...s,
         path: s.path.map((p) => p.label),
@@ -324,7 +344,7 @@ function compactScreens(m: Manifest): Record<string, unknown> {
         ...(nav.more ? { navigationMore: nav.more } : {}),
         assertable: checks.list.map((a) => a.label),
         ...(checks.more ? { assertableMore: checks.more } : {}),
-        notVisited: nv.list.map((n) => `${n.label} (${kindWords(n.kind)})`),
+        notVisited: nv.list.map((n) => `${n.label} (${notTappedWords(n, writes)})`),
         ...(nv.more ? { notVisitedMore: nv.more } : {}),
       };
     }),
@@ -335,6 +355,35 @@ function compactScreens(m: Manifest): Record<string, unknown> {
 /** What an untapped control's kind means, in words ("unknown" read as "the effect of this is not known to anyone"). */
 const KIND_WORDS: Record<string, string> = { unknown: 'effect not known: not tapped', action: 'may change data: not tapped', destructive: 'destructive: never tapped without the user', input: 'text field', choice: 'drop-down' };
 const kindWords = (k: string) => KIND_WORDS[k] ?? k;
+
+type Untapped = Manifest['screens'][number]['notVisited'][number];
+/**
+ * Why a control was not tapped, from the map's own reason. The kind alone called a link to another web site, a switch
+ * and a form's save button all "may change data: not tapped", also in a run that allowed write paths. Only the two
+ * reasons a read-only run gives every button (write paths not allowed) keep the short kind words.
+ */
+export function notTappedWords(n: Pick<Untapped, 'label' | 'kind' | 'reason'>, allowWritePaths: boolean): string {
+  if (n.kind !== 'action' && n.kind !== 'unknown') return kindWords(n.kind);
+  let own = (n.reason ?? '').trim();
+  if (own.startsWith(`"${n.label}"`)) own = own.slice(n.label.length + 2).replace(/^\s*:?\s*(?:is\s+)?/, '');
+  if (/write paths not allowed/.test(own)) return allowWritePaths ? 'not tapped in an earlier read-only run' : kindWords(n.kind);
+  // Without a reason (an older map): the kind, but never "may change data" where write paths were allowed.
+  if (!own) return n.kind === 'action' && allowWritePaths ? 'not tapped' : kindWords(n.kind);
+  return own.replace(/\s+\(.*$/s, '').slice(0, 100);
+}
+/**
+ * A screen's untapped controls as the status answers list them: without the login's own submit control. The login used
+ * that button, and "Sign In (effect not known: not tapped)" on the login screen read as a gap in the map.
+ */
+export function untapped(s: Manifest['screens'][number]): Untapped[] {
+  const submit = s.loginLocators?.submit;
+  const all = s.notVisited ?? [];
+  if (!submit) return all;
+  // The login may hold the button by its text while the untapped entry holds it by id: the same control when the
+  // submit locator is, or quotes, the entry's label.
+  const names = (label: string) => !!label && (submit.value === label || submit.value.includes(`'${label}'`) || submit.value.includes(`"${label}"`));
+  return all.filter((n) => !((n.kind === 'unknown' || n.kind === 'action') && ((n.locator?.using === submit.using && n.locator.value === submit.value) || names(n.label))));
+}
 
 function summary(m: Manifest): string {
   const open = resumableRoutes(m);
@@ -349,7 +398,8 @@ function summary(m: Manifest): string {
     ...m.screens.map((s, i) => {
       const route = s.path.length ? ` — reached by: ${s.path.map((p) => p.label).join(' → ')}` : ' — start screen';
       const nav = s.navigation.length ? `\n   navigation: ${s.navigation.slice(0, COMPACT_ROUTES).map((n) => `${n.label}${n.leadsTo ? ` → ${n.leadsTo}` : n.note ? ` (${n.note})` : ''}`).join('; ')}${s.navigation.length > COMPACT_ROUTES ? ` … +${s.navigation.length - COMPACT_ROUTES}` : ''}` : '';
-      const nv = s.notVisited.length ? `\n   not tapped: ${s.notVisited.slice(0, 8).map((n) => `${n.label} (${kindWords(n.kind)})`).join('; ')}${s.notVisited.length > 8 ? ` … +${s.notVisited.length - 8}` : ''}` : '';
+      const left = untapped(s);
+      const nv = left.length ? `\n   not tapped: ${left.slice(0, 8).map((n) => `${n.label} (${notTappedWords(n, m.settings?.allowWritePaths ?? false)})`).join('; ')}${left.length > 8 ? ` … +${left.length - 8}` : ''}` : '';
       return `${i + 1}. ${s.title}${s.login ? ` [login ${s.login}]` : ''}${route}${nav}${nv}`;
     }),
     ...(m.notes.length ? ['', 'Notes:', ...m.notes.map((n) => `- ${n}`)] : []),
@@ -437,9 +487,10 @@ export function registerExplorationTools(server: McpServer): void {
           pin = { appReleaseVersion: prev.app.appReleaseVersion, appBuildVersion: prev.app.appBuildVersion };
         } else if (a.appId !== undefined) {
           // A project key gets the same 403 "does not exist" for a deleted build and another project's: say which it can be.
+          // One statement (missingBuildText): the answer used to stack "was not found", the failed call's name, the
+          // platform's "The application does not exist" and then "may be deleted or assigned to another project".
           const app = await getApplicationInfo(a.appId).catch(async (e: Error) => {
-            const why = BUILD_NOT_FOUND_RE.test(e.message) ? ` ${await missingBuildText(a.appId!, e.message, 'application')}` : '';
-            throw new Error(`application ${a.appId} was not found: ${e.message}.${why} Ask the user which app to explore; no other app is used in its place.`);
+            throw new Error(`${await missingBuildText(a.appId!, e.message, 'application')} Ask the user which app to explore; no other app is used in its place.`);
           });
           appIdStr = (a.platform === 'android' ? app.packageName : app.bundleIdentifier) ?? undefined;
           if (!appIdStr) throw new Error(`application ${a.appId} has no ${a.platform === 'android' ? 'Android package' : 'iOS bundle id'}: check the platform.`);
@@ -557,7 +608,7 @@ export function registerExplorationTools(server: McpServer): void {
     'Status of an app exploration started with start_app_exploration: progress while it runs; when done, the manifest (screens, how ' +
     'to reach each, navigation, what was not tapped and why, verified locators). cancel: true stops it and releases the device.',
     {
-      jobId: z.string().optional().describe('From start_app_exploration (or a map saved earlier). Without it: the saved maps, per app and build.'),
+      jobId: z.string().optional().describe('From start_app_exploration (or a map saved earlier). Without it: the saved maps per app, the one to use marked (useThis); maps of other builds are counted (detail: "full" lists them).'),
       app: z.string().optional().describe('Without jobId: only maps of this app (its package or bundle id).'),
       cancel: z.boolean().optional().describe('Stop the exploration.'),
       detail: z.enum(['summary', 'full']).optional().describe('When done: summary (default) cuts long lists per screen and says how many were left out; full = the whole map (can be very large).'),
@@ -569,9 +620,6 @@ export function registerExplorationTools(server: McpServer): void {
         // The maps per app and build, so the agent picks the right one instead of asking the user for an id.
         const maps = listMaps().filter((e) => !app || e.appId.toLowerCase() === app.trim().toLowerCase());
         if (!maps.length) return respond(outputFormat, { maps: [] }, app ? `No map of ${app} is saved (${explorationDir()}). Map it with start_app_exploration, or in a guided session (start_inspection_session).` : `No map is saved yet (${explorationDir()}).`);
-        // The map to use for each app + build (bestMaps): accepted flows first, then the most screens, then the newest.
-        const best = bestMaps(maps);
-        const useful = new Set(best.keys());
         const byApp = new Map<string, MapEntry[]>();
         for (const e of maps) byApp.set(`${e.appId} (${e.platform})`, [...(byApp.get(`${e.appId} (${e.platform})`) ?? []), e]);
         // Copies of one version in several repository builds (two projects each hold one): the builds this key can read
@@ -584,30 +632,56 @@ export function registerExplorationTools(server: McpServer): void {
           const readable = await projectBuildIdsOf({ platform: list[0].platform as 'android' | 'ios', id: list[0].appId });
           if (!readable || ![...ids].some((x) => readable.has(x))) continue;
           for (const e of list) if (e.repositoryId) held.set(e.jobId, readable.has(e.repositoryId));
-          for (const e of list) if (held.get(e.jobId) === false) useful.delete(e.jobId);
         }
+        // The ONE map to use for each app (bestMaps): accepted flows first, then the most screens, then the newest.
+        const best = bestMaps(maps, held);
+        const perApp = app ? LIST_PER_APP : LIST_PER_APP_ALL_APPS;
         const lines: string[] = [];
+        const listed: MapEntry[] = [];
+        const notListed: Array<{ app?: string; of: string; maps: number }> = [];
+        const notes: string[] = [];
         for (const [name, list] of byApp) {
           lines.push(`${name}:`);
-          for (const e of list) {
+          // In full: the maps of the build(s) this project holds when that is known, else all of them; the newest ones,
+          // the map to use and a running one always. The others are counted per build.
+          const mine = list.some((e) => held.get(e.jobId)) ? list.filter((e) => held.get(e.jobId)) : list;
+          const shown = detail === 'full' ? list : list.filter((e) => best.has(e.jobId) || e.status === 'running' || (mine.includes(e) && mine.indexOf(e) < perApp));
+          for (const e of shown) {
             const where = held.has(e.jobId) ? (held.get(e.jobId) ? ', in this project' : ', NOT in this project') : '';
-            lines.push(`  - ${e.jobId}${useful.has(e.jobId) ? ` [use this one: ${best.get(e.jobId)}]` : ''}: build ${e.build}${e.repositoryId ? ` (repository id ${e.repositoryId}${where})` : ''}, ${e.source === 'inspection' ? 'guided session' : e.source === 'both' ? 'exploration + guided session' : 'exploration'}, ${(e.date ?? '').slice(0, 16).replace('T', ' ')}, ${e.screens} screen(s)${e.accepted ? `, ${e.accepted} accepted flow(s)` : ''}${e.routesLeft ? `, ${e.routesLeft} route(s) left` : ''}${e.status !== 'done' ? ` (${e.status})` : ''}`);
+            lines.push(`  - ${e.jobId}${best.has(e.jobId) ? ` [use this one: ${best.get(e.jobId)}]` : ''}: build ${e.build}${e.repositoryId ? ` (repository id ${e.repositoryId}${where})` : ''}, ${e.source === 'inspection' ? 'guided session' : e.source === 'both' ? 'exploration + guided session' : 'exploration'}, ${(e.date ?? '').slice(0, 16).replace('T', ' ')}, ${e.screens} screen(s)${e.accepted ? `, ${e.accepted} accepted flow(s)` : ''}${e.routesLeft ? `, ${e.routesLeft} route(s) left` : ''}${e.status !== 'done' ? ` (${e.status})` : ''}`);
           }
+          listed.push(...shown);
+          const counts = new Map<string, number>();
+          for (const e of list.filter((x) => !shown.includes(x))) {
+            const of = e.repositoryId ? `repository id ${e.repositoryId}${held.get(e.jobId) === false ? " (another project's build)" : ''}` : e.build === 'unknown' ? 'build unknown' : `build ${e.build}`;
+            counts.set(of, (counts.get(of) ?? 0) + 1);
+          }
+          for (const [of, n] of counts) notListed.push({ ...(byApp.size > 1 ? { app: name } : {}), of, maps: n });
+          if (counts.size) lines.push(`  Not listed: ${[...counts].map(([of, n]) => `${n} map(s) of ${of}`).join(', ')}. app_map_status app: "${list[0].appId}" detail: "full" lists them all.`);
           const builds = new Set(list.map((e) => e.build));
           const heldIds = [...new Set(list.filter((e) => held.get(e.jobId)).map((e) => e.repositoryId))];
-          if (heldIds.length) lines.push(`  Maps of different repository builds: this project holds repository id ${heldIds.join(', ')}; use a map of it. A project key cannot install another project's build.`);
-          else if (new Set(list.map((e) => e.repositoryId).filter(Boolean)).size > 1) lines.push(`  Maps of different repository builds: use one whose repository id this project holds (list_applications by package); a project key cannot install another project's build.`);
-          if (builds.size > 1) lines.push(`  Several builds are mapped: app_map_compare after: <the newer map> (before can be left out) shows what changed between them.`);
+          const about: string[] = [];
+          if (heldIds.length) about.push(`Maps of different repository builds: this project holds repository id ${heldIds.join(', ')}; use a map of it. A project key cannot install another project's build.`);
+          else if (new Set(list.map((e) => e.repositoryId).filter(Boolean)).size > 1) about.push(`Maps of different repository builds: use one whose repository id this project holds (list_applications by package); a project key cannot install another project's build.`);
+          if (builds.size > 1) about.push(`Several builds are mapped: app_map_compare after: <the newer map> (before can be left out) shows what changed between them.`);
+          lines.push(...about.map((t) => `  ${t}`));
+          // The same sentences in the JSON answer: they were only in the text form, so a JSON reader never learned
+          // which repository build this project holds.
+          notes.push(...about.map((t) => (byApp.size > 1 ? `${name}: ${t}` : t)));
         }
-        return respond(outputFormat, { maps: maps.map((e) => ({
-          ...e, ...(held.has(e.jobId) ? { inThisProject: held.get(e.jobId) } : {}), useThis: useful.has(e.jobId),
-          ...(useful.has(e.jobId) ? { useThisBecause: best.get(e.jobId) } : held.get(e.jobId) === false && best.has(e.jobId) ? { notUsedBecause: "another project's build: a project key cannot install it" } : {}),
-        })) }, lines.join('\n'));
+        return respond(outputFormat, {
+          maps: listed.map((e) => ({
+            ...e, ...(held.has(e.jobId) ? { inThisProject: held.get(e.jobId) } : {}), useThis: best.has(e.jobId),
+            ...(best.has(e.jobId) ? { useThisBecause: best.get(e.jobId) } : {}),
+          })),
+          ...(notListed.length ? { notListed, listAll: 'app_map_status app: <package or bundle id> detail: "full" lists every map of that app.' } : {}),
+          ...(notes.length ? { notes } : {}),
+        }, lines.join('\n'));
       }
       const job = jobs.get(jobId);
       if (!job) {
         const saved = loadManifest(jobId);
-        if (saved) { const view = judgeStored(structuredClone(saved)); return respond(outputFormat, { jobId, status: 'done', routesLeft: resumableRoutes(view).length, manifest: detail === 'full' ? view : compactManifest(view) }, summary(view) + guidedOffer(jobId)); }
+        if (saved) { const view = judgeStored(structuredClone(saved)); return respond(outputFormat, { jobId, status: 'done', routesLeft: resumableRoutes(view).length, manifest: detail === 'full' ? withoutAddresses(view) : compactManifest(view) }, summary(view) + guidedOffer(jobId)); }
         return { content: [{ type: 'text', text: `Error: no exploration ${jobId} in this server run or in ${explorationDir()}.` }], isError: true };
       }
       if (cancel && job.status === 'running') {
@@ -629,7 +703,7 @@ export function registerExplorationTools(server: McpServer): void {
       const keptOnCancel = job.status === 'cancelled' && !!job.manifest;
       if (job.status !== 'done' && !keptOnCancel) return respond(outputFormat, { jobId, status: job.status, error: job.error }, `Exploration ${job.status}${job.error ? `: ${job.error}` : ''}.`);
       const view = judgeStored(structuredClone(job.manifest!));
-      return respond(outputFormat, { jobId, status: job.status, routesLeft: resumableRoutes(view).length, manifest: detail === 'full' ? view : compactManifest(view), ...(job.savedTo ? { savedTo: job.savedTo } : {}) }, (keptOnCancel ? 'Exploration cancelled. What it had mapped is kept:\n' : '') + summary(view) + (job.savedTo ? `\nSaved to ${job.savedTo} (no login values in it).` : '') + guidedOffer(jobId));
+      return respond(outputFormat, { jobId, status: job.status, routesLeft: resumableRoutes(view).length, manifest: detail === 'full' ? withoutAddresses(view) : compactManifest(view), ...(job.savedTo ? { savedTo: job.savedTo } : {}) }, (keptOnCancel ? 'Exploration cancelled. What it had mapped is kept:\n' : '') + summary(view) + (job.savedTo ? `\nSaved to ${job.savedTo} (no login values in it).` : '') + guidedOffer(jobId));
     }
   );
 
@@ -664,9 +738,11 @@ export function registerExplorationTools(server: McpServer): void {
         appBuildVersion: z.string().optional(),
       }).optional().describe('Test debugging: record a repair THE USER APPROVED (old step -> new step, shown to them first). Each locator is replaced everywhere the map uses it, the flow keeps the repair with its report and verdict, and the flow\'s test is then regenerated from the map (get_test_boilerplate mapId flows [flowId]) with its use case and expected outcome unchanged. Never a check\'s expected text: a changed check is reported, not repaired.'),
       purposes: z.record(z.string(), z.string()).optional().describe('With accept: { flowId: what the test is for, in THE USER\'S words } ("let a customer pay a bill from checking"). Each generated test states it as its use case, so whoever repairs the test after an app change keeps its intent. Never write one yourself; a flow without one gets a use case derived from the flow.'),
+      view: z.enum(['all', 'runs']).optional().describe('"runs": only the accepted flows and the runs of their tests, for "how did the tests do" (a small answer). Default "all": every proposed flow, accepted ones marked with their runs.'),
+      detail: z.enum(['summary', 'full']).optional().describe('summary (default): per flow its id, title, kind, the data it needs and its drop-downs. full: also each flow\'s steps with locators and its check (large).'),
       outputFormat: outputFormatParam,
     },
-    async ({ jobId: givenId, explorationFile, mapContent, accept, purposes, repair, outputFormat }) => {
+    async ({ jobId: givenId, explorationFile, mapContent, accept, purposes, repair, view: listView, detail, outputFormat }) => {
       let jobId: string;
       let m: Manifest;
       let projectFile: string | undefined;
@@ -710,7 +786,23 @@ export function registerExplorationTools(server: McpServer): void {
         return respond(outputFormat, { jobId, flowId: repair.flowId, replaced: result.replaced, repair: result.record, ...(savedTo ? { savedTo } : {}) }, text);
       }
       const flows = proposeFlows(m);
-      const line = (f: ProposedFlow) => `- ${f.id}: ${f.title}${f.steps.length ? ` — ${f.steps.map((x) => x.label).join(' → ')}` : ''}${f.needsData ? ` — needs test data: ${f.needsData.join(', ')}` : ''}${f.choices ? ` — drop-downs: ${f.choices.map((c) => `${c.field} (shows ${c.shown}${c.options ? `; options: ${c.options.slice(0, 6).join(', ')}${c.options.length > 6 ? ', …' : ''}` : ''})`).join('; ')}` : ''}${f.caution ? ` (${f.caution})` : ''}`;
+      // What is shown never holds an e-mail address (an account screen titled with the signed-in user's address): texts
+      // are masked, and a locator that holds one is not shown. Flow ids and the saved map stay as they are.
+      const shown = <T,>(v: T): T => maskEmailsDeep(v, true);
+      const line = (f: ProposedFlow) => maskEmails(`- ${f.id}: ${f.title}${f.steps.length ? ` — ${f.steps.map((x) => x.label).join(' → ')}` : ''}${f.needsData ? ` — needs test data: ${f.needsData.join(', ')}` : ''}${f.choices ? ` — drop-downs: ${f.choices.map((c) => `${c.field} (shows ${c.shown}${c.options ? `; options: ${c.options.slice(0, 6).join(', ')}${c.options.length > 6 ? ', …' : ''}` : ''})`).join('; ')}` : ''}${f.caution ? ` (${f.caution})` : ''}`);
+      // The JSON list without steps and locators: 50 proposed flows answered 28,851 characters whole, 8,653 as text.
+      // A caution that every flow of a kind shares is given once (cautions), and on a flow only when it differs.
+      const usual = new Map<string, string>();
+      for (const f of flows) if (f.caution && !usual.has(f.kind)) usual.set(f.kind, f.caution);
+      const brief = (f: ProposedFlow, extra: Record<string, unknown> = {}) => shown(detail === 'full' ? { ...f, ...extra } : {
+        id: f.id, title: f.title, kind: f.kind,
+        ...(f.needsData ? { needsData: f.needsData } : {}), ...(f.choices ? { choices: f.choices } : {}),
+        ...(f.caution && f.caution !== usual.get(f.kind) ? { caution: f.caution } : {}), ...extra,
+      });
+      const briefNotes = (list: ProposedFlow[]) => (detail === 'full' ? {} : {
+        ...(list.some((f) => f.caution) ? { cautions: Object.fromEntries([...usual].filter(([k]) => list.some((f) => f.kind === k))) } : {}),
+        fullFlows: 'Steps, locators and checks are left out here: app_map_flows detail: "full" (tests are generated from the map itself, not from this list).',
+      });
       if (!accept) {
         const accepted = new Set((m.acceptedFlows ?? []).map((a) => a.id));
         // The runs of the generated tests, found by their report key (only once flows were accepted).
@@ -736,13 +828,29 @@ export function registerExplorationTools(server: McpServer): void {
         const runLine = (id: string) => { const r = latest.get(id); const n = runs.filter((x) => x.flow === id).length; return r ? `  [accepted; last run ${r.status}, ${n} run(s)]` : runsWhere ? `  [accepted; no run in ${runsWhere}]` : '  [accepted; runs not read]'; };
         // Repairs the user approved (test debugging), newest last: what changed and for which build.
         const repairLine = (id: string) => { const r = m.acceptedFlows?.find((a) => a.id === id)?.repairs ?? []; return r.length ? ` [repaired ${r.length} time(s); last: ${r[r.length - 1].change}${r[r.length - 1].build ? ` for build ${r[r.length - 1].build}` : ''}]` : ''; };
+        const runsSummary = runs.length ? `Runs of the generated tests (report key explorationRun = ${jobId}): ${runs.length}, ${runs.filter((r) => /pass/i.test(r.status)).length} passed. Newest: ${runs.slice(0, 5).map((r) => `#${r.testId} ${r.flow ?? r.name} ${r.status}`).join('; ')}.` : undefined;
+        if (listView === 'runs') {
+          // Only the accepted flows and their runs: "how did the tests do" without every proposal.
+          if (!accepted.size) return respond(outputFormat, { jobId, proposedFlows: flows.length, acceptedFlows: [], runs: [] }, `No flow of ${jobId} is accepted yet, so no test was generated from it. ${flows.length} flow(s) are proposed: call app_map_flows without view to list them for the user.`);
+          const mine = (m.acceptedFlows ?? []).map((a) => {
+            const last = latest.get(a.id);
+            return { id: a.id, title: a.title, ...(a.purpose ? { purpose: a.purpose } : {}), runs: runs.filter((x) => x.flow === a.id).length, ...(last ? { lastRun: { testId: last.testId, status: last.status } } : {}), ...(a.repairs?.length ? { repairs: a.repairs.length } : {}) };
+          });
+          const text = [
+            `${mine.length} accepted flow(s) of ${m.app.appId}${m.app.version ? ` ${m.app.version}` : ''} (${flows.length} proposed; app_map_flows without view lists them all):`,
+            '', ...mine.map((f) => maskEmails(`- ${f.id}: ${f.title}`) + `${runLine(f.id)}${repairLine(f.id)}`),
+            ...(runsSummary ? ['', runsSummary] : []),
+            ...(runsNote ? ['', runsNote] : []),
+          ].join('\n');
+          return respond(outputFormat, { jobId, proposedFlows: flows.length, acceptedFlows: shown(mine), runs, ...(runsNote ? { runsNote } : {}) }, text);
+        }
         const text = [
           `${flows.length} proposed flow(s) for ${m.app.appId}${m.app.version ? ` ${m.app.version}` : ''}. ${accepted.size ? 'Accepted flows show their runs (tests generated with get_test_boilerplate mapId).' : 'Ask the user which to keep, then call again with accept: [ids].'}`,
           '', ...flows.map((f) => line(f) + (accepted.has(f.id) ? runLine(f.id) + repairLine(f.id) : '')),
-          ...(runs.length ? ['', `Runs of the generated tests (report key explorationRun = ${jobId}): ${runs.length}, ${runs.filter((r) => /pass/i.test(r.status)).length} passed. Newest: ${runs.slice(0, 5).map((r) => `#${r.testId} ${r.flow ?? r.name} ${r.status}`).join('; ')}.`] : []),
+          ...(runsSummary ? ['', runsSummary] : []),
           ...(runsNote ? ['', runsNote] : []),
         ].join('\n');
-        return respond(outputFormat, { jobId, flows, ...(m.acceptedFlows ? { acceptedFlows: m.acceptedFlows } : {}), ...(accepted.size ? { runs } : {}), ...(runsNote ? { runsNote } : {}) }, text);
+        return respond(outputFormat, { jobId, flows: flows.map((f) => brief(f, accepted.has(f.id) ? { accepted: true } : {})), ...briefNotes(flows), ...(m.acceptedFlows ? { acceptedFlows: shown(m.acceptedFlows) } : {}), ...(accepted.size ? { runs } : {}), ...(runsNote ? { runsNote } : {}) }, text);
       }
       const unknown = accept.filter((a) => !flows.some((f) => f.id === a));
       if (unknown.length) return { content: [{ type: 'text', text: `Error: unknown flow id(s): ${unknown.join(', ')}. List the proposals first (no accept).` }], isError: true };
@@ -776,11 +884,11 @@ export function registerExplorationTools(server: McpServer): void {
       }
       const chosen = flows.filter((f) => kept.has(f.id));
       const noPurpose = chosen.filter((f) => !kept.get(f.id)?.purpose).map((f) => f.id);
-      const text = [`Accepted ${chosen.length} flow(s)${savedTo ? ` (saved with the exploration: ${savedTo})` : ''}:`, ...chosen.map((f) => line(f) + (kept.get(f.id)?.purpose ? `  [use case: ${kept.get(f.id)!.purpose}]` : '')), '',
+      const text = [`Accepted ${chosen.length} flow(s)${savedTo ? ` (saved with the exploration: ${savedTo})` : ''}:`, ...chosen.map((f) => line(f) + (kept.get(f.id)?.purpose ? maskEmails(`  [use case: ${kept.get(f.id)!.purpose}]`) : '')), '',
         ...(projectNote ? [projectNote, ''] : []),
         ...(noPurpose.length ? [`Ask the user, in their own words, what each of these tests is for (${noPurpose.join(', ')}) and record it with accept + purposes: each test states it as its use case, so a later repair keeps the intent. Without one, a use case is derived from the flow.`, ''] : []),
         'Next: get_test_boilerplate mapId writes one test per accepted flow (each documents its use case, start and expected outcome, and comments every step with its expected result); then validate_test_script. Form flows need the user\'s test data.'].join('\n');
-      return respond(outputFormat, { jobId, accepted: chosen, ...(savedTo ? { savedTo } : {}), ...(projectNote ? { projectFile: projectNote } : {}) }, text);
+      return respond(outputFormat, { jobId, accepted: chosen.map((f) => brief(f, kept.get(f.id)?.purpose ? { purpose: kept.get(f.id)!.purpose } : {})), ...briefNotes(chosen), ...(savedTo ? { savedTo } : {}), ...(projectNote ? { projectFile: projectNote } : {}) }, text);
     }
   );
 
@@ -815,6 +923,7 @@ export function registerExplorationTools(server: McpServer): void {
           ...(picked ? [picked] : []),
           `${c.before.jobId}${ver(c.before)}: ${c.before.screens} screens on ${c.before.device} → ${c.after.jobId}${ver(c.after)}: ${c.after.screens} screens on ${c.after.device}.`,
           ...c.notes,
+          ...(c.generatedIdsIgnored ? [`${c.generatedIdsIgnored} control(s) whose id is generated anew on every run were not compared: such an id is not a locator change.`] : []),
           c.screensAdded.length ? `New screens: ${c.screensAdded.join(', ')}.` : 'No new screens.',
           c.screensGone.length ? `Screens not in the new map: ${c.screensGone.join(', ')}.` : 'No screen went missing.',
           ...(c.screensNotReached.length ? [`Not reached by the new run (it stopped with their routes still to follow, so they are not gone): ${c.screensNotReached.join(', ')}. Resume that run to compare them: start_app_exploration resumeFrom: ${c.after.jobId} (same test login; it asks for the same phone and keeps what it mapped). Do not raise its limits unless the user asks.`] : []),

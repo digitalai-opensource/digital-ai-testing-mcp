@@ -27,6 +27,7 @@ import { registerBoilerplateTools } from '../src/tools/boilerplate-tools.js';
 import { registerWebInspectionTools } from '../src/tools/web-inspection-tools.js';
 import { registerInspectionTools } from '../src/tools/inspection-tools.js';
 import { registerUsageReportTools } from '../src/tools/usage-report-tools.js';
+import { registerDebugTools } from '../src/tools/debug-tools.js';
 import { resetClient, getActiveAuthScheme, getActiveAccessKey, getActiveUrl } from '../src/api/client.js';
 import { setAccessLevelOverrideForTests, type AccessLevel } from '../src/utils/access-level.js';
 import { validateInputPath, validateOutputPath } from '../src/utils/path-guard.js';
@@ -41,6 +42,13 @@ vi.mock('../src/api/reporter-projects.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/api/reporter-projects.js')>()),
   getReporterProjects: async () => reporterProjects.value,
 }));
+
+// A profile whose key setup keeps in the OS keychain (no real keychain is read: only the profile list is replaced).
+const storeProfiles = vi.hoisted(() => ({ value: null as null | Array<{ name: string; url: string; source: 'store'; keyStore: 'os' }> }));
+vi.mock('../src/utils/profile-loader.js', async (importOriginal) => {
+  const m = await importOriginal<typeof import('../src/utils/profile-loader.js')>();
+  return { ...m, listProfiles: () => storeProfiles.value ?? m.listProfiles() };
+});
 
 // Unreachable on purpose — any HTTP attempt fails fast instead of touching live data.
 const FAKE_URL = 'https://unreachable.invalid';
@@ -87,6 +95,7 @@ beforeAll(async () => {
   registerWebInspectionTools(server);
   registerInspectionTools(server);
   registerUsageReportTools(server);
+  registerDebugTools(server);
 
   client = new Client({ name: 'harness-client', version: '0.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -706,6 +715,47 @@ describe('Active-profile credential accessors follow resetClient', () => {
     assert.equal(getActiveAuthScheme(), 'bearer');
     assert.equal(getActiveAccessKey(), FAKE_JWT_KEY);
   });
+});
+
+describe('get_remote_debug_command never puts the access key in its answer', () => {
+  for (const localPlatform of ['windows', 'macos'] as const) {
+    it(`${localPlatform}: the script reads DIGITAL_AI_ACCESS_KEY and holds no key`, async () => {
+      actAs('cloud-admin');
+      const r = await callTool('get_remote_debug_command', { serialNumber: 'TESTSERIAL01', localPlatform, outputFormat: 'json' });
+      const text = textOf(r);
+      assert.ok(!r.isError, text);
+      assert.ok(!text.includes(FAKE_PROJECT_KEY), 'the active key must never appear in the answer');
+      const { scriptContent } = JSON.parse(text) as { scriptContent: string };
+      assert.match(scriptContent, localPlatform === 'windows' ? /\$env:DIGITAL_AI_ACCESS_KEY/ : /\$\{DIGITAL_AI_ACCESS_KEY:-\}/);
+      assert.match(scriptContent, /Set DIGITAL_AI_ACCESS_KEY first/);
+      assert.match(scriptContent, /--serial-number TESTSERIAL01/);
+      assert.doesNotMatch(scriptContent, /find-generic-password|CredRead/, 'a profile from environment variables has no keychain entry');
+    });
+
+    it(`${localPlatform}: a profile whose key is in the OS keychain is read from there when the variable and .env are missing`, async () => {
+      actAs('cloud-admin');
+      const { getActiveProfileName } = await import('../src/api/client.js');
+      const name = getActiveProfileName();
+      storeProfiles.value = [{ name, url: FAKE_URL, source: 'store', keyStore: 'os' }];
+      try {
+        const r = await callTool('get_remote_debug_command', { serialNumber: 'TESTSERIAL01', localPlatform, outputFormat: 'json' });
+        const text = textOf(r);
+        assert.ok(!r.isError, text);
+        assert.ok(!text.includes(FAKE_PROJECT_KEY), 'the active key must never appear in the answer');
+        const { scriptContent } = JSON.parse(text) as { scriptContent: string };
+        const lines = scriptContent.split('\n');
+        const at = (re: RegExp) => lines.findIndex((l) => re.test(l));
+        if (localPlatform === 'windows') {
+          assert.ok(scriptContent.includes(`[DaiRdbCred]::Read('${name}.digital-ai-testing-mcp')`), scriptContent);
+          assert.ok(at(/DaiRdbCred\]::Read/) > at(/\$envFile/), 'the keychain comes after the variable and .env');
+        } else {
+          assert.ok(scriptContent.includes(`security find-generic-password -s 'digital-ai-testing-mcp' -a '${name}' -w`), scriptContent);
+          assert.ok(at(/find-generic-password/) > at(/ENV_FILE=/), 'the keychain comes after the variable and .env');
+        }
+        assert.ok(at(/--access-key/) > at(/Set DIGITAL_AI_ACCESS_KEY first/));
+      } finally { storeProfiles.value = null; }
+    });
+  }
 });
 
 describe('Cloud Admin gating is independent of key format', () => {

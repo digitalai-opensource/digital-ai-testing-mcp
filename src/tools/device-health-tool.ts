@@ -63,7 +63,7 @@ export function registerUnhealthyDevicesTool(server: McpServer): void {
     'Reads reporter runs from the last lookbackHours and, per device: fail ratio, how much of it the platform classified as ' +
     'device/environment/network/framework failures (infraShare), top causes, and tests that FAIL on this device but PASS on ' +
     'another one (the strongest sign the device, not the test, is at fault). Flags devices over failRatioThreshold (with at ' +
-    'least minRuns runs) or with tests that fail only there (that second flag also needs minRuns runs AND at least 2 failures on the device; below that bar the device stays unflagged and notFlaggedBecause says why). Use it when NoSuchElement or timeouts appear on some runs but ' +
+    'least minRuns runs) or with tests that fail only there (that second flag also needs minRuns runs AND at least 2 failures on the device). A fail ratio made almost only of application / assertion / script failures does not flag: those belong to the app or the test. A device that shows a signal but is not flagged for it carries notFlaggedBecause. Use it when NoSuchElement or timeouts appear on some runs but ' +
     'not others. Optional: tag the flagged devices (e.g. "dirty") — pass tag to preview, then tag + confirmTagging: true to ' +
     'apply (a device change; like add_device_tag, available to Cloud Admin and Project Admin). Runs without a device (browser tests) are skipped.',
     {
@@ -137,6 +137,9 @@ export function registerUnhealthyDevicesTool(server: McpServer): void {
           scanCapped: capped,
           baselineFailRatio,
           flaggedCount: flagged.length,
+          // Without these a list of exactly maxResults devices could not be told from a cut one.
+          devicesTotal: devices.length,
+          truncated: devices.length > shown.length,
           devices: shown,
           ...(tagging ? { tagging } : {}),
         };
@@ -157,6 +160,7 @@ export function registerUnhealthyDevicesTool(server: McpServer): void {
           for (const c of d.topCauses) lines.push(`   ${c.count}× ${c.cause}`);
           lines.push('');
         }
+        if (devices.length > shown.length) lines.push(`${shown.length} of ${devices.length} devices shown (maxResults).`, '');
         if (tagging?.applied) {
           const ok = tagging.results!.filter((r) => r.ok).length;
           const bad = tagging.results!.filter((r) => !r.ok);

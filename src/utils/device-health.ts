@@ -9,7 +9,7 @@
  * same window — the test is fine, the device is not.
  */
 
-import { causeGroupKey } from './failure-cause.js';
+import { causeGroupKey, causeQuote } from './failure-cause.js';
 
 export interface RunRecord {
   name: string;
@@ -24,6 +24,15 @@ export interface RunRecord {
 
 export const INFRA_CATEGORIES = new Set(['device', 'environment', 'network', 'framework_error']);
 export const FAILURE_STATUSES = new Set(['Failed', 'Error']);
+/** Failure classes that point at the app or the test, not at the device. */
+export const APP_OR_TEST_CATEGORIES = new Set(['application', 'assertion', 'script']);
+/**
+ * From this share of app / test failures a high fail ratio alone says nothing about the device. Devices were flagged
+ * (and then tagged) at 68% failed where every failure was an app build that needs a newer Android, or one failing
+ * assertion. Below it, infrastructure or unclassified failures are a material part and the ratio still flags.
+ */
+export const APP_OR_TEST_SHARE_BAR = 0.9;
+const CAUSE_QUOTE_MAX = 120;
 
 export interface DeviceHealth {
   serial: string;
@@ -41,7 +50,7 @@ export interface DeviceHealth {
   lastFailure: string | null;
   flagged: boolean;
   reasons: string[];
-  /** Set when failsOnlyHere is non-empty but the device is below the bar for that flag. */
+  /** Set when a signal is present (fail ratio over the threshold, or failsOnlyHere) but the device is not flagged for it. */
   notFlaggedBecause?: string;
 }
 
@@ -77,12 +86,18 @@ export function analyzeDeviceHealth(records: RunRecord[], opts: DeviceHealthOpti
     const failed = runs.filter((r) => FAILURE_STATUSES.has(r.status));
     const categories: Record<string, number> = {};
     const causes = new Map<string, number>();
+    // One real cause per group: the group key replaces run-specific values ("current version is #…"), which read as
+    // a half-masked text when shown.
+    const samples = new Map<string, string>();
     for (const f of failed) {
       const c = f.errorCategory ?? 'unclassified';
       categories[c] = (categories[c] ?? 0) + 1;
-      causes.set(causeKey(f.cause), (causes.get(causeKey(f.cause)) ?? 0) + 1);
+      const key = causeKey(f.cause);
+      causes.set(key, (causes.get(key) ?? 0) + 1);
+      if (f.cause && !samples.has(key)) samples.set(key, f.cause);
     }
     const infra = failed.filter((f) => INFRA_CATEGORIES.has(f.errorCategory ?? '')).length;
+    const appOrTest = failed.filter((f) => APP_OR_TEST_CATEGORIES.has((f.errorCategory ?? '').toLowerCase())).length;
     // A test that never passed HERE but did pass on another device. A flaky test that passes and fails on every
     // device does not qualify — otherwise one flaky test would flag every device it ran on.
     const passedHere = new Set(runs.filter((r) => r.status === 'Passed').map((r) => r.name));
@@ -91,7 +106,9 @@ export function analyzeDeviceHealth(records: RunRecord[], opts: DeviceHealthOpti
     const failRatio = ratio(failed.length, runs.length);
     const reasons: string[] = [];
     const enoughRuns = runs.length >= opts.minRuns;
-    if (enoughRuns && failRatio >= opts.failRatioThreshold) reasons.push(`fail ratio ${Math.round(failRatio * 100)}% ≥ ${Math.round(opts.failRatioThreshold * 100)}%`);
+    const overRatio = failed.length > 0 && failRatio >= opts.failRatioThreshold;
+    const appsOrTestsFault = failed.length > 0 && appOrTest / failed.length >= APP_OR_TEST_SHARE_BAR;
+    if (enoughRuns && overRatio && !appsOrTestsFault) reasons.push(`fail ratio ${Math.round(failRatio * 100)}% ≥ ${Math.round(opts.failRatioThreshold * 100)}%`);
     // A single failure is not evidence — the signal needs at least two failures on this device.
     if (enoughRuns && failed.length >= 2 && failsOnlyHere.length > 0) reasons.push(`${failsOnlyHere.length} test(s) fail here but pass on other devices`);
     const latest = failed.map((f) => f.start_time).sort().at(-1) ?? null;
@@ -104,15 +121,21 @@ export function analyzeDeviceHealth(records: RunRecord[], opts: DeviceHealthOpti
       failRatio,
       infraShare: ratio(infra, failed.length),
       categories,
-      topCauses: [...causes].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([cause, count]) => ({ cause, count })),
+      // Quoted short: three causes of 300 characters each made a 20-device answer 17,800 characters.
+      topCauses: [...causes].sort((a, b) => b[1] - a[1]).slice(0, 3)
+        .map(([key, count]) => ({ cause: samples.has(key) ? causeQuote(samples.get(key)!, CAUSE_QUOTE_MAX) : key, count })),
       failsOnlyHere: failsOnlyHere.slice(0, 10),
       lastFailure: latest,
       flagged: reasons.length > 0,
       reasons,
-      ...(reasons.length === 0 && failsOnlyHere.length > 0
+      ...(reasons.length === 0 && (failsOnlyHere.length > 0 || overRatio)
         ? { notFlaggedBecause: !enoughRuns
-            ? `only ${runs.length} run(s) — fails-only-here needs at least ${opts.minRuns} (minRuns)`
-            : `only ${failed.length} failure — fails-only-here needs at least 2 failures on the device` }
+            ? (failsOnlyHere.length > 0
+              ? `only ${runs.length} run(s) — fails-only-here needs at least ${opts.minRuns} (minRuns)`
+              : `only ${runs.length} run(s): the fail ratio counts from ${opts.minRuns} runs (minRuns)`)
+            : overRatio
+              ? `fail ratio ${Math.round(failRatio * 100)}% is over the threshold, but ${appOrTest} of ${failed.length} failures are classified application / assertion / script: the app's or the test's, not the device's`
+              : `only ${failed.length} failure — fails-only-here needs at least 2 failures on the device` }
         : {}),
     });
   }

@@ -469,7 +469,7 @@ describe('the screen after an action is read in the background', async () => {
     assert.equal(step?.label, 'Settings');
     phone.screen = 'settings';
     const line = recordAfterAction('b2', step);
-    assert.match(line ?? '', /^Map, after the app launch before this action: new screen "Home" \(1 screen mapped\)\./);
+    assert.match(line ?? '', /^Map, after the app launch \(the screen the session was on before this action\): new screen "Home" \(1 screen mapped\)\./);
     await inspectionMapIdle('b2');
     const m = inspectionMapFor('b2')!;
     assert.equal(m.screens.find((s) => s.title === 'Home')!.navigation.find((n) => n.label === 'Settings')!.leadsTo, 'Settings');

@@ -7,9 +7,12 @@
  */
 import { describe, it, beforeAll, afterAll, afterEach } from 'vitest';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { registerInspectionTools, looksLikeTablet, isPhoneForOrientation } from '../src/tools/inspection-tools.js';
 import { setAccessLevelOverrideForTests } from '../src/utils/access-level.js';
-import { isSameActivity, sessionCreateTimeoutMs, deviceQueryLengthError, DEVICE_QUERY_MAX_LENGTH, newSessionWaitSeconds, idleTimeoutSeconds, DEFAULT_IDLE_TIMEOUT_SECONDS } from '../src/api/webdriver.js';
+import { clearIosMinForTests, isSameActivity, sessionCreateTimeoutMs, deviceQueryLengthError, DEVICE_QUERY_MAX_LENGTH, newSessionWaitSeconds, idleTimeoutSeconds, DEFAULT_IDLE_TIMEOUT_SECONDS } from '../src/api/webdriver.js';
 import { startStubApi, connectTools, accountInfo, reply, type StubApi, type ToolClient } from './helpers/offline.js';
 
 let foreground = '.makePaymentView';
@@ -20,14 +23,30 @@ let keyboardHidden = false;
 let keyboardStaysUp = false;
 /** When set, the device record lookup answers with this platform category (otherwise the lookup fails, as before). */
 let deviceCategory: string | null = null;
+/** The active project is an Appium Grid project (the stub then answers JWP-style is not needed: only the mode matters). */
+let gridProject = false;
+/** The repository's builds for GET /api/v1/applications; null = the repository cannot be read (404). */
+let repoApps: unknown[] | null = null;
+/** desiredCapabilities of the last session request. */
+let lastCaps: Record<string, unknown> = {};
 let api: StubApi;
 let tools: ToolClient;
 
 beforeAll(async () => {
   api = await startStubApi((req) => {
-    if (req.path === '/api/v1/users/my-account-info') return accountInfo('Admin', 'Default');
+    if (req.path === '/api/v1/users/my-account-info') return accountInfo('Admin', 'Default', gridProject ? { project: { id: 1, name: 'Default', isAppiumOss: false } } : {});
+    if (req.path === '/api/v1/applications' && repoApps) return repoApps;
     if (req.path === '/wd/hub/session' && req.method === 'POST') {
       const requested = String(req.json.desiredCapabilities?.['digitalai:deviceQuery']);
+      lastCaps = req.json.desiredCapabilities ?? {};
+      // A build that installs only on Android 15: any query that does not ask for it lands on an older phone.
+      if (String(lastCaps.app).startsWith('cloud:com.example.needs15') && !requested.includes("@version>='15.0'")) {
+        return reply(500, { value: { message: 'Could not start appium test. Failed to install app: Failure [INSTALL_FAILED_OLDER_SDK: Requires newer sdk version #35 (current version is #34)]' } });
+      }
+      // An iPhone below the iOS the cloud's automation agent supports, unless the query asks for a newer one.
+      if (lastCaps.platformName === 'iOS' && requested.includes("@os='iOS'") && !requested.includes('@version>=') && String(lastCaps['digitalai:testName']).includes('old iPhone')) {
+        return reply(500, { value: { message: 'Failed to prepare the Appium Infrastructure: runWDA > Cannot start run_wda : Could not install application: java.lang.RuntimeException: DeviceOSVersionTooLow: The device OS version is too low for WebDriverAgentRunner-Runner.app. Have 16.5; need 17.0.' } });
+      }
       if (requested.includes('SLOW')) return new Promise((r) => setTimeout(() => r({}), 400));
       // The platform's own refusals, as they arrive (HTTP 500 with the reason in value.message).
       if (requested.includes('NO_MATCH')) return reply(500, { value: { message: `Could not start appium test. Test request timed out. No available device matching the query: ${requested}` } });
@@ -105,6 +124,19 @@ describe('start_inspection_session reports the screen in front', () => {
       assert.match(String(j.screenNote), /NOT in the foreground: the phone's home screen is \(activity "\.NexusLauncherActivity"\)/);
       assert.match(String(j.screenNote), /launch_app\(packageName: "com\.experitest\.ExperiBank"/);
       assert.doesNotMatch(String(j.screenNote), /resumed|noReset/);
+    } finally {
+      foregroundPackage = 'com.experitest.ExperiBank';
+    }
+  });
+
+  it("an app's own HomeActivity / LauncherActivity with no readable package is not taken for the phone's home screen", async () => {
+    foregroundPackage = '';
+    try {
+      for (const act of ['.ui.HomeActivity', '.LauncherActivity', 'com.experitest.ExperiBank.home.MainActivity']) {
+        foreground = act;
+        const j = await start({ platform: 'android', app: 'cloud:com.experitest.ExperiBank/.LoginActivity', appPackage: 'com.experitest.ExperiBank', appActivity: '.LoginActivity' });
+        assert.doesNotMatch(String(j.screenNote ?? ''), /home screen/, act);
+      }
     } finally {
       foregroundPackage = 'com.experitest.ExperiBank';
     }
@@ -351,5 +383,91 @@ describe('session start limits', () => {
     assert.match(r.text, /Do not retry on the same device/);
     assert.match(r.text, /cloud:com\.example\.bank\/\.Main installs the newest upload of com\.example\.bank/);
     assert.doesNotMatch(r.text, /busy|retry shortly|Diagnostics/);
+  });
+});
+
+describe('start_inspection_session: which build is installed, and the Android it needs', () => {
+  const shop = (id: number, releaseVersion: string, buildVersion: string, uniqueName: string | null, packageName = 'com.example.shop') =>
+    ({ id, name: 'Shop', applicationName: 'Shop', packageName, osType: 'ANDROID', releaseVersion, buildVersion, uniqueName, createdAt: id, projectsInfo: [{ id: 1, name: 'Default' }] });
+  const dataDirBefore = process.env.MCP_DATA_DIR;
+  let dataFolder = '';
+  beforeAll(() => { dataFolder = mkdtempSync(join(tmpdir(), 'dai-start-')); process.env.MCP_DATA_DIR = dataFolder; });
+  afterAll(() => {
+    if (dataDirBefore === undefined) delete process.env.MCP_DATA_DIR; else process.env.MCP_DATA_DIR = dataDirBefore;
+    rmSync(dataFolder, { recursive: true, force: true });
+  });
+  afterEach(() => { gridProject = false; repoApps = null; clearIosMinForTests(); });
+
+  it('Appium Grid: a version is turned into the unique name of the build that has it, and the answer says so', async () => {
+    gridProject = true;
+    repoApps = [shop(30, '3.0', '300', 'shop-3'), shop(20, '2.0', '200', 'shop-2')];
+    const j = await start({ platform: 'android', app: 'cloud:com.example.shop/.Main', appReleaseVersion: '2.0' });
+    assert.equal(lastCaps.app, 'cloud:uniqueName=shop-2');
+    assert.equal(lastCaps.appPackage, 'com.example.shop');
+    assert.equal(lastCaps.appActivity, '.Main');
+    assert.equal(lastCaps['digitalai:appReleaseVersion'], undefined);
+    assert.match(JSON.stringify(j.startNotes), /does not select a build by version.*cloud:uniqueName=shop-2/);
+  });
+
+  it('Appium Grid: a version no build has is refused before any session request, listing the versions', async () => {
+    gridProject = true;
+    repoApps = [shop(30, '3.0', '300', 'shop-3'), shop(20, '2.0', '200', 'shop-2')];
+    setAccessLevelOverrideForTests('cloud-admin');
+    const before = api.requests.filter((r) => r.path === '/wd/hub/session').length;
+    const r = await tools.call('start_inspection_session', { platform: 'android', app: 'cloud:com.example.shop/.Main', appReleaseVersion: '9.9' });
+    assert.equal(r.res.isError, true);
+    assert.match(r.text, /No build of com\.example\.shop in this project has release version 9\.9/);
+    assert.match(r.text, /3\.0 \(build 300\)/);
+    assert.equal(api.requests.filter((x) => x.path === '/wd/hub/session').length, before);
+  });
+
+  it('Appium Server: the version capabilities are sent as before and the repository is not read', async () => {
+    repoApps = [shop(30, '3.0', '300', 'shop-3'), shop(20, '2.0', '200', 'shop-2')];
+    const before = api.requests.filter((r) => r.path === '/api/v1/applications').length;
+    const j = await start({ platform: 'android', app: 'cloud:com.example.shop/.Main', appReleaseVersion: '2.0', appBuildVersion: '200' });
+    assert.equal(lastCaps.app, 'cloud:com.example.shop/.Main');
+    assert.equal(lastCaps['digitalai:appReleaseVersion'], '2.0');
+    assert.equal(lastCaps['digitalai:appBuildVersion'], '200');
+    assert.equal(j.startNotes, undefined);
+    assert.equal(api.requests.filter((r) => r.path === '/api/v1/applications').length, before);
+  });
+
+  it('a failed start teaches what the build needs: the next default query asks for it and says so', async () => {
+    repoApps = [shop(41, '2.0', '2', 'needs15-new', 'com.example.needs15'), shop(40, '1.0', '1', 'needs15-old', 'com.example.needs15')];
+    setAccessLevelOverrideForTests('cloud-admin');
+    const first = await tools.call('start_inspection_session', { platform: 'android', app: 'cloud:com.example.needs15/.Main' });
+    assert.equal(first.res.isError, true);
+    assert.match(first.text, /needs Android 15 \(SDK 35\) or newer/);
+    assert.match(first.text, /resets this phone, so it is refused \(Cleanup\) for a minute or two/);
+    // The same call again: the default query now asks for Android 15, so the start works.
+    const j = await start({ platform: 'android', app: 'cloud:com.example.needs15/.Main' });
+    assert.match(String(lastCaps['digitalai:deviceQuery']), /@category='PHONE' and @version>='15\.0'/);
+    assert.match(JSON.stringify(j.startNotes), /default device query asks for @version>='15\.0'.*learned from a failed install/);
+  });
+
+  it("the requirement belongs to the build: the caller's own query and another build are left alone", async () => {
+    repoApps = [shop(41, '2.0', '2', 'needs15-new', 'com.example.needs15'), shop(40, '1.0', '1', 'needs15-old', 'com.example.needs15')];
+    // An explicit query is the caller's choice, even when the build's requirement is known.
+    setAccessLevelOverrideForTests('cloud-admin');
+    const own = await tools.call('start_inspection_session', { platform: 'android', app: 'cloud:com.example.needs15/.Main', deviceQuery: "@os='android' and @name='Any'" });
+    assert.equal(own.res.isError, true);
+    assert.equal(lastCaps['digitalai:deviceQuery'], "@os='android' and @name='Any'");
+    // A newer upload under the same package is another build: nothing is known about it, so nothing is narrowed.
+    repoApps = [shop(42, '3.0', '3', 'needs15-newest', 'com.example.needs15'), ...repoApps];
+    await tools.call('start_inspection_session', { platform: 'android', app: 'cloud:com.example.needs15/.Main' });
+    assert.doesNotMatch(String(lastCaps['digitalai:deviceQuery']), /@version/);
+  });
+
+  it('an iPhone below the iOS the session needs: both versions and the query, no "retry shortly"; the next default start skips such phones', async () => {
+    setAccessLevelOverrideForTests('cloud-admin');
+    const r = await tools.call('start_inspection_session', { platform: 'ios', testName: 'old iPhone' });
+    assert.equal(r.res.isError, true);
+    assert.match(r.text, /This iPhone runs iOS 16\.5; the Appium version of this session needs iOS 17\.0 or newer/);
+    assert.match(r.text, /@version>='17\.0'/);
+    assert.match(r.text, /Do not retry unchanged/);
+    assert.doesNotMatch(r.text, /retry shortly|Diagnostics|busy/);
+    const j = await start({ platform: 'ios', testName: 'old iPhone' });
+    assert.match(String(lastCaps['digitalai:deviceQuery']), /@os='iOS' and @category='PHONE' and @version>='17\.0'/);
+    assert.match(JSON.stringify(j.startNotes), /earlier start in this server run was refused on an older iPhone/);
   });
 });

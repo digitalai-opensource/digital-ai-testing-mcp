@@ -442,7 +442,7 @@ The ready-made reports follow the same rules, so a number means the same thing i
 
 - Every report states its source, its range and its scope in a source line at the bottom.
 - Reports built from the platform's own counts (trend, breakdown, reliability, readiness, inventory) cover every run in the range. Nothing is sampled.
-- A report that reads individual runs and has to stop at its limit says at the top how many days it actually covers.
+- A report that reads individual runs and has to stop at its limit says at the top how many days it actually covers. When it stops inside a day, it names the time its runs reach back to, draws that day as partial and leaves it out of the daily average, the busiest day and the lowest pass rate; its failure classification counts the same runs as its failure count.
 - When a report joins two things with different scopes, it says so. Device coverage, for example, sets one project's runs against every device your key can see.
 
 **Rates and rankings**

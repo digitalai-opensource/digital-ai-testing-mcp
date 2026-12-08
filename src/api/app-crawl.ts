@@ -8,9 +8,10 @@
  * taps always need the user's confirmation one by one. A login is done only with a test login the user named.
  */
 import { createInspectionSession, swipeScreen, quitInspectionSession, getPageSource, findFirstElementId, tapElement, typeIntoElement, clearElement, pressBack, launchApp, appControl, getForegroundActivity, getForegroundPackage, getForegroundBundleId, adbShell, getAlertInfo, handleAlert, installedAppVersion } from './webdriver.js';
-import { olderSdk } from '../utils/older-sdk.js';
-import { createRecorder, labelOf, fieldLocator as fieldLocatorFor, choiceLocator as choiceLocatorFor } from './map-recorder.js';
-import { parseScreen, rowTemplate, scrolledView, pageHost, hostAllowed, screenSignature, isLoading, hasWords, baseLabel, backControl, systemDialogAnswer, systemPicker, versionFromDumpsys, installedVersion, crashDialog, candidateTaps, locatorFor, loginParts, screenTitle, unsafeStoredRoute, storedSystemPicker, storedHoldsForm, isCommitLabel, isBackRoute, sameKindOfScreen, startShownById, looksLikeCardLabel, maskEmails, isDisplayToggle, type ExplorePlatform, type Locator, type ScreenElement, type TapClass } from '../utils/app-exploration.js';
+import { olderSdk, iosTooOld } from '../utils/older-sdk.js';
+import { createRecorder, labelOf, fieldLocator as fieldLocatorFor, choiceLocator as choiceLocatorFor, SIMILAR_CONTROLS } from './map-recorder.js';
+import { choiceRows } from '../utils/app-exploration.js';
+import { parseScreen, rowTemplate, scrolledView, pageHost, hostAllowed, screenSignature, isLoading, hasWords, baseLabel, backControl, systemDialogAnswer, systemPicker, versionFromDumpsys, installedVersion, crashDialog, candidateTaps, locatorFor, loginParts, screenTitle, unsafeStoredRoute, storedSystemPicker, storedHoldsForm, isCommitLabel, isBackRoute, sameKindOfScreen, startShownById, looksLikeCardLabel, maskEmails, isDisplayToggle, typedInto, looksGeneratedId, type ExplorePlatform, type Locator, type ScreenElement, type TapClass } from '../utils/app-exploration.js';
 
 export interface ExploreTarget {
   platform: ExplorePlatform;
@@ -90,6 +91,8 @@ export interface ManifestScreen {
     by?: 'user' | 'crawl';
     /** A route the user took in a guided session that changed the app (a deliberate write): never replayed automatically. */
     userWrite?: true;
+    /** A row of a list of options with one selected: tapping it chooses that option. Never followed read-only. */
+    selects?: true;
     /** Found below the fold: that many pages down the list. */
     scrollPage?: number;
     /** The way past a first-launch screen: the app may not show that screen again. */
@@ -180,6 +183,8 @@ export function loginMessage(els: ScreenElement[]): string {
 
 /** Rows of one menu that stay on the screen, one after another, before the rest of that menu is left untapped. */
 export const NOOP_ROWS = 3;
+/** Rows of a list judged a menu that led to screens of one kind, before the rest are left as rows of that list. */
+export const SAME_KIND_ROWS = 3;
 
 export const RUN_OUTCOME_NOTE = /The run ended early on |did not get past the login screen|could not be reached again|not explored further \(depth limit|did not close back onto the screen|Give a test login to explore past|after one replay of its route/;
 
@@ -243,7 +248,14 @@ export function reopenForWrites(m: Manifest, allowWritePaths: boolean): number {
     const keep: ManifestScreen['notVisited'] = [];
     for (const c of x.notVisited) {
       if ((c.kind === 'unknown' || c.kind === 'action') && c.locator && /write paths not allowed/.test(c.reason) && !x.navigation.some((r) => r.locator?.value === c.locator!.value)) {
-        x.navigation.push({ label: c.label, locator: c.locator, ...(c.scrollPage ? { scrollPage: c.scrollPage } : {}) });
+        // A collapsed entry ("Go to year 2001 (+19 similar)") keeps one locator: the first control's. Only that one
+        // is followed (accepted: the others are of the same kind); the note keeps how many it stands for.
+        const alike = / \(\+(\d+) similar\)$/.exec(c.label);
+        const label = c.label.replace(SIMILAR_CONTROLS, '');
+        if (alike) m.notes.push(`"${x.title}": "${label}" stands for ${Number(alike[1]) + 1} controls of one kind; only this first one is followed.`);
+        // A row of a list of options stays marked as one: a later read-only run of this map must not follow or replay it.
+        const selects = /row of a list of options/.test(c.reason) ? { selects: true as const } : {};
+        x.navigation.push({ label, locator: c.locator, ...(c.scrollPage ? { scrollPage: c.scrollPage } : {}), ...selects });
         n++;
       } else keep.push(c);
     }
@@ -270,6 +282,8 @@ export function screenAtPath(m: Manifest, prefix: ManifestStep[]): ManifestScree
 export function unsafeStep(step: { label: string; locator: Locator | null }, from: ManifestScreen | undefined, allowWritePaths: boolean): string | undefined {
   const wrote = from?.navigation?.find((n) => n.label === step.label && n.changedData);
   if (wrote && !allowWritePaths) return `following it changed the app (${wrote.changedData})`;
+  // A row of a list of options that a run with write paths recorded as a route: choosing an option is a write.
+  if (!allowWritePaths && from?.navigation?.some((n) => n.selects && n.label === step.label)) return 'it selects an option in a list of options (a setting changes)';
   if (from && isCommitLabel(step.label) && storedHoldsForm(from.notVisited, from.container)) return `"${baseLabel(step.label).replace(/#/g, '').trim() || step.label}" on a screen with a form saves what the form holds`;
   // A locator a write / destructive control of the same screen also has finds whichever comes first: maps made before
   // shared ids were narrowed can hold a navigation label with the id of a write control.
@@ -332,24 +346,41 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
     noReset: !!target.installed,
   }).catch((e: Error) => {
     // Say WHAT was asked for, so a failed start can be acted on.
+    // A server error with no known cause (a build that needs a newer OS, no matching phone, our own timeout) is often
+    // the platform failing to prepare that phone once: the start is tried once more before the job gives up.
+    const retryable = /HTTP 5\d\d|could not forward request/i.test(e.message) && !olderSdk(e.message) && !iosTooOld(e.message)
+      && !/no available device|no device match|could not find.*device|no answer from the platform/i.test(e.message);
     const asked = `device query ${deviceQuery ? `"${deviceQuery}"` : `any free ${p === 'ios' ? 'iPhone' : 'Android phone'}`}${forSamePhone(deviceQuery) || !target.region ? '' : ` in ${target.region}`}`;
     // The build needs a newer Android than the phone has: the message already says what to do; no "try again".
-    if (olderSdk(e.message)) throw new Error(`${e.message} (session start; ${asked}).`);
+    if (olderSdk(e.message) || iosTooOld(e.message)) throw new Error(`${e.message} (session start; ${asked}).`);
+    const failed = (text: string) => Object.assign(new Error(text), { retryable });
     // A session for an exact build that cannot start can fail with a generic 500: name the build and what to try.
     if (/could not forward request|HTTP 500(?!:)/i.test(e.message) && (target.appRef || target.appBuildVersion)) {
-      throw new Error(`${e.message.replace(/ Diagnostics:.*$/s, '')} — the platform could not start a session with this exact build (${target.appRef ?? `version ${target.appReleaseVersion} build ${target.appBuildVersion}`}; ${asked}). If it repeats, the build itself may not install or launch on these phones: try another build of the app, or retry later.`);
+      throw failed(`${e.message.replace(/ Diagnostics:.*$/s, '')} — the platform could not start a session with this exact build (${target.appRef ?? `version ${target.appReleaseVersion} build ${target.appBuildVersion}`}; ${asked}). If it repeats, the build itself may not install or launch on these phones: try another build of the app, or retry later.`);
     }
     if (/no available device|no device match|could not find.*device/i.test(e.message)) {
       throw new Error(`${e.message.replace(/ Diagnostics:.*$/s, '')} — no phone matched the ${asked}. To use a phone from find_available_device, pass deviceQuery "@serialnumber='<its serialNumber>'"; or leave deviceQuery out for any free phone.`);
     }
-    throw new Error(`${e.message.replace(/ Diagnostics:.*$/s, '')} (session start; ${asked}). Try again, or another phone (deviceQuery) if it repeats on the same one.`);
+    throw failed(`${e.message.replace(/ Diagnostics:.*$/s, '')} (session start; ${asked}). Try again, or another phone (deviceQuery) if it repeats on the same one.`);
+  });
+  // One more try for a start the platform could not prepare; a second failure says it happened twice.
+  let retryNote: string | undefined;
+  const openOrRetry = (deviceQuery: string | undefined) => open(deviceQuery).catch(async (e: Error & { retryable?: boolean }) => {
+    if (!e.retryable) throw e;
+    progress('the platform could not prepare a phone for the session; trying once more');
+    return open(deviceQuery).then((s) => {
+      retryNote = `The first session start failed with a platform error (${e.message.replace(/ \(session start;.*$/s, '').replace(/ — .*$/s, '').slice(0, 160)}); the second start worked.`;
+      return s;
+    }, (e2: Error) => {
+      throw new Error(`${e2.message} The platform could not prepare a phone twice in a row: try another phone (deviceQuery, for example "@serialnumber='<serialNumber>'" from find_available_device), or try again later.`);
+    });
   });
   let deviceNote: string | undefined;
   let session;
   if (sameDevice) {
     session = await open(sameDevice).catch((e: Error) => { deviceNote = `The earlier run's phone was not available (${e.message.slice(0, 120)}); another phone was used, so some stored screens may be mapped again.`; return undefined; });
   }
-  session ??= await open(target.deviceQuery);
+  session ??= await openOrRetry(target.deviceQuery);
   const h = session.handle;
   progress(`session started on ${session.deviceName}`);
   const resuming = !!opts.resume;
@@ -378,6 +409,9 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
   manifest.settings = { allowWritePaths: opts.allowWritePaths, maxDepth: opts.maxDepth, ...(domains ? { allowedDomains: domains } : {}), ...(opts.loginRef ? { loginRef: opts.loginRef } : {}), ...(target.deviceQuery ? { deviceQuery: target.deviceQuery } : {}), ...(target.region ? { region: target.region } : {}) };
   if (opts.resume && opts.resume.device.name !== session.deviceName) manifest.notes.push(`Run ${manifest.runs} used ${session.deviceName} (earlier runs: ${opts.resume.device.name}).`);
   if (deviceNote) manifest.notes.push(deviceNote);
+  if (retryNote) manifest.notes.push(retryNote);
+  // What the server changed in the session request (device query narrowed to the Android the build needs, build named).
+  for (const n of session.startNotes ?? []) if (!manifest.notes.includes(n)) manifest.notes.push(n);
   const screensAtStart = manifest.screens.length;
   // The map itself (recognising screens, recording them, the change guard) is the shared recorder (map-recorder.ts).
   const rec = createRecorder({ manifest, platform: p, allowWritePaths: opts.allowWritePaths, domains, inApp: (r) => inApp(r), crashText: (els) => crashDialog(els), progress });
@@ -697,42 +731,81 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
   const scanBelow = async (screen: ManifestScreen) => {
     if (!screen.scrollArea || screen.pages !== undefined) return;
     const area = screen.scrollArea;
-    const seen = new Set([...screen.navigation.flatMap((n) => [n.label, ...(n.rows ?? []).map((r) => r.label)]), ...screen.notVisited.map((n) => n.label)].map((l) => (l.replace(/ \(\+\d+ similar rows\)$/, ''))));
+    const seen = new Set([...screen.navigation.flatMap((n) => [n.label, ...(n.rows ?? []).map((r) => r.label)]), ...screen.notVisited.map((n) => n.label)].map((l) => (l.replace(/ \(\+\d+ similar rows\)$/, '').replace(SIMILAR_CONTROLS, ''))));
+    // The kinds of control the screen has: a label with its numbers left out ("Navigate to year #").
+    const kinds = new Set([...seen].map(baseLabel));
     let prev = await read();
     // Only the screen itself is scanned: a resumed run starts elsewhere, and rows of the screen in front would be filed
     // under this one. Not scanned now = scanned when a visit has brought the phone here.
     if (!isScreen(prev, screen)) return;
     let pages = 0;
     let quiet = 0;
+    // What the advertisements read so far say: a sponsored card cut by a page is still known by its words on the next.
+    let ads = candidateTaps(prev.els, opts.allowWritePaths).ads;
     for (let page = 1; page <= MAX_SCROLL_PAGES && !overBudget(); page++) {
       tick(`reading "${screen.title}" below the fold (page ${page})`);
       if (!(await swipePage(area, true))) break;
       const cur = await settle();
       if (!inApp(cur) || shows(cur) === shows(prev)) break;
       pages = page;
-      const { taps, unvisited } = candidateTaps(cur.els, opts.allowWritePaths);
+      const found = candidateTaps(cur.els, opts.allowWritePaths, ads);
+      const { taps, unvisited } = found;
+      ads = found.ads;
+      // Rows of a list of options found below the fold (followed only with write paths): marked like the recorder's.
+      const optionsBelow = choiceRows(cur.els);
       let added = 0;
+      let routes = 0;
       for (const e of taps.flatMap((t) => [t.element, ...(t.siblings ?? [])])) {
         const label = labelOf(e);
         const locator = label ? locatorFor(e, p, cur.els) : null;
         if (!label || !locator || seen.has(label)) continue;
-        seen.add(label); added++;
+        // A row cut by the fold shows no words yet and was listed under its id, a generated one ("tx.<uuid>"); drawn in
+        // full it has words. The same row was then listed twice, once under the raw id: the entry gets
+        // its words, and the locator built from them.
+        const idLabel = e.id && looksGeneratedId(e.id) ? e.id.slice(0, 60) : '';
+        if (idLabel && label !== idLabel && seen.has(idLabel)) {
+          const stale = [...screen.navigation.filter((n) => !n.leadsTo && !n.note), ...screen.navigation.flatMap((n) => [...(n.rows ?? []), ...(n.rowProbe?.rest ?? [])])].find((r) => r.label === idLabel);
+          if (stale) { stale.label = label; stale.locator = locator; stale.scrollPage = page; seen.add(label); continue; }
+        }
+        seen.add(label); kinds.add(baseLabel(label)); added++; routes++;
         const tpl = e.inList || e.row ? rowTemplate(e) : undefined;
         const group = tpl ? screen.navigation.find((n) => n.template === tpl) : undefined;
         if (group) (group.rows ??= []).push({ label, locator, scrollPage: page });
-        else screen.navigation.push({ label, locator, scrollPage: page, ...(tpl ? { template: tpl } : {}), ...(hasWords(e) ? {} : { unlabeled: true as const }) });
+        else screen.navigation.push({ label, locator, scrollPage: page, ...(tpl ? { template: tpl } : {}), ...(hasWords(e) ? {} : { unlabeled: true as const }), ...(optionsBelow.has(e) ? { selects: true as const } : {}) });
       }
+      const fresh: ManifestScreen['notVisited'] = [];
+      // Controls that belong to an entry the first screenful already collapsed ("Go to year 2001 (+5 similar)"): they
+      // raise that entry's count, and are not listed one by one beside it.
+      const again: Array<{ entry: ManifestScreen['notVisited'][number]; label: string }> = [];
       for (const u of unvisited) {
         const label = labelOf(u.element);
-        if (!label || seen.has(label)) continue;
-        seen.add(label); added++;
+        if (!label || seen.has(label) || fresh.some((n) => n.label === label) || again.some((a) => a.label === label)) continue;
+        const entry = u.kind === 'action' || u.kind === 'unknown'
+          ? screen.notVisited.find((n) => n.kind === u.kind && SIMILAR_CONTROLS.test(n.label) && baseLabel(n.label.replace(SIMILAR_CONTROLS, '')) === baseLabel(label))
+          : undefined;
+        if (entry) { again.push({ entry, label }); continue; }
         // As on the first screenful: a field by its id or caption, a drop-down never by the value it shows. A locator by
         // position counts only the fields this page shows, so a test could not scroll to it: none is kept then.
         const own = u.kind === 'input' ? fieldLocator(cur.els, u.element) : u.kind === 'choice' ? choiceLocator(cur.els, u.element) : locatorFor(u.element, p, cur.els);
         const loc = own && !own.value.startsWith('(//') ? own : null;
         const field = (u.kind === 'input' || u.kind === 'choice') && u.element.caption && u.element.caption !== label ? u.element.caption.slice(0, 60) : undefined;
-        screen.notVisited.push({ label, kind: u.kind, reason: u.reason, ...(loc ? { locator: loc } : {}), ...(field ? { field } : {}), scrollPage: page });
+        fresh.push({ label, kind: u.kind, reason: u.reason, ...(loc ? { locator: loc } : {}), ...(field ? { field } : {}), scrollPage: page });
       }
+      // A page that adds no route and only controls of a kind the screen already has (the same label once its numbers
+      // are left out) is more of one list the crawl does not tap: a date picker's year list was read to the end, 8 pages
+      // and 78 "Navigate to year …" controls, for 7 minutes of a 30-minute run.
+      // Only controls the crawl lists and leaves (kinds action and unknown): a field, a drop-down or a destructive control
+      // is listed one by one, so a page of "Address line 2" fields is read on (the form's submit is further down).
+      const more = fresh.length + again.length;
+      if (!routes && more && fresh.every((n) => (n.kind === 'action' || n.kind === 'unknown') && kinds.has(baseLabel(n.label)))) {
+        manifest.notes.push(`"${screen.title}": its list goes on with more controls like "${(fresh[0] ?? again[0]).label}" (${more} on page ${page}): more of the same, not read further.`);
+        break;
+      }
+      for (const a of again) {
+        seen.add(a.label); added++;
+        a.entry.label = a.entry.label.replace(/ \(\+(\d+) similar\)$/, (_m, c: string) => ` (+${Number(c) + 1} similar)`);
+      }
+      for (const n of fresh) { seen.add(n.label); kinds.add(baseLabel(n.label)); added++; screen.notVisited.push(n); }
       // Two pages with nothing new: the rest of the list repeats what was seen (an endless feed).
       quiet = added ? 0 : quiet + 1;
       if (quiet >= 2) break;
@@ -847,6 +920,16 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
         }
         here = back;
       }
+      // The screen as it is now: a stored route (a map made before options were recognised, or by another rule set) that
+      // is a row of a list of options with one selected is not tapped read-only. Three such rows were tapped on a
+      // preferences screen and the phone was left with another setting.
+      if (!opts.allowWritePaths) {
+        const at = nav.locator.value;
+        if ([...choiceRows(here.els)].some((e) => locatorFor(e, p, here.els)?.value === at)) {
+          nav.note = 'not tapped: it selects an option in a list of options (a setting changes; write paths not allowed for this session)';
+          continue;
+        }
+      }
       tick(`following "${nav.label}" on "${screen.title}"`);
       const next = await tapBy(nav.locator, here.sig, nav.scrollPage ? { page: nav.scrollPage, area: screen.scrollArea } : undefined);
       if (!next) { nav.note = lastTapError ? `the tap was refused (${lastTapError})` : 'not found when tapped'; continue; }
@@ -885,6 +968,17 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
       if (site && domains && !hostAllowed(site, domains)) {
         nav.note = `opens ${site}: outside the allowed domains (${domains.join(', ')}), not followed`;
         await goBack();
+        continue;
+      }
+      // A tap that typed into a field (an on-screen key the word rules do not know, a "use maximum" button) made a state of
+      // this screen, not a screen of its own: a decimal-point key left "0." in an amount field and the result was recorded
+      // as "<title> (Decimal point .)", with flows of its own. The crawl never types: the route is noted, so no later run
+      // taps it, and the app is relaunched so nothing typed stays in the form (a filled form can enable its submit).
+      const typed = screenTitle(next.els) === screenTitle(here.els) ? typedInto(here.els, next.els) : null;
+      if (typed) {
+        nav.note = `types into the field "${typed.field}": not tapped again (the crawl never types)`;
+        manifest.notes.push(`Tapping "${nav.label}" on "${screen.title}" typed into the field "${typed.field}"${typed.shows ? ` (it then showed "${typed.shows}")` : ''}: a state of that screen, not a screen of its own. The app was relaunched so nothing typed stays, and the control is not tapped again.`);
+        await relaunch(screen.path);
         continue;
       }
       if (isScreen(next, screen)) {
@@ -954,6 +1048,7 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
           }
         }
         if (!stop) expandMenu(nav, screen);
+        if (!stop) menuOfOneKind(nav, screen);
         if (!stop) tick(`"${nav.label.slice(0, 60)}" on "${screen.title}": ${nav.leadsTo ? `leads to "${nav.leadsTo}"` : nav.note ?? 'followed'}`);
       }
     }
@@ -977,7 +1072,7 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
       const [second, ...rest] = nav.rows;
       delete nav.rows;
       // The probe carries the list's template: rows of one list that stay put are counted together (NOOP_ROWS).
-      screen.navigation.splice(at + 1, 0, { label: second.label, locator: second.locator, ...(second.scrollPage ? { scrollPage: second.scrollPage } : {}), ...(nav.template ? { template: nav.template } : {}), rowProbe: { first: nav.leadsTo ?? '', rest } });
+      screen.navigation.splice(at + 1, 0, { label: second.label, locator: second.locator, ...(second.scrollPage ? { scrollPage: second.scrollPage } : {}), ...(nav.template ? { template: nav.template } : {}), ...(nav.selects ? { selects: true as const } : {}), rowProbe: { first: nav.leadsTo ?? '', rest } });
     } else if (nav.rowProbe) {
       const { first, rest } = nav.rowProbe;
       const probes = nav.rowProbe.probes ?? 1;
@@ -986,7 +1081,7 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
       // (a menu's first rows can open other apps).
       if (!nav.leadsTo && rest.length && probes < 3) {
         const [next, ...more] = rest;
-        screen.navigation.splice(at + 1, 0, { label: next.label, locator: next.locator, ...(next.scrollPage ? { scrollPage: next.scrollPage } : {}), ...(nav.template ? { template: nav.template } : {}), rowProbe: { first, rest: more, probes: probes + 1 } });
+        screen.navigation.splice(at + 1, 0, { label: next.label, locator: next.locator, ...(next.scrollPage ? { scrollPage: next.scrollPage } : {}), ...(nav.template ? { template: nav.template } : {}), ...(nav.selects ? { selects: true as const } : {}), rowProbe: { first, rest: more, probes: probes + 1 } });
         return;
       }
       // Another kind of screen than the first row's: a menu. Screens of one template differ in title (each transaction's
@@ -995,10 +1090,32 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
       const a = byTitle(first), b = nav.leadsTo ? byTitle(nav.leadsTo) : undefined;
       const sameKind = !!a && !!b && (a === b || sameKindOfScreen(a, b));
       if (nav.leadsTo && nav.leadsTo !== first && rest.length && !sameKind) {
-        screen.navigation.splice(at + 1, 0, ...rest.map((r) => ({ label: r.label, locator: r.locator, ...(r.scrollPage ? { scrollPage: r.scrollPage } : {}), menuOf: first || nav.label })));
+        screen.navigation.splice(at + 1, 0, ...rest.map((r) => ({ label: r.label, locator: r.locator, ...(r.scrollPage ? { scrollPage: r.scrollPage } : {}), ...(nav.selects ? { selects: true as const } : {}), menuOf: first || nav.label })));
         manifest.notes.push(`"${screen.title}": its list is a menu ("${nav.label}" leads elsewhere than the first row): every row is followed.`);
       }
     }
+  };
+
+  /**
+   * A list judged a menu whose rows lead to screens of one kind is a list after all: a list of transactions whose first
+   * row (a pending one) opened a detail screen unlike the second's had every row followed, 17 detail screens of one kind
+   * in a budget of 40, and whole areas of the app were never opened. Once SAME_KIND_ROWS followed rows of the list have
+   * led to screens of one kind, the rows not yet followed are left, with a note.
+   */
+  const menuOfOneKind = (nav: ManifestScreen['navigation'][number], screen: ManifestScreen) => {
+    if (!nav.menuOf || !nav.leadsTo) return;
+    const byTitle = (t?: string) => (t ? manifest.screens.find((x) => x.title === t) : undefined);
+    const mine = byTitle(nav.leadsTo);
+    if (!mine) return;
+    // The rows of this list: its first row and the probes (they carry the list's template), and the rows the menu added.
+    const firstRow = screen.navigation.find((n) => !!n.template && !n.menuOf && (n.leadsTo === nav.menuOf || n.label === nav.menuOf));
+    const rows = screen.navigation.filter((n) => n.leadsTo && (n.menuOf === nav.menuOf || (!!firstRow && !n.menuOf && n.template === firstRow.template)));
+    const alike = rows.map((n) => byTitle(n.leadsTo)).filter((x): x is ManifestScreen => !!x && (x === mine || sameKindOfScreen(x, mine)));
+    if (alike.length < SAME_KIND_ROWS) return;
+    const left = screen.navigation.filter((n) => n.menuOf === nav.menuOf && !n.leadsTo && !n.note);
+    if (!left.length) return;
+    for (const n of left) n.note = `not tapped: a row of a list (${SAME_KIND_ROWS} rows of it led to screens of one kind)`;
+    manifest.notes.push(`"${screen.title}": ${SAME_KIND_ROWS} rows of its list led to screens of one kind (${[...new Set(alike.map((x) => `"${x.title}"`))].slice(0, 3).join(', ')}): the other ${left.length} are rows of that list and were not followed.`);
   };
 
   try {

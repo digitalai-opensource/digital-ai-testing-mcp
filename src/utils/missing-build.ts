@@ -17,7 +17,8 @@ export interface SameApp { platform: 'android' | 'ios'; id: string }
 
 export async function missingBuildText(repoId: number, message: string, subject: 'application' | 'explored build', sameApp?: SameApp): Promise<string> {
   const what = subject === 'application' ? `Application ${repoId}` : `The explored build (repository id ${repoId})`;
-  if (!BUILD_NOT_FOUND_RE.test(message)) return `${what} could not be read: ${message}. Check the connection, then verify the app with list_applications.`;
+  // The failed call's own name ("getApplicationInfo failed:") is this server's code, not something the reader can act on.
+  if (!BUILD_NOT_FOUND_RE.test(message)) return `${what} could not be read: ${message.replace(/^get\w+ failed:\s*/, '').replace(/[.\s]+$/, '')}. Check the connection, then verify the app with list_applications.`;
   const level = await getAccessInfo().then((a) => a.level).catch(() => 'unknown' as const);
   if (level === 'cloud-admin') {
     return `${what} is not in the repository (deleted, or the id is wrong): a Cloud Admin key sees every project's builds. list_applications shows the builds there; upload the build again if it is needed.`;
@@ -57,10 +58,13 @@ async function buildsOf(app: SameApp) {
 
 /**
  * The repository ids of one app the key can read. A project key's list is its own project's builds, so this tells which
- * copy of a version (two projects each hold one) the active project can install. Undefined when the lookup fails.
+ * copy of a version (two projects each hold one) the active project can install. Undefined when the lookup fails, and
+ * for a Cloud Admin key: its list holds every project's builds, so it cannot tell which copy is this project's.
  */
 export async function projectBuildIdsOf(app: SameApp): Promise<Set<number> | undefined> {
   try {
+    const level = await getAccessInfo().then((a) => a.level).catch(() => 'unknown' as const);
+    if (level === 'cloud-admin') return undefined;
     const all = await buildsOf(app);
     return all ? new Set(all.map((a) => a.id)) : undefined;
   } catch {

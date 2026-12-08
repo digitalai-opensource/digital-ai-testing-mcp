@@ -35,6 +35,10 @@ const DECLARED = ['android.permission.INTERNET', 'android.permission.READ_EXTERN
 const granted = new Set(['android.permission.INTERNET']);
 const findBodies: Array<{ using: string; value: string }> = [];
 const actionBodies: unknown[] = [];
+/** The camera injection command succeeds while set (the default answer is "application is not instrumented"). */
+let captureOk = false;
+/** What the application repository answers; null = it cannot be read. */
+let appRecords: unknown[] | null = null;
 
 beforeAll(async () => {
   setDeepLinkSettleForTests(0);
@@ -88,6 +92,7 @@ beforeAll(async () => {
       if (script === 'mobile: alert') return { value: (args[0] as { action: string }).action === 'getButtons' ? ['Yes', 'No'] : null };
       if (script === 'seetest:client.getNetworkConnection') return { value: netState[String(args[0])] ?? false };
       if (script === 'seetest:client.setNetworkConnection') { netState[String(args[0])] = args[1] === true; return { value: { message: null } }; }
+      if (script === 'seetest:client.simulateCapture' && captureOk) return { value: null };
       if (script === 'seetest:client.simulateCapture') return reply(404, { value: { error: 'unknown command', message: 'Failed to execute simulateCapture(): application is not instrumented' } });
       if (script === 'seetest:client.endPerformanceTransaction') return { value: { transactionId: 99, transactionName: args[0] } };
       const ios = req.path.includes('/ios-1/');
@@ -108,6 +113,7 @@ beforeAll(async () => {
     }
     if (/\/elements$/.test(req.path)) { findBodies.push(req.json as { using: string; value: string }); return { value: [{ 'element-6066-11e4-a52e-4f735466cecf': 'el-1' }] }; }
     if (/\/actions$/.test(req.path)) { actionBodies.push(req.json); return { value: null }; }
+    if (req.path === '/api/v1/applications') return appRecords ?? undefined;
     if (req.path === '/api/v1/files') return { status: 'SUCCESS', data: [{ id: 501, uniqueName: 'mcp-har-x.har', size: 290, projectName: 'Default', extension: 'har' }, { id: 502, uniqueName: 'runlog.log', size: 33000, projectName: 'Default', extension: 'log' }, { id: 503, uniqueName: 'emptylog.log', size: 104, projectName: 'Default', extension: 'log' }], code: 'OK' };
     if (req.path === '/reporter/api/tests/delete') return deleteFails ? reply(400, { message: 'org.hibernate.TransientPropertyValueException: Persistent instance of Attachment references an unsaved transient instance of TestTransactionServer' }) : {};
     if (/\/alert\/text$/.test(req.path)) return alertOpen ? { value: 'Are you sure you want to send payment?' } : reply(404, { value: { error: 'no such alert', message: 'An attempt was made to operate on a modal dialog when one was not open' } });
@@ -129,7 +135,7 @@ afterAll(async () => {
   await tools.close();
   await api.close();
 });
-beforeEach(() => { executed.length = 0; sessionBodies.length = 0; locked = false; alertOpen = true; deleteFails = false; appearance = 'light'; gridExecuted.length = 0; netState.bluetooth = false; authReply = { value: { message: null } }; });
+beforeEach(() => { executed.length = 0; sessionBodies.length = 0; locked = false; alertOpen = true; deleteFails = false; appearance = 'light'; gridExecuted.length = 0; netState.bluetooth = false; authReply = { value: { message: null } }; captureOk = false; appRecords = null; });
 
 async function session(platform: 'ios' | 'android', extra: Record<string, unknown> = {}): Promise<string> {
   return (await tools.callJson('start_inspection_session', { platform, ...extra })).handle as string;
@@ -175,6 +181,9 @@ describe('mock_authentication', () => {
     const r = await tools.call('mock_authentication', { handle: h, reply: 'success', delay: 250 });
     assert.equal(r.res.isError, undefined, r.text);
     assert.deepEqual(executed[0], { script: 'seetest:client.setAuthenticationReply', args: ['AUTHENTICATION_SUCCEEDED', 250] });
+    // The platform accepts the reply for a build uploaded without the option too: the answer says what to check.
+    assert.match(r.text, /If the system prompt still appears, the build was uploaded without touchId: upload it again with touchId: true under a new unique name and install it with instrument: true/);
+    assert.doesNotMatch((await tools.call('mock_authentication', { handle: h, reply: 'clear' })).text, /touchId/);
     await tools.call('stop_inspection_session', { handle: h });
   });
 
@@ -439,6 +448,51 @@ describe('release-3 session tools', () => {
     await tools.call('stop_inspection_session', { handle: h });
   });
 
+  it('inject_camera_image warns when the build the session started from has no camera support, and reads the record once', async () => {
+    // The platform answers "armed" for such a build too, and the capture is the real camera.
+    const build = (id: number, cameraSupport: boolean) => ({ id, osType: 'ANDROID', packageName: 'com.example.scan', cameraSupport, createdAt: id });
+    const lookups = () => api.requests.filter((q) => q.path === '/api/v1/applications').length;
+    const start = () => session('android', { app: 'cloud:com.example.scan', appPackage: 'com.example.scan' });
+    captureOk = true;
+    appRecords = [build(5, false)];
+    let h = await start();
+    const before = lookups();
+    let r = await tools.call('inject_camera_image', { handle: h, source: 'cloud:cheque.png' });
+    assert.equal(r.res.isError, undefined, r.text);
+    assert.match(r.text, /uploaded without the camera option \(its record says cameraSupport false\): the capture will be the real camera/);
+    assert.match(r.text, /camera: true under a new unique name/);
+    assert.doesNotMatch(r.text, /armed/);
+    await tools.call('inject_camera_image', { handle: h, source: 'cloud:cheque.png' });
+    assert.equal(lookups(), before + 1, 'one lookup per session');
+    await tools.call('stop_inspection_session', { handle: h });
+
+    appRecords = [build(6, true)];
+    h = await start();
+    r = await tools.call('inject_camera_image', { handle: h, source: 'cloud:cheque.png' });
+    assert.match(r.text, /Camera injection armed/);
+    assert.doesNotMatch(r.text, /real camera/);
+    await tools.call('stop_inspection_session', { handle: h });
+
+    // Uploads of the package that disagree: which one is installed is not known.
+    appRecords = [build(7, true), build(8, false)];
+    h = await start();
+    r = await tools.call('inject_camera_image', { handle: h, source: 'cloud:cheque.png' });
+    assert.match(r.text, /armed.* If the capture is the real camera, the build was uploaded without camera: true/);
+    await tools.call('stop_inspection_session', { handle: h });
+  });
+
+  it('inject_camera_image on a session that names no repository build says what to check, without a lookup', async () => {
+    captureOk = true;
+    appRecords = [{ id: 5, osType: 'ANDROID', packageName: 'com.example.scan', cameraSupport: false }];
+    const h = await session('android');
+    const before = api.requests.filter((q) => q.path === '/api/v1/applications').length;
+    const r = await tools.call('inject_camera_image', { handle: h, source: 'cloud:cheque.png' });
+    assert.match(r.text, /Camera injection armed/);
+    assert.match(r.text, /If the capture is the real camera, the build was uploaded without camera: true \(get_application_info shows cameraSupport\)/);
+    assert.equal(api.requests.filter((q) => q.path === '/api/v1/applications').length, before);
+    await tools.call('stop_inspection_session', { handle: h });
+  });
+
   it('app_control clear_web_cache sends the 0-arg hybridClearCache', async () => {
     const h = await session('android');
     const r = await tools.call('app_control', { handle: h, action: 'clear_web_cache' });
@@ -563,7 +617,8 @@ describe('best-practice inspection additions', () => {
     const ios = await session('ios');
     r = await tools.call('app_control', { handle: ios, action: 'permissions', packageName: 'com.experitest.ExperiBank' });
     assert.equal(r.res.isError, true);
-    assert.match(r.text, /Android Appium Server feature/);
+    assert.match(r.text, /On iOS the system permission dialog/);
+    assert.doesNotMatch(r.text, /Appium Grid/);
     await tools.call('stop_inspection_session', { handle: ios });
   });
 

@@ -132,6 +132,44 @@ describe('selection parsing and module coverage', () => {
     assert.deepEqual(core.unknown, [], '"core" is a valid keyword, not an unknown toolset');
   });
 
+  it('server instructions: the test-authoring policy and the store-install pointer arrive before 4,096 characters, feedback reporting on or off', async () => {
+    const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    for (const feedback of ['false', 'true']) {
+      const cwd = mkdtempSync(join(tmpdir(), 'dai-instructions-'));
+      const env: Record<string, string> = {};
+      for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !/^(DIGITAL_AI_|DAI_PROFILE_|MCP_)/.test(k)) env[k] = v;
+      Object.assign(env, {
+        DIGITAL_AI_BASE_URL: 'http://127.0.0.1:9', DIGITAL_AI_ACCESS_KEY: 'aut_1_instructionsTestKey', MCP_CREDENTIAL_STORE: 'off',
+        MCP_UPDATE_CHECK: 'false', MCP_FEEDBACK_REPORTING: feedback, MCP_DEPLOYMENT_MODE: 'local', MCP_FEEDBACK_DIR: cwd,
+      });
+      const entry = join(__dirname, '..', 'src', 'index.ts');
+      const client = new Client({ name: 'instructions-test', version: '1.0.0' });
+      await client.connect(new StdioClientTransport({ command: process.execPath, args: ['--import', import.meta.resolve('tsx'), entry], env, cwd, stderr: 'ignore' }));
+      try {
+        const kept = (client.getInstructions() ?? '').slice(0, 4096);
+        // With feedback reporting on (a mode for testers) its block comes first and the project rule may fall past the cut:
+        // switch_environment's own description carries that rule.
+        for (const part of ['TEST-AUTHORING POLICY', 'LOCATORS AND WAITS', 'APP NOT IN REPOSITORY', ...(feedback === 'false' ? ['list_environments shows them)'] : [])]) {
+          assert.ok(kept.includes(part), `feedback ${feedback}: "${part}" is inside the first 4,096 characters`);
+        }
+        if (feedback === 'true') assert.match(kept, /^FEEDBACK REPORTING IS ON/);
+      } finally { await client.close(); rmSync(cwd, { recursive: true, force: true }); }
+    }
+  }, 60_000);
+
+  it('every tool description and parameter description stays under 4,096 characters (some clients cut there)', async () => {
+    const { list } = await boot(undefined);
+    const tooLong: string[] = [];
+    for (const t of await list()) {
+      if ((t.description ?? '').length >= 4096) tooLong.push(`${t.name} ${t.description?.length}`);
+      const props = (t.inputSchema as { properties?: Record<string, { description?: string }> }).properties ?? {};
+      for (const [k, v] of Object.entries(props)) if ((v.description ?? '').length >= 4096) tooLong.push(`${t.name}.${k}`);
+    }
+    assert.deepEqual(tooLong, []);
+  });
+
   it('every tool module registered in src/index.ts belongs to exactly one toolset (or the core)', () => {
     const index = readFileSync(join(__dirname, '..', 'src', 'index.ts'), 'utf8');
     const registered = [...index.matchAll(/\[\s*'([a-z-]+)',\s*(?:register\w+|makeToolsetTools)/g)].map((m) => m[1]);

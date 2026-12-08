@@ -8,6 +8,9 @@ import {
   formatTransaction,
 } from '../utils/response-formatter.js';
 import { applyMaxResults, appendTruncationNotice, withPaging } from '../utils/pagination.js';
+import { fitRows, budgetNote, writeRowsFile } from '../utils/response-budget.js';
+import { serverFsOutputParam } from '../utils/locality.js';
+import { validateOutputPath } from '../utils/path-guard.js';
 import { outputFormatParam, respond } from '../utils/output-format.js';
 import { METRIC_SEMANTICS } from '../utils/metric-semantics.js';
 import type { Transaction } from '../types/digital-ai.js';
@@ -41,11 +44,15 @@ export function registerTransactionTools(server: McpServer): void {
       minDurationMs: z.number().optional().describe('Minimum transaction duration in milliseconds.'),
       maxDurationMs: z.number().optional().describe('Maximum transaction duration in milliseconds.'),
       projectId: z.number().int().optional().describe('Filter by project ID.'),
-      maxResults: z.number().optional().default(50).describe('Maximum number of results to return (default: 50).'),
+      maxResults: z.number().optional().default(50).describe('Maximum number of results to return (default: 50, at most 500).'),
+      outputPath: z.string().optional().describe('Write EVERY matching transaction to this file (.csv, else JSON) and return only where and how many; maxResults and the answer size limit do not apply to the file. ' + serverFsOutputParam()),
       outputFormat: outputFormatParam,
     },
-    async ({ appName, appVersion, transactionName, deviceOs, deviceName, networkProfile, startDate, endDate, minDurationMs, maxDurationMs, projectId, maxResults, outputFormat }) => {
+    async ({ appName, appVersion, transactionName, deviceOs, deviceName, networkProfile, startDate, endDate, minDurationMs, maxDurationMs, projectId, maxResults, outputPath, outputFormat }) => {
       try {
+        // A path the file cannot be written to is refused before the transactions are fetched, not after.
+        const pathError = outputPath ? validateOutputPath(outputPath) : null;
+        if (pathError) return { content: [{ type: 'text', text: pathError }], isError: true };
         let txs = await listTransactions();
 
         if (appName) {
@@ -96,12 +103,7 @@ export function registerTransactionTools(server: McpServer): void {
         // Sort newest first by default
         txs = [...txs].sort((a, b) => new Date(b.startTime).getTime() - new Date(a.startTime).getTime());
 
-        const paged = applyMaxResults(txs, maxResults);
-        const structured = {
-          total: paged.total,
-          returned: paged.returned,
-          truncated: paged.truncated,
-          transactions: paged.items.map(t => ({
+        const row = (t: Transaction) => ({
             id: t.id,
             name: t.name,
             appName: t.appName,
@@ -123,13 +125,38 @@ export function registerTransactionTools(server: McpServer): void {
             speedIndex: t.speedIndex,
             testId: t.testId,
             projectId: t.projectId,
-          })),
-        };
-        const humanText = appendTruncationNotice(
-          `Found ${paged.total} transaction(s):\n\n${formatTransactionList(paged.items)}`,
-          paged
+          });
+
+        // The file route: every match in a file; the answer says where and how many.
+        if (outputPath) {
+          const err = await writeRowsFile(outputPath, txs.map(row), { total: txs.length, metricSemantics: METRIC_SEMANTICS });
+          if (err) return { content: [{ type: 'text', text: err }], isError: true };
+          return respond(outputFormat, { total: txs.length, writtenTo: outputPath, rowsWritten: txs.length },
+            `${txs.length} transaction(s) written to ${outputPath}.`);
+        }
+
+        let paged = applyMaxResults(txs, maxResults);
+        const build = (items: Transaction[]) => ({
+          total: paged.total,
+          returned: items.length,
+          truncated: items.length < paged.total,
+          transactions: items.map(row),
+        });
+        const human = (items: Transaction[], p: typeof paged) => appendTruncationNotice(
+          `Found ${p.total} transaction(s):\n\n${formatTransactionList(items)}`,
+          p
         );
-        return respond(outputFormat, { ...withPaging(structured, paged), metricSemantics: METRIC_SEMANTICS }, humanText);
+        // The answer size limit: keep as many as fit and say how to get the rest.
+        const fit = fitRows(paged.items, (items) => outputFormat === 'human'
+          ? human(items, paged)
+          : JSON.stringify({ ...withPaging(build(items), paged), metricSemantics: METRIC_SEMANTICS }));
+        let sizeCut: string | undefined;
+        if (fit.cut) {
+          sizeCut = budgetNote(fit.rows.length, paged.total, 'transactions', 'narrow the filters (dates, app, transaction name, device) or lower maxResults');
+          paged = { ...paged, items: fit.rows, returned: fit.rows.length, truncated: true, truncationNotice: sizeCut };
+        }
+        const structured = { ...build(paged.items), ...(sizeCut ? { sizeCut } : {}) };
+        return respond(outputFormat, { ...withPaging(structured, paged), metricSemantics: METRIC_SEMANTICS }, human(paged.items, paged));
       } catch (e) {
         return { content: [{ type: 'text', text: `Error: ${(e as Error).message}` }], isError: true };
       }

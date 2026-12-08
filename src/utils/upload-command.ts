@@ -79,7 +79,7 @@ export function buildUploadCommand(spec: UploadCommandSpec): UploadCommandResult
 
   if (isWindows) {
     lines.push('─── Git Bash / WSL / macOS curl ─────────────────────────────────', '', '```bash', curlCommand, '```', '');
-    lines.push('─── PowerShell (Invoke-RestMethod) ──────────────────────────────', '', '```powershell', psCommand, '```');
+    lines.push('─── PowerShell 6.1 or later (Invoke-RestMethod -Form; not Windows PowerShell 5.1) ───', '', '```powershell', psCommand, '```');
   } else {
     lines.push('```bash', curlCommand, '```');
   }

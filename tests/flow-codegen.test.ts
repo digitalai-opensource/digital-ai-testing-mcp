@@ -5,7 +5,7 @@
  */
 import { describe, it, beforeAll, afterAll, vi } from 'vitest';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -22,6 +22,7 @@ import { envExampleFor } from '../src/utils/credential-env.js';
 import { proposeFlows, codegenInput } from '../src/utils/exploration-flows.js';
 import { registerBoilerplateTools, detectFabricationIssues } from '../src/tools/boilerplate-tools.js';
 import { resetClient } from '../src/api/client.js';
+import { rememberMinSdk } from '../src/utils/app-min-sdk.js';
 
 const B = join(__dirname, '..', 'resources', 'boilerplate');
 const TEMPLATES: Array<[CodegenLanguage, 'android' | 'ios', string]> = [
@@ -305,7 +306,71 @@ describe('get_test_boilerplate with mapId', () => {
     assert.match(j.exploration.next, /server's own key \(its saved profile, kept in the OS keychain\) is NOT passed to tests run in a terminal[\s\S]*Digital\.ai Testing web portal/);
     // The map is not sent back by default (it made the answer 63 KB, over a client's tool-result limit).
     assert.equal(j.files.some((f: { filename: string }) => f.filename.startsWith('exploration/')), false);
-    assert.match(j.exploration.map, /includeMap: true/);
+    assert.match(j.exploration.map, /mapOutputDir: <the project folder>: the server writes the map there itself/);
+    assert.match(j.exploration.map, /explorationFile also accepts a map file outside the project/);
+  });
+
+  it('mapOutputDir: the server writes the map into the project itself; a bad path is refused; a container says it cannot', async () => {
+    const project = mkdtempSync(join(tmpdir(), 'dai-map-project-'));
+    try {
+      const j = JSON.parse((await call({ platform: 'android', language: 'python', mapId: 'explore-bank1', mapOutputDir: project, outputFormat: 'json' })).content[0].text);
+      const file = join(project, 'exploration', 'explore-bank1.json');
+      assert.equal(JSON.parse(readFileSync(file, 'utf8')).jobId, 'explore-bank1', 'written under exploration/, named after the map');
+      assert.ok(j.exploration.map.startsWith(`Written to ${file}`), j.exploration.map);
+      assert.match(j.exploration.map, /nothing needs copying/);
+      assert.ok(!j.files.some((f: { filename: string }) => f.filename.startsWith('exploration/')), 'not inside the answer');
+      // A path that is not absolute is refused before anything is generated or written.
+      const bad = await call({ platform: 'android', language: 'python', mapId: 'explore-bank1', mapOutputDir: 'my-tests' });
+      assert.equal(bad.isError, true);
+      assert.match(bad.content[0].text, /mapOutputDir: Invalid path: "my-tests" must be an absolute path.*Nothing was generated/);
+      // A call that is refused later leaves nothing in the project.
+      const other = mkdtempSync(join(tmpdir(), 'dai-map-project-'));
+      const refused = await call({ platform: 'android', language: 'python', mapId: 'explore-none1', mapOutputDir: other });
+      assert.equal(refused.isError, true);
+      assert.equal(existsSync(join(other, 'exploration')), false);
+      rmSync(other, { recursive: true, force: true });
+      // Docker: the project folder is not on the server's disk, so the map travels in the answer and the answer says why.
+      const mode = process.env.MCP_DEPLOYMENT_MODE;
+      process.env.MCP_DEPLOYMENT_MODE = 'docker';
+      try {
+        rmSync(join(project, 'exploration'), { recursive: true, force: true });
+        const d = JSON.parse((await call({ platform: 'android', language: 'python', mapId: 'explore-bank1', mapOutputDir: project, outputFormat: 'json' })).content[0].text);
+        assert.match(d.exploration.map, /^mapOutputDir was not used: the server runs in a container and cannot reach the project folder\. Included as exploration\/explore-bank1\.json/);
+        assert.ok(d.files.some((f: { filename: string }) => f.filename === 'exploration/explore-bank1.json'));
+        assert.equal(existsSync(join(project, 'exploration')), false);
+      } finally {
+        if (mode === undefined) delete process.env.MCP_DEPLOYMENT_MODE; else process.env.MCP_DEPLOYMENT_MODE = mode;
+      }
+    } finally { rmSync(project, { recursive: true, force: true }); }
+  });
+
+  it('a map whose build is known to need a newer Android: the device query asks for it, unless a version is passed', async () => {
+    const data = mkdtempSync(join(tmpdir(), 'dai-minsdk-'));
+    const savedData = process.env.MCP_DATA_DIR;
+    process.env.MCP_DATA_DIR = data;
+    try {
+      const withBuild = manifest(['open-transfer']);
+      (withBuild.app as Record<string, unknown>).repositoryId = 4711;
+      writeFileSync(join(dir, 'explore-sdk1.json'), JSON.stringify(withBuild));
+      const gen = async (extra: Record<string, unknown> = {}) => {
+        const j = JSON.parse((await call({ platform: 'android', language: 'python', mapId: 'explore-sdk1', outputFormat: 'json', ...extra })).content[0].text);
+        return { j, test: j.files.find((f: { content: string }) => /def test_/.test(f.content)).content as string };
+      };
+      // Nothing known: no version clause.
+      assert.doesNotMatch((await gen()).test, /@version/);
+      rememberMinSdk('https://unreachable.invalid', 4711, 35, { packageName: 'com.acme.bank' });
+      const known = await gen();
+      assert.match(known.test, /@category='PHONE' and @version>='15\.0'"/);
+      assert.doesNotMatch(known.test, /@version</, 'no upper bound');
+      assert.match(known.j.deviceQueryNote, /deviceQuery asks for @version>='15\.0': this build needs Android 15 \(SDK 35\) or newer \(learned from a failed install on \d{4}-\d{2}-\d{2}\)/);
+      // A version the caller passes wins.
+      const pinned = await gen({ osVersion: '16' });
+      assert.match(pinned.test, /@version>='16\.0' and @version<'17\.0'/);
+      assert.doesNotMatch(pinned.j.deviceQueryNote, /learned from a failed install/);
+    } finally {
+      if (savedData === undefined) delete process.env.MCP_DATA_DIR; else process.env.MCP_DATA_DIR = savedData;
+      rmSync(data, { recursive: true, force: true });
+    }
   });
 
   it('returns the map only on request', async () => {
@@ -368,7 +433,9 @@ describe('get_test_boilerplate with mapId', () => {
         assert.doesNotMatch(all, /cloud:com\.acme\.bank/, `${language}: the cloud is not asked to install an app the repository does not hold`);
         assert.match(all, /com\.acme\.bank/, `${language}: the package still names the app to launch`);
         assert.match(all, /\.HomeActivity/, `${language}: with the start activity the exploration saw`);
-        assert.match(all, /["']noReset["']\s*[,:\]]\s*(true|True)|\['noReset'\] = True/, `${language}: noReset under its plain name`);
+        // Java and Python send it under its plain name; wdio 7's validator rejects an unprefixed capability.
+        if (language === 'nodejs') { assert.match(all, /'appium:noReset': true/); assert.doesNotMatch(all, /^\s*'noReset'/m); }
+        else assert.match(all, /["']noReset["']\s*[,:\]]\s*(true|True)|\['noReset'\] = True/, `${language}: noReset under its plain name`);
         assert.doesNotMatch(JSON.stringify(j), /appReset ignored/, `${language}: no note about an option the caller never passed`);
         assert.match(JSON.stringify(j), /explored as it is installed on the phones/);
       }
@@ -464,6 +531,102 @@ describe('a drop-down value that matches no option names the field, the value an
     const proposed = proposeFlows(m).find((f) => f.kind === 'form')!;
     const { flows: out } = codegenInput(m, [proposed.id]);
     assert.deepEqual(out[0].choices?.[0].options, ['Alpha Power', 'Beta Water']);
+  });
+});
+
+describe('every test first checks that its session is in the kind of project it was written for', () => {
+  const files: Array<[CodegenLanguage, string, boolean, 'android' | 'ios']> = [
+    ['java-junit5', 'Android-Native/Java JUnit5/AndroidNative-oss.java', false, 'android'],
+    ['java-junit5', 'Android-Native/Java JUnit5/AndroidNative.java', true, 'android'],
+    ['java-testng', 'iOS-Native/java-TestNG/iOSNative-oss.java', false, 'ios'],
+    ['python', 'Android-Native/Python/AndroidNative-oss.py', false, 'android'],
+    ['python', 'iOS-Native/Python/iOSNative.py', true, 'ios'],
+    ['nodejs', 'Android-Native/NodeJS (WebDriver)/AndroidNative.js', false, 'android'],
+    ['nodejs', 'Android-Native/NodeJS (WebDriver)/AndroidNative.js', true, 'android'],
+  ];
+  for (const [lang, file, grid, platform] of files) {
+    it(`${lang} ${platform}${grid ? ' (Grid)' : ''}`, () => {
+      const raw = readFileSync(join(B, file), 'utf8').replace(/\r\n/g, '\n');
+      const out = renderFlowTests(raw, { language: lang, flows, login, grid, platform })!;
+      const want = grid ? 'an Appium Grid' : 'an Appium Server';
+      assert.match(out, new RegExp(`written for ${want} project, but the session started in ${grid ? 'an Appium Server' : 'an Appium Grid'} project: DIGITAL_AI_ACCESS_KEY holds the key of another project`));
+      // One helper, one call per test, the call before any step.
+      const call = lang === 'python' ? 'self.check_project_mode()' : lang === 'nodejs' ? 'await checkProjectMode();' : 'checkProjectMode();';
+      assert.equal(out.split(call).length - 1, flows.length, `${lang}: one call per test`);
+      if (lang === 'python') {
+        assert.match(out, /def check_project_mode\(self\):/);
+        assert.match(out, new RegExp(`if grid != ${grid ? 'True' : 'False'}:`));
+        assert.match(out, /any\(key in caps for key in \("reportFormat", "test\.type", "device\.os"\)\)/);
+        assert.match(out, /def test_open_transfer_funds\(self\):\n(?:\s+(?:"""|#|[A-Z][^\n]*$)[^\n]*\n)*?\s+self\.check_project_mode\(\)/m);
+      } else if (lang === 'nodejs') {
+        assert.match(out, new RegExp(`if \\(grid !== ${grid}\\) throw new Error`));
+        assert.match(out, /async function flow2\(\) \{\n\s+await freshSession\(\);[^\n]*\n\s+await checkProjectMode\(\);/, 'after the fresh session, before any step');
+      } else {
+        assert.match(out, new RegExp(`if \\(grid != ${grid}\\) throw new IllegalStateException`));
+        assert.match(out, /caps\.getCapability\("reportFormat"\) != null \|\| caps\.getCapability\("test\.type"\) != null \|\| caps\.getCapability\("device\.os"\) != null/);
+        assert.match(out, /public void openTransferFunds\(\) \{\n\s+checkProjectMode\(\);/);
+      }
+    });
+  }
+
+  it('a Robot test has no such check (its client cannot start an Appium Grid session)', () => {
+    const raw = readFileSync(join(B, 'Android-Native/Robot Framework/AndroidNative-oss.robot'), 'utf8').replace(/\r\n/g, '\n');
+    const out = renderFlowTests(raw, { language: 'robot', flows, login, platform: 'android' })!;
+    assert.doesNotMatch(out, /project_mode|ProjectMode|another project/);
+  });
+});
+
+describe('a field whose caption says optional is typed only when its variable is set', () => {
+  const memo: CodegenFlow[] = [{
+    id: 'submit-transfer', title: 'Fill and submit Transfer', kind: 'form', screen: 'Transfer', steps: [],
+    fields: [{ label: 'Amount', locator: id('com.acme.bank:id/amount') }, { label: 'Memo (optional)', locator: id('com.acme.bank:id/memo') }],
+    action: { label: 'Send', locator: id('com.acme.bank:id/send') },
+  }];
+  const files: Array<[CodegenLanguage, string, boolean, RegExp, RegExp]> = [
+    ['java-junit5', 'Android-Native/Java JUnit5/AndroidNative-oss.java', false,
+      /if \(System\.getenv\("TEST_DATA_MEMO_OPTIONAL"\) != null\) \w+\(By\.id\("com\.acme\.bank:id\/memo"\)\)\.sendKeys\(System\.getenv\("TEST_DATA_MEMO_OPTIONAL"\)\);/,
+      /requireNonNull\(System\.getenv\("TEST_DATA_AMOUNT"\)/],
+    ['java-junit5', 'Android-Native/Java JUnit5/AndroidNative.java', true,
+      /if \(System\.getenv\("TEST_DATA_MEMO_OPTIONAL"\) != null\) \w+\(By\.id\("com\.acme\.bank:id\/memo"\)\)\.sendKeys\(System\.getenv\("TEST_DATA_MEMO_OPTIONAL"\)\);/,
+      /requireNonNull\(System\.getenv\("TEST_DATA_AMOUNT"\)/],
+    ['python', 'Android-Native/Python/AndroidNative-oss.py', false,
+      /if os\.environ\.get\("TEST_DATA_MEMO_OPTIONAL"\):[^\n]*\n\s+[^\n]*\.send_keys\(os\.environ\["TEST_DATA_MEMO_OPTIONAL"\]\)/,
+      /\.send_keys\(os\.environ\["TEST_DATA_AMOUNT"\]\)/],
+    ['python', 'Android-Native/Python/AndroidNative.py', true,
+      /if os\.environ\.get\("TEST_DATA_MEMO_OPTIONAL"\):[^\n]*\n\s+self\.\w+\([^\n]*\.send_keys\(os\.environ\["TEST_DATA_MEMO_OPTIONAL"\]\)/,
+      /\.send_keys\(os\.environ\["TEST_DATA_AMOUNT"\]\)/],
+    ['nodejs', 'Android-Native/NodeJS (WebDriver)/AndroidNative.js', false,
+      /if \(process\.env\['TEST_DATA_MEMO_OPTIONAL'\]\) await \(await \w+\([^\n]*\)\)\.setValue\(process\.env\['TEST_DATA_MEMO_OPTIONAL'\]\);/,
+      /setValue\(testData\('TEST_DATA_AMOUNT'\)\)/],
+    ['robot', 'Android-Native/Robot Framework/AndroidNative-oss.robot', false,
+      /IF {4}os\.environ\.get\('TEST_DATA_MEMO_OPTIONAL'\)\n(?: {8}Find Past Sheet[^\n]*\n)? {8}Wait And Input {4}[^\n]* {4}%\{TEST_DATA_MEMO_OPTIONAL\}\n {4}END/,
+      /Wait And Input {4}[^\n]* {4}%\{TEST_DATA_AMOUNT\}/],
+  ];
+  for (const [lang, file, grid, optional, required] of files) {
+    it(`${lang}${grid ? ' (Grid)' : ''}`, async () => {
+      const raw = readFileSync(join(B, file), 'utf8').replace(/\r\n/g, '\n');
+      const out = renderFlowTests(raw, { language: lang, flows: memo, login, grid, platform: 'android' })!;
+      assert.match(out, optional, `${lang}: the optional field is typed only when its variable is set`);
+      assert.match(out, required, `${lang}: a field without the word stays required`);
+      assert.match(out, /optional: typed only when it is set/, `${lang}: the step says so`);
+      const { intentIssues } = await import('../src/tools/boilerplate-tools.js');
+      assert.deepEqual(intentIssues(out.split('\n')).map((i) => i.label), [], `${lang}: every step, the optional one too, carries its comment`);
+    });
+  }
+
+  it('the variable is listed as optional, never as required', () => {
+    assert.deepEqual(envVarsFor(memo), ['TEST_DATA_AMOUNT']);
+    assert.deepEqual(optionalEnvVarsFor(memo), ['TEST_DATA_MEMO_OPTIONAL']);
+    const env = envExampleFor(envVarsFor(memo), optionalEnvVarsFor(memo), optionHintsFor(memo)).content;
+    assert.match(env, /^TEST_DATA_AMOUNT=$/m);
+    assert.match(env, /^# TEST_DATA_MEMO_OPTIONAL=$/m);
+  });
+
+  it('other captions that say a field may be left empty count too; a word that only contains it does not', () => {
+    for (const label of ['Note - optional', 'Reference (opt.)', 'Promo code, if any', 'Middle name (not required)']) {
+      assert.deepEqual(envVarsFor([{ ...memo[0], fields: [{ label, locator: id('x') }] }]), [], label);
+    }
+    assert.deepEqual(envVarsFor([{ ...memo[0], fields: [{ label: 'Optionality score', locator: id('x') }] }]), ['TEST_DATA_OPTIONALITY_SCORE']);
   });
 });
 

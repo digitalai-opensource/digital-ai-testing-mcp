@@ -68,6 +68,38 @@ describe('a phone that stops answering mid-run', () => {
   }, 60_000);
 });
 
+describe('a session start the platform could not prepare', () => {
+  beforeEach(() => { phone.reads = 0; phone.failAfter = Infinity; phone.ios = false; phone.script = undefined; });
+  const target = { platform: 'android' as const, appId: 'com.example.app', installed: true };
+  const limits = { maxScreens: 1, maxMinutes: 5, maxDepth: 1, allowWritePaths: false };
+
+  it('is tried once more, and the map says the first start failed', async () => {
+    const { createInspectionSession } = await import('../src/api/webdriver.js');
+    vi.mocked(createInspectionSession).mockRejectedValueOnce(new Error('Session creation failed: HTTP 500: failed to prepare the Android session.'));
+    const said: string[] = [];
+    const m = await exploreApp(target, limits, (t) => { said.push(t); }, new AbortController().signal);
+    expect(m.screens.length).toBe(1);
+    expect(m.notes.some((n) => /first session start failed with a platform error \(Session creation failed: HTTP 500: failed to prepare the Android session\.\); the second start worked/.test(n))).toBe(true);
+    expect(said.some((t) => /trying once more/.test(t))).toBe(true);
+  }, 60_000);
+
+  it('a second failure says it happened twice and names another phone as the way out', async () => {
+    const { createInspectionSession } = await import('../src/api/webdriver.js');
+    vi.mocked(createInspectionSession)
+      .mockRejectedValueOnce(new Error('Session creation failed: HTTP 500: failed to prepare the Android session.'))
+      .mockRejectedValueOnce(new Error('Session creation failed: HTTP 502: bad gateway'));
+    await expect(exploreApp(target, limits, () => undefined, new AbortController().signal)).rejects.toThrow(/HTTP 502[\s\S]*could not prepare a phone twice in a row: try another phone \(deviceQuery/);
+  }, 60_000);
+
+  it('a failure with a known cause is not retried', async () => {
+    const { createInspectionSession } = await import('../src/api/webdriver.js');
+    vi.mocked(createInspectionSession).mockClear();
+    vi.mocked(createInspectionSession).mockRejectedValueOnce(new Error('Session creation failed: HTTP 500: No available device matching the query'));
+    await expect(exploreApp(target, limits, () => undefined, new AbortController().signal)).rejects.toThrow(/no phone matched/);
+    expect(vi.mocked(createInspectionSession)).toHaveBeenCalledTimes(1);
+  }, 60_000);
+});
+
 describe('an iOS app already on the phone (Appium Server)', () => {
   beforeEach(() => { phone.reads = 0; phone.failAfter = Infinity; phone.ios = true; phone.script = undefined; });
 
@@ -491,6 +523,103 @@ describe('menus: rows of one template that lead to different screens are all fol
       assert.equal(back?.leadsTo, undefined, sc.title);
     }
   }, 60_000);
+
+  it('a list judged a menu by its first row is a list after all once 3 rows led to screens of one kind: the rest are not followed', async () => {
+    // The first row opens a screen unlike the others (an offer); every other row opens an order's detail screen.
+    const page = (name: string) => A(`<android.widget.TextView class="android.widget.TextView" package="com.example.app" text="${name}" bounds="[40,100][600,180]" clickable="false" enabled="true"/><android.widget.Button class="android.widget.Button" package="com.example.app" text="${name === 'Offer' ? 'Offer terms' : 'Ask about this order'}" bounds="[40,500][1040,600]" clickable="true" enabled="true"/>`);
+    const m = await run(['Offer', 'Alpha', 'Bravo', 'Charlie', 'Delta', 'Echo', 'Foxtrot'], page);
+    assert.ok(m.notes.some((n) => /its list is a menu/.test(n)), m.notes.join(' | '));
+    assert.deepEqual(m.screens.map((s) => s.title).sort(), ['Alpha', 'Bravo', 'Charlie', 'Home', 'Offer']);
+    const home = m.screens.find((s) => s.title === 'Home')!;
+    for (const name of ['Delta', 'Echo', 'Foxtrot']) assert.match(home.navigation.find((n) => n.label === name)?.note ?? '', /a row of a list \(3 rows of it led to screens of one kind\)/, name);
+    assert.ok(m.notes.some((n) => /3 rows of its list led to screens of one kind .*the other 3 are rows of that list/.test(n)), m.notes.join(' | '));
+    // Rows left that way are not what a resume follows.
+    assert.equal(m.frontier, undefined);
+  }, 60_000);
+});
+
+describe('a tap that types into a field is a state of the screen, never a screen of its own', () => {
+  it('the route is noted, no second screen is recorded, and the app is relaunched so nothing typed stays', async () => {
+    const { launchApp } = await import('../src/api/webdriver.js');
+    const A = (inner: string) => `<hierarchy><android.widget.FrameLayout class="android.widget.FrameLayout" package="com.example.app" bounds="[0,0][1080,2340]" clickable="false" enabled="true">${inner}</android.widget.FrameLayout></hierarchy>`;
+    const text = (t: string, y: number) => `<android.widget.TextView class="android.widget.TextView" package="com.example.app" text="${t}" bounds="[40,${y}][600,${y + 80}]" clickable="false" enabled="true"/>`;
+    const btn = (t: string, id: string, y: number) => `<android.widget.Button class="android.widget.Button" package="com.example.app" text="${t}" resource-id="com.example.app:id/${id}" bounds="[40,${y}][1040,${y + 100}]" clickable="true" enabled="true"/>`;
+    let at = 'home'; let amount = '';
+    const form = () => A(`${text('Send money', 100)}<android.widget.EditText class="android.widget.EditText" package="com.example.app" resource-id="com.example.app:id/amount" text="${amount}" bounds="[40,300][1040,420]" clickable="true" enabled="true"/>${btn('Max', 'max', 500)}${btn('History', 'history', 700)}`);
+    vi.mocked(launchApp).mockImplementation(async () => { at = 'home'; amount = ''; return undefined as never; });
+    phone.reads = 0; phone.failAfter = Infinity; phone.ios = false;
+    phone.script = {
+      source: () => (at === 'home' ? form() : A(`${text('History', 100)}${text('Nothing yet', 300)}`)),
+      tap: (loc) => { if (/:id\/max$/.test(loc)) amount = '500.00'; else if (/:id\/history$/.test(loc)) at = 'history'; },
+      back: () => { at = 'home'; },
+    };
+    try {
+      const m = await exploreApp({ platform: 'android', appId: 'com.example.app', installed: true }, { maxScreens: 10, maxMinutes: 5, maxDepth: 2, allowWritePaths: true }, () => undefined, new AbortController().signal);
+      assert.deepEqual(m.screens.map((s) => s.title).sort(), ['History', 'Send money']);
+      const max = m.screens.find((s) => s.title === 'Send money')!.navigation.find((n) => n.label === 'Max')!;
+      assert.match(max.note ?? '', /^types into the field "amount"/);
+      assert.equal(max.leadsTo, undefined);
+      assert.ok(m.notes.some((n) => /Tapping "Max" on "Send money" typed into the field "amount" \(it then showed "500\.00"\)/.test(n)), m.notes.join(' | '));
+      assert.equal(amount, '', 'the app was relaunched: nothing typed stays in the form');
+      assert.equal(m.frontier, undefined);
+    } finally { phone.script = undefined; vi.mocked(launchApp).mockImplementation(async () => undefined as never); }
+  }, 60_000);
+});
+
+describe('below the fold: a list of one kind of untapped control, and rows listed under a generated id', () => {
+  const A = (inner: string) => `<hierarchy><android.widget.FrameLayout class="android.widget.FrameLayout" package="com.example.app" bounds="[0,0][1080,2340]" clickable="false" enabled="true">${inner}</android.widget.FrameLayout></hierarchy>`;
+  const title = (t: string) => `<android.widget.TextView class="android.widget.TextView" package="com.example.app" text="${t}" bounds="[40,100][600,180]" clickable="false" enabled="true"/>`;
+
+  it('a year list the crawl may not tap is read one page down, noted as more of the same, and kept as one entry with a count', async () => {
+    const years = Array.from({ length: 40 }, (_, i) => `Go to year ${2001 + i}`);
+    let at = 'home'; let top = 0;
+    const box = (slot: number, t: string) => `<android.widget.CheckBox class="android.widget.CheckBox" package="com.example.app" text="${t}" checkable="true" checked="false" bounds="[0,${300 + slot * 250}][1080,${500 + slot * 250}]" clickable="true" enabled="true"/>`;
+    const home = () => A(`${title('Pick a year')}<android.widget.Button class="android.widget.Button" package="com.example.app" text="About" resource-id="com.example.app:id/about" bounds="[640,100][1040,180]" clickable="true" enabled="true"/><androidx.recyclerview.widget.RecyclerView class="androidx.recyclerview.widget.RecyclerView" package="com.example.app" scrollable="true" bounds="[0,280][1080,1900]" clickable="false" enabled="true">${years.slice(top, top + 6).map((t, i) => box(i, t)).join('')}</androidx.recyclerview.widget.RecyclerView>`);
+    phone.reads = 0; phone.failAfter = Infinity; phone.ios = false;
+    phone.script = {
+      source: () => (at === 'home' ? home() : A(`${title('About')}${title('Version 1').replace('[40,100][600,180]', '[40,300][600,380]')}`)),
+      tap: (loc) => { if (/:id\/about$/.test(loc)) at = 'about'; },
+      back: () => { at = 'home'; },
+      swipe: (fromY, toY) => { if (at === 'home') top = Math.max(0, Math.min(years.length - 6, top + (fromY > toY ? 5 : -5))); },
+    };
+    try {
+      const m = await exploreApp({ platform: 'android', appId: 'com.example.app', installed: true }, { maxScreens: 10, maxMinutes: 5, maxDepth: 2, allowWritePaths: false }, () => undefined, new AbortController().signal);
+      const screen = m.screens.find((s) => s.title === 'Pick a year')!;
+      assert.equal(screen.pages, 1, 'one page below the first, not the whole list');
+      assert.deepEqual(screen.notVisited.map((n) => n.label), ['Go to year 2001 (+5 similar)']);
+      assert.ok(m.notes.some((n) => /"Pick a year": its list goes on with more controls like "Go to year 20\d\d" .*more of the same, not read further/.test(n)), m.notes.join(' | '));
+      assert.equal(top, 0, 'the list is back at its top');
+    } finally { phone.script = undefined; }
+  }, 120_000);
+
+  it('a row cut by the fold, first listed under its generated id, gets its words when it is drawn in full: no route is a raw id', async () => {
+    const names = ['North', 'South', 'East', 'West', 'Upper', 'Lower', 'Inner', 'Outer'];
+    const idOf = (i: number) => `item.${String(i).repeat(8)}-aaaa-4bbb-8ccc-${String(i).repeat(12)}`;
+    let at = 'home'; let top = 0;
+    // 4 rows on screen; while more rows follow, the last one is cut by the fold and shows no words.
+    const cut = (slot: number) => slot === 3 && top + 4 < names.length;
+    const row = (slot: number) => `<android.view.View class="android.view.View" package="com.example.app" resource-id="${idOf(top + slot)}" bounds="[0,${300 + slot * 400}][1080,${650 + slot * 400}]" clickable="true" enabled="true">${cut(slot) ? '' : `<android.widget.TextView class="android.widget.TextView" package="com.example.app" text="${names[top + slot]}" bounds="[40,${320 + slot * 400}][900,${600 + slot * 400}]" clickable="false" enabled="true"/>`}</android.view.View>`;
+    const home = () => A(`${title('Home')}<android.view.View class="android.view.View" package="com.example.app" scrollable="true" bounds="[0,280][1080,1900]" clickable="false" enabled="true">${[0, 1, 2, 3].map(row).join('')}</android.view.View>`);
+    // Each row opens another kind of screen (a menu), so every row is followed and stays in the map.
+    const page = (name: string) => A(`${title(name)}${Array.from({ length: names.indexOf(name) + 1 }, (_, i) => `<android.widget.ImageView class="android.widget.ImageView" package="com.example.app" bounds="[40,${300 + i * 50}][200,${340 + i * 50}]" clickable="false" enabled="true"/>`).join('')}`);
+    const shown = (loc: string) => { const byWords = names.findIndex((t) => loc.includes(`'${t}'`)); const i = byWords >= 0 ? byWords : names.findIndex((_, k) => loc.includes(idOf(k))); return i >= top && i < top + 4 && (byWords < 0 || !cut(i - top)) ? i : -1; };
+    phone.reads = 0; phone.failAfter = Infinity; phone.ios = false;
+    phone.script = {
+      source: () => (at === 'home' ? home() : page(at)),
+      find: (loc) => at !== 'home' || shown(loc) >= 0,
+      tap: (loc) => { const i = shown(loc); if (at === 'home' && i >= 0) at = names[i]; },
+      back: () => { at = 'home'; },
+      swipe: (fromY, toY) => { if (at === 'home') top = Math.max(0, Math.min(names.length - 4, top + (fromY > toY ? 3 : -3))); },
+    };
+    try {
+      const m = await exploreApp({ platform: 'android', appId: 'com.example.app', installed: true }, { maxScreens: 20, maxMinutes: 5, maxDepth: 1, allowWritePaths: false }, () => undefined, new AbortController().signal);
+      const home1 = m.screens.find((s) => s.title === 'Home')!;
+      const routes = home1.navigation.map((n) => n.label.replace(/ \(\+\d+ similar rows\)$/, ''));
+      assert.deepEqual([...routes].sort(), [...names].sort(), 'each row once, under its words');
+      for (const n of home1.navigation) assert.notMatch(n.locator?.value ?? '', /aaaa-4bbb/, `${n.label} is located by its words`);
+      assert.deepEqual(m.screens.map((s) => s.title).filter((t) => t !== 'Home').sort(), [...names].sort());
+    } finally { phone.script = undefined; }
+  }, 180_000);
 });
 
 describe('long lists are scrolled: rows below the fold are mapped and reached again', () => {
@@ -958,6 +1087,16 @@ describe('a resume that allows write paths where the earlier run did not', async
     assert.deepEqual(resumableRoutes(m as never, true).map((r) => r.label), ['YES']);
   });
 
+  it('a reopened row of a list of options stays marked as selecting, so a later read-only run refuses it', async () => {
+    const { unsafeStep } = await import('../src/api/app-crawl.js');
+    const m = map();
+    m.screens[0].notVisited = [{ label: 'By car', kind: 'action', reason: '"By car" is a row of a list of options with one selected: tapping it selects an option and changes a setting (write paths not allowed for this session)', locator: id('com.example.app:id/option') }];
+    assert.equal(reopenForWrites(m as never, true), 1);
+    const [route] = m.screens[0].navigation as Array<{ label: string; selects?: true }>;
+    assert.equal(route.selects, true);
+    assert.match(unsafeStep({ label: 'By car', locator: id('com.example.app:id/option') }, m.screens[0] as never, false) ?? '', /selects an option/);
+  });
+
   it('changes nothing read-only, or when the earlier run already allowed write paths', () => {
     assert.equal(reopenForWrites(map() as never, false), 0);
     const m = map(); m.settings.allowWritePaths = true;
@@ -1297,4 +1436,58 @@ describe('a screen that never settles is replayed once, not once per route', () 
       assert.ok((m.frontier ?? []).some((f) => f.label === 'Mode C'), 'a resume tries it again');
     } finally { phone.script = undefined; }
   }, 180_000);
+});
+
+describe('a list of options with one selected (a preferences screen): choosing a row is a write', () => {
+  const names = ['By car', 'On foot', 'By bus', 'By bike'];
+  let chosen = 'On foot';
+  // Cells that share one id; the chosen one has value "checked" and a check-mark image inside.
+  const source = () => `<?xml version="1.0"?><AppiumAUT><XCUIElementTypeApplication type="XCUIElementTypeApplication" name="Example" label="Example" enabled="true" visible="true" x="0" y="0" width="390" height="844">
+<XCUIElementTypeStaticText type="XCUIElementTypeStaticText" name="Preferences" label="Preferences" enabled="true" visible="true" x="20" y="60" width="200" height="40"/>
+<XCUIElementTypeTable type="XCUIElementTypeTable" enabled="true" visible="true" x="0" y="120" width="390" height="600">${names.map((t, i) => `<XCUIElementTypeCell type="XCUIElementTypeCell" name="optionCell" label="${t}"${t === chosen ? ' value="checked"' : ''} enabled="true" visible="true" x="0" y="${120 + i * 50}" width="390" height="50">${t === chosen ? `<XCUIElementTypeImage type="XCUIElementTypeImage" name="checkmark" label="selected" value="checked" enabled="true" visible="true" x="340" y="${130 + i * 50}" width="24" height="24"/>` : ''}</XCUIElementTypeCell>`).join('')}</XCUIElementTypeTable>
+</XCUIElementTypeApplication></AppiumAUT>`;
+  const run = async (allowWritePaths: boolean, resume?: unknown) => {
+    phone.reads = 0; phone.failAfter = Infinity; phone.ios = true;
+    phone.script = {
+      source,
+      tap: (loc) => { const hit = names.find((t) => loc.includes(`'${t}'`)) ?? (loc === 'optionCell' ? names[0] : undefined); if (hit) chosen = hit; },
+      back: () => undefined,
+    };
+    try { return await exploreApp({ platform: 'ios', appId: 'com.example.app' }, { maxScreens: 5, maxMinutes: 5, maxDepth: 2, allowWritePaths, ...(resume ? { resume: resume as never } : {}) }, () => undefined, new AbortController().signal); } finally { phone.script = undefined; phone.ios = false; }
+  };
+
+  it('read-only: no row is tapped and each is listed as selecting an option; a stored route to a row is refused on a resume', async () => {
+    const { unsafeStep } = await import('../src/api/app-crawl.js');
+    chosen = 'On foot';
+    const m = await run(false);
+    assert.equal(m.taps, 0);
+    assert.equal(chosen, 'On foot', 'the setting is as it was');
+    const screen = m.screens[0];
+    assert.equal(screen.navigation.length, 0);
+    assert.deepEqual(screen.notVisited.map((n) => n.label), names);
+    for (const n of screen.notVisited) { assert.equal(n.kind, 'action'); assert.match(n.reason, /selects an option/); }
+    // A map made before options were recognised holds the list as a route: a read-only resume reads the screen and leaves it.
+    const old = structuredClone(m);
+    old.screens[0].notVisited = [];
+    old.screens[0].navigation = [{ label: 'By car (+3 similar rows)', locator: { using: 'accessibility id', value: 'optionCell' } }];
+    const resumed = await run(false, old);
+    assert.equal(chosen, 'On foot');
+    assert.equal(resumed.taps, 0);
+    assert.match(resumed.screens[0].navigation[0].note ?? '', /^not tapped: it selects an option/);
+    // A route a run with write paths marked as selecting is refused read-only by the stored-route check too.
+    const stored = { navigation: [{ label: 'By car', locator: { using: 'accessibility id', value: 'optionCell' }, selects: true }], notVisited: [] } as never;
+    assert.match(unsafeStep({ label: 'By car', locator: { using: 'accessibility id', value: 'optionCell' } }, stored, false) ?? '', /selects an option/);
+    assert.equal(unsafeStep({ label: 'By car', locator: { using: 'accessibility id', value: 'optionCell' } }, stored, true), undefined);
+  }, 120_000);
+
+  it('with write paths the rows are followed, marked as selecting, and the moved mark is recorded as a data change', async () => {
+    chosen = 'On foot';
+    const m = await run(true);
+    const first = m.screens[0].navigation[0];
+    assert.equal(first.label, 'By car (+3 similar rows)');
+    assert.equal(first.selects, true);
+    assert.equal(first.changedData, 'the selection moved from "On foot" to "By car"');
+    assert.ok((m.dataChanges ?? []).some((d) => d.route === first.label && /selection moved/.test(d.change)), JSON.stringify(m.dataChanges));
+    assert.ok(m.taps >= 1);
+  }, 120_000);
 });

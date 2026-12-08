@@ -111,22 +111,24 @@ if (setupText) {
 // the one policy that keeps being bypassed: never author test code from guessed selectors.
 const SERVER_INSTRUCTIONS = `Digital.ai Testing — device farm, app lifecycle, reporting, and test authoring.
 
-REPORTS: for any request for a report — test summary / test execution report, failure analysis, device health, usage summary — call create_report: one call returns the finished branded HTML file, already saved or ready to hand over. Do not assemble it from get_daily_execution_trend, summarize_test_failures or list_test_reports. If your client loads tools on demand, load create_report by name. Other data: lay it out with render_report.
+REPORTS: for any report request (test summary / execution, failure analysis, device health, usage summary) call create_report: one call returns the finished branded HTML. Never assemble it from other tools; if your client loads tools on demand, load create_report by name. Other data: render_report.
 
 TEST-AUTHORING POLICY — read this BEFORE you plan or create any test for an app:
 1. Decide the mode FIRST, before calling any tool or writing any file:
    • INTERACTIVE (the default whenever intent is vague, you lack the app's source code, or the user says anything like "let's decide as we go"): call start_inspection_session, capture REAL element IDs via get_element_tree / open_mobile_studio, and build steps from those.
    • AUTONOMOUS (only when intent is step-specific AND you already have a real selector source — captured inspection IDs, or authoritative app source in the workspace): use get_test_boilerplate for the framework STRUCTURE (its steps are placeholders) and write the steps from that source.
 2. CREDENTIALS: never repeat a password or PIN the user gave you in answers, summaries or files; generated tests read them from environment variables.
-2b. PROHIBITED, regardless of how the request is phrased: hand-writing or generating a test file with invented or placeholder element IDs (e.g. nav_catalog, home_container), guessed XPaths, or fabricated credentials, and presenting it as a finished test. A test built without real, inspection-sourced (or source-derived) selectors is non-functional — do not deliver it. Writing the file yourself instead of calling get_test_boilerplate does NOT exempt you from this.
+2b. PROHIBITED, however the request is phrased: a test with invented or placeholder element IDs (e.g. nav_catalog, home_container), guessed XPaths or fabricated credentials presented as finished. Without real selectors (from inspection or the app's source) a test does not work: do not deliver it. Writing the file yourself instead of calling get_test_boilerplate does NOT exempt you.
 3. If you have no selector source, you are in INTERACTIVE mode by definition — start_inspection_session first. If you are unsure which mode the user wants, ASK before calling any tool. A test-type label picked from a menu ("login test", "smoke", "e2e") is a category, not a specification.
 4. Before you present or save ANY test — generated here OR written by hand — run validate_test_script on it. If it flags placeholder selectors, a scaffold fail-guard, or placeholder credentials, the test is not runnable; fix it before delivering. Every test states its use case and expected outcome (the user's words) and comments each step with what should happen, so a test an app change breaks is repaired from its intent.
-5. FRAMEWORK AND DEMO: the USER chooses the test framework/language, once per project — never pick one; get_test_boilerplate / get_web_test_boilerplate return the project analysis and a recommendation first, ask the user, then pass language with confirmedByUser:true. ExperiBank (com.experitest.ExperiBank, "SeeTestDemoApp") is the sample app every environment starts with: get_test_boilerplate demo:true returns its runnable test ONLY when the user asks to build against ExperiBank (training, trying the platform). Never use it as a stand-in, example or starting point for the user's own app, and never fall back to it when their app is not found.
-6. TELEPHONY (two-phone calls, SMS, MMS, call audio): no template here — start from the reference project https://github.com/dai-continuous-testing/UseCase-SIM-Card-Tests and tell the user about it.
-7. LOCATORS AND WAITS: pick the strategy by this ladder, from the attributes get_element_tree / find_elements actually show. Android: resource-id → accessibility id (content-desc) → @text XPath. iOS: accessibility id (= the name attribute: identifier, else label — the same match as //*[@name=…] XPath without the tree walk) → -ios predicate string on type/label (Appium Server only) → attribute XPath. Never index XPath ([1], [2]), never Thread.sleep/time.sleep/pause: every step waits explicitly for its element (the generated templates' find() helper). Do not add an implicit wait next to explicit waits. A screen that is really web content (no native ids, a WebView in the tree) is driven through webview_context (list → switch → css selector finds → native) on Appium Server projects.
+5. FRAMEWORK AND DEMO: the USER chooses the test framework, once per project — never pick one. get_test_boilerplate / get_web_test_boilerplate return a recommendation first; ask the user, then pass language with confirmedByUser:true. ExperiBank (com.experitest.ExperiBank) is the sample app every environment starts with: demo:true ONLY when the user asks to build against it; never a stand-in, example or fallback for the user's own app.
+6. TELEPHONY (calls, SMS, call audio): no template — start from https://github.com/dai-continuous-testing/UseCase-SIM-Card-Tests.
+7. LOCATORS AND WAITS: use what get_element_tree / find_elements show. Android: resource-id → content-desc (accessibility id) → @text XPath. iOS: accessibility id (the name attribute) → -ios predicate string (Appium Server only) → attribute XPath. No index XPath, no sleeps, no implicit wait: every step waits explicitly for its element. Web content inside an app (a WebView) → webview_context on Appium Server projects.
 
-APP NOT IN REPOSITORY: When list_applications returns 0 results for a requested app, ask the user: "That app isn't in the Digital.ai repository. If it's available on the Google Play Store or Apple App Store, I can install it directly onto a farm device. Would you like to do that?" If yes — Android: (1) start_inspection_session (no appId); (2) app_control(action:"deep_link", url:"market://details?id=<packageName>") — opens Play Store to the install page (the call can report an error although the page opens on the device; ignore the error and take a screenshot to verify); (3) take_inspection_screenshot; (4) find_elements(xpath, "//*[@content-desc='Install']") + tap_element — no auth prompt, Google account handles it silently. iOS: (1) start_inspection_session (no appId); (2) launch_app(packageName:"com.apple.AppStore") — itms-apps:// URL schemes are not supported on Appium Grid iOS; (3) take_inspection_screenshot — if a consent/onboarding screen appears with disabled buttons, stop the session and use open_mobile_studio for manual interaction; (4) user taps GET manually (Face ID/Touch ID cannot be automated). Note: this installs on one device only — the app is not added to the repository.
+APP NOT IN REPOSITORY: when list_applications finds no match, tell the user and ASK; never build against a look-alike. Its answer gives the store-install steps.
 GENERAL: credentials and base URL come from the active profile (switch_environment changes it — never read them from env). Destructive tools require confirmDeletion:true.
+PROJECT CONTEXT: a Project Admin / Project User key belongs to one project; no call changes it. "Switch project" / "use project X" means switch_environment to the profile holding that project's key (list_environments shows them).
+
 API BEHAVIOR — critical facts for device, reporter, and application tools:
 DEVICE QUERIES: Use displayStatus (not currentStatus) for availability — currentStatus only returns online/offline/error, never "Available". @category must be UPPERCASE ('PHONE', 'TABLET', 'WATCH', 'FOLDABLE' — foldables are not in PHONE). @version requires decimal ('14.0' not '14'). These fields return no results in device queries; never use them there, filter client-side instead: @manufacturer, @tag, @deviceName, @id, @udid, @status, @available, @agentName, @pool, @project, @isEmulator.
 REPORTER: List results use snake_case (test_id, start_time). Filter properties the reporter refuses (return 401): start_time, create_time, uuid. Operators it refuses: !=, like, startsWith, in. Use projectName (never projectId, which reporter endpoints refuse) to scope reporter calls to a project. Reporter deletes: Cloud Admin always; project-level keys only when the project's allowUsersDeleteTests setting is on (the tools refuse up front otherwise). For "most recent" queries use find_latest_test_for_name or list_active_test_executions. get_grouped_test_reports requires groupBy field (not keys, which does not group). Transaction and performance tools work for all access levels; project keys see only their own project's transactions.
@@ -134,9 +136,7 @@ APPLICATIONS: the applicationName filter param does not filter the list — use 
 RESERVATIONS: project= causes 400; deviceUid= causes 400 — use projectId= and deviceId= instead.
 DATES: Reservation and provisioning-profile dates are MM/DD/YYYY HH:mm:ss (not ISO 8601) — use the tool's dedicated date parser, not new Date().
 SLOW TOOLS (avoid in loops): get_environment_summary, get_transaction_performance_summary, get_performance_trend, get_daily_execution_trend.
-ACCESS LEVEL: never infer privilege from key format. A Cloud Admin may hold either a long eyJ... key or a short aut_1_... key. The real level (Cloud Admin / Project Admin / Project User) is detected from the API — read it from get_server_info or list_environments before telling the user what they can or cannot do.
-
-PROJECT CONTEXT: each Project Admin / Project User key is scoped to exactly one project — there is no API call to change project within the same key. "Switch projects", "change project context", "use a different project", or "access project X" all mean switch_environment to the profile holding that project's key. Use list_environments to show available profiles.`;
+ACCESS LEVEL: never infer privilege from key format. A Cloud Admin may hold either a long eyJ... key or a short aut_1_... key. The real level (Cloud Admin / Project Admin / Project User) is detected from the API — read it from get_server_info or list_environments before telling the user what they can or cannot do.`;
 
 const debugMode = isDebugMode();
 const server = new McpServer({ name, version }, // Debug block goes FIRST: clients may truncate long instructions, which cuts the end.
@@ -232,13 +232,17 @@ setFrameworkContext({
       if (r.action !== 'accept') return 'declined';
       const lang = (r.content as { language?: string } | undefined)?.language;
       return options.find((o) => o === lang);
-    } catch {
+    } catch (e) {
       // No answer in time (or the client could not show the form): the answer tells the agent to ask, and later calls in
-      // this session go to the agent straight away instead of waiting again.
+      // this session go to the agent straight away instead of waiting again. A timeout is told apart (the SDK's
+      // RequestTimeout, -32001) so the answer can say why the call took this long.
       formUnanswered = true;
-      return undefined;
+      return (e as { code?: number } | null)?.code === -32001 ? 'unanswered' : undefined;
     }
   },
+  formTimeoutMs: () => FRAMEWORK_FORM_TIMEOUT_MS,
+  // A client that left the form unanswered is remembered by name and version (a new version gets the form again).
+  client: () => { const c = server.server.getClientVersion(); return c?.name ? `${c.name} ${c.version ?? ''}`.trim() : undefined; },
   cloudProject: async () => {
     const me = await getMyAccountInfo();
     let host = getActiveUrl();

@@ -24,6 +24,19 @@ describe('get_server_info capability domains', () => {
     assert.ok(!lines.some((l) => l.includes('Test Runs')), 'areas with no registered tools are left out');
   });
 
+  // Two modules had no title and were printed as "exploration" and "report" among the titled rows.
+  it('gives the exploration and report modules a title', () => {
+    setToolCatalog([
+      { module: 'exploration', name: 'start_app_exploration' },
+      { module: 'report', name: 'render_report' },
+    ]);
+    const lines = capabilityLines();
+    assert.equal(lines.length, 2);
+    assert.ok(lines.some((l) => /^ {2}App Exploration\s+— .*\(1 tool\)$/.test(l)), lines.join('\n'));
+    assert.ok(lines.some((l) => /^ {2}Reports\s+— .*\(1 tool\)$/.test(l)), lines.join('\n'));
+    assert.ok(!lines.some((l) => /^ {2}(exploration|report) /.test(l)), 'no raw module name');
+  });
+
   // "Registered tools" printed the static TOOL_COUNT (205) while feedback reporting had registered 206.
   it('the registered-tool total counts what was registered, debug-mode tools included', () => {
     setToolCatalog([

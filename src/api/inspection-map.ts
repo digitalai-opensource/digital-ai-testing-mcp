@@ -301,7 +301,7 @@ export function recordAfterAction(handle: string, step?: ManifestStep | null, ho
   // The line describes THIS action's result but is shown with the NEXT answer: name the action, or an agent reads it
   // as the result of the call it came with (a tap was reported as leading to the screen of the tap before it).
   // `action` is the tool's own description of the call (never typed text) for a tap the recorder has no label for.
-  const what = step?.label ? `your previous tap ("${step.label}")` : how === 'launch' ? 'the app launch before this action'
+  const what = step?.label ? `your previous tap ("${step.label}")` : how === 'launch' ? 'the app launch (the screen the session was on before this action)'
     : action ? `your previous ${action}` : 'your previous action';
   void inOrder(m, () => recordReached(handle, m, step, how)).then((line) => { if (line) m.unreported = line.replace(/^Map: /, `Map, after ${what}: `); }, () => undefined);
   return earlier ?? null;

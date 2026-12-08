@@ -2,7 +2,9 @@ import { z } from 'zod';
 import { caseInsensitiveEnum } from '../utils/schema.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { getDevicesByQuery, getDevice } from '../api/devices.js';
-import { getActiveAccessKey, getActiveUrl } from '../api/client.js';
+import { getActiveUrl, getActiveProfileName } from '../api/client.js';
+import { listProfiles } from '../utils/profile-loader.js';
+import { keychainAccount, KEYCHAIN_SERVICE } from '../utils/credential-store.js';
 import { getAccessInfo } from '../api/access-level.js';
 import { isKnownNotCloudAdmin, type AccessInfo } from '../utils/access-level.js';
 import { outputFormatParam, respond } from '../utils/output-format.js';
@@ -70,7 +72,8 @@ export function registerDebugTools(server: McpServer): void {
     'rdb creates a secure tunnel that makes the cloud device available to ADB (Android) or usbmuxd (iOS) on localhost. ' +
     'Once running, the cloud device appears as a locally connected device — Android Studio, Xcode, ' +
     'Appium, and command-line ADB all see it without reconfiguration. ' +
-    'The MCP server constructs a ready-to-run script file; the user runs it locally.\n\n' +
+    'The MCP server constructs a ready-to-run script file; the user runs it locally. The script holds NO access key: ' +
+    'it reads DIGITAL_AI_ACCESS_KEY from the terminal, else .env beside it, else the keychain entry setup saved, so calling this tool exposes no key.\n\n' +
     'IMPORTANT — sequence before connecting rdb:\n' +
     '  0. list_applications + version check — call list_applications to find the app; show the user the version found (buildVersion / releaseVersion) and ask "Is this the build you want to test, or do you have a newer one?" WAIT for the answer. If not found or a newer build is wanted: ask for local file path and OS, call get_application_upload_command, share the command, and WAIT for upload confirmation before re-checking list_applications. Do not advance until the user has confirmed the version.\n' +
     '  1. install_application — install the app while the device is still available.\n' +
@@ -85,23 +88,18 @@ export function registerDebugTools(server: McpServer): void {
     '    adb pull /data/local/tmp/ui.xml\n' +
     '    Parse the XML for resource-id attributes.\n' +
     '  Fallback (if dump exits silently with no output, as can happen on some Samsung devices, for example on Android 15 and later):\n' +
-    '    adb shell pm path <package>           # get APK path on device\n' +
-    '    adb pull <apk-path> app.apk           # pull APK locally\n' +
-    '    aapt dump xmltree app.apk res/layout/activity_login.xml   # find element hex IDs\n' +
-    '    aapt dump resources app.apk | grep ":id/"                 # resolve hex IDs to names\n' +
+    '    adb shell pm path <package>    # APK path on device\n' +
+    '    adb pull <apk-path> app.apk\n' +
+    '    aapt dump xmltree app.apk res/layout/activity_login.xml   # element hex IDs\n' +
+    '    aapt dump resources app.apk | grep ":id/"   # hex IDs to names\n' +
     '    (aapt is in %LOCALAPPDATA%/Android/Sdk/build-tools/<version>/ on Windows,\n' +
     '    ~/Library/Android/sdk/build-tools/<version>/ on Mac)\n' +
     '  Android Studio Layout Inspector: use Tools → Layout Inspector directly\n' +
     '    (does not require an Android app module in the project).\n' +
     '    If the device is not detected after rdb connects, restart ADB:\n' +
     '    adb kill-server && adb start-server\n\n' +
-    'Device diagnostics — rdb is not just for UI inspection. Once connected, ADB can verify device health before committing to a test run:\n' +
-    '    adb shell ping -c 3 8.8.8.8              # check internet connectivity\n' +
-    '    adb shell nslookup google.com            # check DNS resolution\n' +
-    '    adb shell dumpsys activity activities | grep topResumedActivity   # confirm foreground activity\n' +
-    '    adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS  # dismiss blocking overlays\n' +
-    '  Network checks are especially important before running NV-dependent tests (startPerformanceTransaction):\n' +
-    '  an app on a device without working DNS can fail as soon as NV throttling starts.\n\n' +
+    'Device diagnostics: once connected, ADB can also check the device\'s network, DNS and foreground app before a test run ' +
+    '(the answer lists the commands); do it before NV-dependent tests.\n\n' +
     'AUTH NOTE: rdb serial number resolution requires Cloud Admin credentials. If the active profile is a\n' +
     '  project-level role (Project Admin or User), device serial lookup may fall back to the internal numeric device ID,\n' +
     '  which rdb rejects ("validation error / Failed to reserve device"). If this happens, switch to your\n' +
@@ -140,10 +138,18 @@ export function registerDebugTools(server: McpServer): void {
     },
     async ({ serialNumber, localPlatform, devicePlatform, osVersion, rdbPath, outputFormat }) => {
       try {
-        // Active-profile accessors (not process.env) — the generated rdb script
-        // must embed the credential for whatever profile is currently active.
-        const accessKey = getActiveAccessKey();
+        // The script never holds the key: this answer reaches the AI conversation, so a key in it would land there.
+        // It reads DIGITAL_AI_ACCESS_KEY from the environment, then from .env, and stops when neither has it.
         const baseUrl = getActiveUrl();
+        const noKey = `Set DIGITAL_AI_ACCESS_KEY first (the access key of a Cloud Admin profile for ${baseUrl}), ` +
+          'or put DIGITAL_AI_ACCESS_KEY=<key> in .env next to this script.';
+        // Setup keeps keys in the OS keychain by default, so most users have neither the variable nor a .env: the script
+        // then reads the active profile's keychain entry itself (only its name is in the script, never the key).
+        const active = getActiveProfileName();
+        const inKeychain = listProfiles().some((p) => p.name === active && p.source === 'store' && p.keyStore === 'os');
+        const account = inKeychain ? keychainAccount(active) : undefined;
+        const q = (s: string) => s.replace(/'/g, "''");
+        const sh = (s: string) => s.replace(/'/g, `'\\''`);
 
         // ── Resolve device ──────────────────────────────────────────────────
         let serial: string;
@@ -221,13 +227,29 @@ export function registerDebugTools(server: McpServer): void {
           scriptContent = [
             '# start-rdb.ps1 — Digital.ai Remote Debug Bridge',
             '# Generated by digital-ai-testing MCP',
-            '# WARNING: This file contains your access key. Delete it when your session is complete.',
-            `$key = "${accessKey}"`,
+            `# Reads DIGITAL_AI_ACCESS_KEY from the environment, else from .env next to this script${account ? `, else from the profile "${active}" in Windows Credential Manager` : ''}. It holds no key.`,
+            '$key = $env:DIGITAL_AI_ACCESS_KEY',
             '$envFile = Join-Path $PSScriptRoot ".env"',
-            'if (Test-Path $envFile) {',
+            'if (-not $key -and (Test-Path $envFile)) {',
             '    $line = Get-Content $envFile | Where-Object { $_ -match "^DIGITAL_AI_ACCESS_KEY=" } | Select-Object -First 1',
             '    if ($line) { $key = ($line -split "=", 2)[1].Trim() }',
             '}',
+            ...(account ? [
+              '# The key setup saved for this profile (Credential Manager, Generic Credentials; stored as UTF-16).',
+              'if (-not $key) {',
+              'Add-Type -TypeDefinition @"',
+              'using System; using System.Runtime.InteropServices;',
+              'public static class DaiRdbCred {',
+              '  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct C { public int Flags; public int Type; public string TargetName; public string Comment; public long LastWritten; public int BlobSize; public IntPtr Blob; public int Persist; public int AttrCount; public IntPtr Attrs; public string Alias; public string User; }',
+              '  [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CredRead(string t, int type, int f, out IntPtr p);',
+              '  [DllImport("advapi32.dll")] static extern void CredFree(IntPtr p);',
+              '  public static string Read(string t) { IntPtr p; if (!CredRead(t, 1, 0, out p)) return null; try { var c = (C)Marshal.PtrToStructure(p, typeof(C)); return Marshal.PtrToStringUni(c.Blob, c.BlobSize / 2); } finally { CredFree(p); } }',
+              '}',
+              '"@',
+              `    $key = [DaiRdbCred]::Read('${q(`${account}.${KEYCHAIN_SERVICE}`)}')`,
+              '}',
+            ] : []),
+            `if (-not $key) { Write-Error "${noKey}"; exit 1 }`,
             `& "${scriptBinaryPath}" start-remote-debug \``,
             `    --url ${baseUrl} \``,
             '    --access-key $key `',
@@ -238,12 +260,19 @@ export function registerDebugTools(server: McpServer): void {
             '#!/bin/bash',
             '# start-rdb.sh — Digital.ai Remote Debug Bridge',
             '# Generated by digital-ai-testing MCP',
-            '# WARNING: This file contains your access key. Delete it when your session is complete.',
-            `KEY="${accessKey}"`,
-            'if [ -f ".env" ]; then',
-            '    _key=$(grep "^DIGITAL_AI_ACCESS_KEY=" .env | cut -d\'=\' -f2-)',
-            '    [ -n "$_key" ] && KEY="$_key"',
+            `# Reads DIGITAL_AI_ACCESS_KEY from the environment, else from .env next to this script${account ? `, else from the profile "${active}" in the macOS keychain` : ''}. It holds no key.`,
+            'KEY="${DIGITAL_AI_ACCESS_KEY:-}"',
+            'ENV_FILE="$(dirname "$0")/.env"',
+            'if [ -z "$KEY" ] && [ -f "$ENV_FILE" ]; then',
+            '    KEY=$(grep "^DIGITAL_AI_ACCESS_KEY=" "$ENV_FILE" | head -1 | cut -d\'=\' -f2-)',
             'fi',
+            ...(account ? [
+              '# The key setup saved for this profile. macOS may ask once whether "security" may use it: Allow.',
+              'if [ -z "$KEY" ] && command -v security >/dev/null 2>&1; then',
+              `    KEY=$(security find-generic-password -s '${sh(KEYCHAIN_SERVICE)}' -a '${sh(account)}' -w 2>/dev/null)`,
+              'fi',
+            ] : []),
+            `if [ -z "$KEY" ]; then echo "${noKey}" >&2; exit 1; fi`,
             `"${scriptBinaryPath}" start-remote-debug \\`,
             `    --url ${baseUrl} \\`,
             '    --access-key "$KEY" \\',
@@ -254,6 +283,10 @@ export function registerDebugTools(server: McpServer): void {
         // ── Build human output ──────────────────────────────────────────────
         const { authWarning, warningLines } = remoteDebugAuthWarning(await getAccessInfo(), serial);
 
+        const keyLine = account
+          ? `The script holds no access key: it reads DIGITAL_AI_ACCESS_KEY from that terminal or .env next to it, else the key setup saved for the profile "${active}" in the OS keychain${isWindows ? '' : ' (macOS may ask once to allow "security": Allow)'}. Never ask for the key in the chat and never write it into the script.`
+          : 'The script holds no access key: the user sets DIGITAL_AI_ACCESS_KEY in that terminal (or in .env next to ' +
+            'the script) before running it. Never ask for the key in the chat and never write it into the script.';
         const lines: string[] = [];
         lines.push(`Remote debug session ready for: ${label}`);
         lines.push(`Serial: ${serial}`);
@@ -268,6 +301,7 @@ export function registerDebugTools(server: McpServer): void {
           lines.push(scriptContent);
           lines.push('```');
           lines.push('');
+          lines.push(keyLine);
           lines.push(`Write the above to ${scriptFilename} in your project root, then run:`);
           lines.push(isWindows ? `  .\\${scriptFilename}` : `  chmod +x ${scriptFilename} && ./${scriptFilename}`);
           lines.push('');
@@ -329,6 +363,7 @@ export function registerDebugTools(server: McpServer): void {
           lines.push(scriptContent);
           lines.push('```');
           lines.push('');
+          lines.push(keyLine);
           lines.push(`Write the above to ${scriptFilename} in your project root, then open a terminal there and run:`);
           lines.push(isWindows ? `  .\\${scriptFilename}` : `  chmod +x ${scriptFilename} && ./${scriptFilename}`);
           lines.push('');
@@ -351,6 +386,14 @@ export function registerDebugTools(server: McpServer): void {
           lines.push('Android Studio, Xcode, and Appium will detect it automatically.');
           lines.push('If Android Studio does not detect the device, run: adb kill-server && adb start-server');
         }
+        lines.push('');
+        lines.push(`─── Device diagnostics (Android) ${'─'.repeat(30)}`);
+        lines.push('  adb shell ping -c 3 8.8.8.8              # internet connectivity');
+        lines.push('  adb shell nslookup google.com            # DNS resolution');
+        lines.push('  adb shell dumpsys activity activities | grep topResumedActivity   # foreground activity');
+        lines.push('  adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS  # dismiss blocking overlays');
+        lines.push('Check the network before NV-dependent tests (startPerformanceTransaction): an app on a device without');
+        lines.push('working DNS can fail as soon as NV throttling starts.');
 
         return respond(outputFormat, {
           device: { label, serial },

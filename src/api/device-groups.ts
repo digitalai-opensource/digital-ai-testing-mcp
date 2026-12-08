@@ -88,8 +88,9 @@ export async function addDevicesToDeviceGroup(
   deviceIds: string[]
 ): Promise<void> {
   try {
-    // The PUT endpoint expects deviceIdList as a query param, not a JSON body.
-    await apiPut(`/api/v1/device-groups/${groupId}/devices/`, undefined, {
+    // The PUT endpoint expects deviceIdList as a query param, not a JSON body. No trailing slash: the platform
+    // answers 404 "No static resource" for a path that ends in one.
+    await apiPut(`/api/v1/device-groups/${groupId}/devices`, undefined, {
       deviceIdList: deviceIds.join(','),
     });
   } catch (e) {
@@ -102,7 +103,7 @@ export async function removeDevicesFromDeviceGroup(
   deviceIds: string[]
 ): Promise<void> {
   try {
-    await apiDelete(`/api/v1/device-groups/${groupId}/devices/`, {
+    await apiDelete(`/api/v1/device-groups/${groupId}/devices`, {
       deviceIdList: deviceIds.join(','),
     });
   } catch (e) {
@@ -115,7 +116,8 @@ export async function assignDeviceGroupToProject(
   deviceGroupId: string
 ): Promise<void> {
   try {
-    await apiPut(`/api/v1/projects/${projectId}/device-groups/`, { deviceGroupId });
+    // deviceGroupId goes in the query string: the platform does not read it from a body.
+    await apiPut(`/api/v1/projects/${projectId}/device-groups`, undefined, { deviceGroupId });
   } catch (e) {
     throw new Error(`assignDeviceGroupToProject failed: ${(e as Error).message}`);
   }
@@ -126,7 +128,7 @@ export async function unassignDeviceGroupFromProject(
   deviceGroupId: string
 ): Promise<void> {
   try {
-    await apiDelete(`/api/v1/projects/${projectId}/device-groups/`, { deviceGroupId });
+    await apiDelete(`/api/v1/projects/${projectId}/device-groups`, { deviceGroupId });
   } catch (e) {
     throw new Error(`unassignDeviceGroupFromProject failed: ${(e as Error).message}`);
   }

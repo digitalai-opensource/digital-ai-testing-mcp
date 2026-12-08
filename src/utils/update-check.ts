@@ -27,7 +27,7 @@ import { dataPath } from './data-dir.js';
 import { fileURLToPath } from 'url';
 import { getDeploymentMode } from './deployment-mode.js';
 import { withNudge } from './remediation.js';
-import { getServerVersion, setupSpec } from './version.js';
+import { getServerVersion, packageSpec, setupSpec } from './version.js';
 
 export const RELEASES_REPO = 'digitalai-opensource/digital-ai-testing-mcp';
 export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -142,14 +142,18 @@ export function updateSteps(kind: InstallKind = installKind(), platform: NodeJS.
     case 'npm':
       // npm.cmd on Windows: Windows PowerShell's default execution policy refuses npm.ps1 (see npxCommand in version.ts).
       // A global install stays on its version until someone updates it by hand; the README's recommended entry does not.
-      return `Run \`${platform === 'win32' ? 'npm.cmd' : 'npm'} install -g digital-ai-testing-mcp@latest\`, then ${RESTART} (a server that is already running keeps its version). ` +
-        `To stop updating by hand, start the server with \`${platform === 'win32' ? 'npx.cmd' : 'npx'} -y digital-ai-testing-mcp@latest\` in the client configuration instead ` +
+      return `Run \`${platform === 'win32' ? 'npm.cmd' : 'npm'} install -g ${packageSpec(version)}\`, then ${RESTART} (a server that is already running keeps its version). ` +
+        `To stop updating by hand, start the server with \`${platform === 'win32' ? 'npx.cmd' : 'npx'} -y ${packageSpec(version)}\` in the client configuration instead ` +
         '(the README\'s recommended entry; `setup clients add` writes it): each start then runs the newest release. The first start after a release downloads it and can outlast a client\'s connect timeout; reconnect once.';
-    case 'npx':
+    case 'npx': {
+      // A beta names its own channel: told to name @latest, a beta tester would move to an older stable build.
+      const beta = version.includes('-');
       return (
-        `${RESTART[0].toUpperCase()}${RESTART.slice(1)} — npx fetches the newest release when the server starts. ` +
-        'If it still reports the old version, name the package `digital-ai-testing-mcp@latest` in the client configuration.'
+        `${RESTART[0].toUpperCase()}${RESTART.slice(1)} — npx fetches the newest ${beta ? 'beta' : 'release'} when the server starts. ` +
+        `If it still reports the old version, name the package \`${packageSpec(version)}\` in the client configuration` +
+        (beta ? ' (an entry that names an exact version stays on that version).' : '.')
       );
+    }
     case 'managed': {
       // A pinned managed install: the user moves it on with setup (an install that follows a channel updates itself).
       // A beta follows betas: `latest` is older than a beta, so it would never move, and the @latest setup may predate

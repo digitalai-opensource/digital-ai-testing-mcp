@@ -59,6 +59,21 @@ describe('selectLogLines', () => {
     assert.equal(v.truncated, true);
   });
 
+  it('maxLineChars cuts long lines, marks them and keeps the match in view', () => {
+    const body = `response ${'z'.repeat(1000)}`;
+    const far = `${'a'.repeat(600)} ERROR deep inside ${'b'.repeat(400)}`;
+    const v = selectLogLines(['short ERROR', body, far].join('\n'), { maxLines: 200, contains: 'error', context: 1, maxLineChars: 300 });
+    const [first, second, third] = v.text.split('\n');
+    assert.equal(first, 'short ERROR', 'a short line is left as it is');
+    assert.equal(second, `${body.slice(0, 300)}… [+709 chars]`);
+    assert.ok(third.startsWith('…') && third.includes('ERROR deep inside') && third.endsWith('… [+719 chars]'), third);
+    assert.equal(v.linesCut, 2);
+    assert.equal(v.shownMatches, 2, 'a cut line still counts as a match');
+    const whole = selectLogLines(body, { maxLines: 200, maxLineChars: 0 });
+    assert.equal(whole.text, body);
+    assert.equal(whole.linesCut, 0);
+  });
+
   it('a log ending with a newline has no extra empty line in its counts', () => {
     const v = selectLogLines('a\nb\nc\n', { maxLines: 2 });
     assert.equal(v.totalLines, 3);

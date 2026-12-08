@@ -224,10 +224,12 @@ export async function apiGet<T>(path: string, params?: Record<string, unknown>):
   return res.data;
 }
 
-export async function apiPost<T>(path: string, data?: unknown, params?: Record<string, unknown>): Promise<T> {
+/** `opts.timeoutMs`: for a call the platform answers only when a long job is done (an install), in place of the shared timeout. */
+export async function apiPost<T>(path: string, data?: unknown, params?: Record<string, unknown>, opts?: { timeoutMs?: number }): Promise<T> {
+  const config = { params, ...(opts?.timeoutMs ? { timeout: opts.timeoutMs } : {}) };
   const res = RETRYABLE_POST_PATHS.has(path)
-    ? await withRetry(() => getClient().post<T>(path, data, { params }))
-    : await getClient().post<T>(path, data, { params });
+    ? await withRetry(() => getClient().post<T>(path, data, config))
+    : await getClient().post<T>(path, data, config);
   return res.data;
 }
 

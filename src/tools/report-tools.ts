@@ -641,8 +641,8 @@ async function runRecipeUnscoped(recipe: Recipe, o: RecipeOpts, ctx: RunCtx = {}
         groupedCounts('device.serialNumber', minId, o.projectName).catch(() => null),
       ]);
       return buildTestSummary({ runs: cur, previous: capped ? null : prev, failures: fails.runs, platforms, devicesUsed: devices ? devices.filter((d) => d.key).length : null,
-        from, to: now, days, projectName: o.projectName, passRateGoal: o.passRateGoal, capped: windowCapped || fails.capped,
-        comparisonCut: compare && capped && !windowCapped });
+        from, to: now, days, projectName: o.projectName, passRateGoal: o.passRateGoal, capped: windowCapped, newestFirst: sorted,
+        failuresCapped: fails.capped, noComparison: compare && windowCapped, comparisonCut: compare && capped && !windowCapped });
     }
     case 'failure-analysis': {
       const [all, fails] = await Promise.all([scanRuns(from, maxRecords, o.projectName, scanOpts), scanFailures(from, maxRecords, o.projectName, ctx.signal)]);
@@ -875,6 +875,18 @@ export function fittingDaysBy(days: number, msFor: (days: number) => number, lim
   return lo;
 }
 
+/**
+ * The smaller window to offer in place of a report that is too slow for one call, or null. Its own estimate must be
+ * clearly under the limit (80%): a window estimated at exactly the limit ("days: 2, about 45 s" against a 45 s limit)
+ * was offered, and its retry could be refused the same way.
+ */
+export function smallerWindow(days: number, estimateMs: number, limitMs: number, msFor: ((days: number) => number) | null): { days: number; ms: number } | null {
+  const bar = Math.round(limitMs * 0.8);
+  const fit = msFor ? fittingDaysBy(days, msFor, bar) : Math.min(days - 1, fittingDays(days, estimateMs, bar));
+  if (fit < 1) return null;
+  return { days: fit, ms: msFor ? msFor(fit) : Math.round(8_000 + (estimateMs - 8_000) * (fit / days)) };
+}
+
 const CREATE_DESCRIPTION =
   'Report generator: build a finished Digital.ai-branded HTML report from live data in ONE call. The server fetches the data, lays it ' +
   'out and writes a first "What it means" for every section. Prefer this (or the create_*_report tool of the same recipe) over ' +
@@ -1074,14 +1086,12 @@ async function createHandler({ recipe, days, recentDays, projectName, passRateGo
       if (est.ms > limit) {
         // A reporter estimate bound by maxRecords does not shrink with the window, so it is re-evaluated per window.
         const scaled = est.scaled;
-        const msFor = scaled ? (n: number) => scaled(n / d) : null;
-        const fit = msFor ? fittingDaysBy(d, msFor, limit) : fittingDays(d, est.ms, limit);
-        const fitMs = !fit ? 0 : msFor ? msFor(fit) : Math.round(8_000 + (est.ms - 8_000) * (fit / d));
+        const small = smallerWindow(d, est.ms, limit, scaled ? (n: number) => scaled(n / d) : null);
         return text(
           `This report would take about ${fmtDuration(est.ms)}${range} (${est.basis}), longer than a tool call can wait (${fmtDuration(limit)}), so nothing was started.\n` +
-          'Ask the user which they want:\n' +
-          (fit >= 1 ? `1. A smaller window: days: ${fit}, about ${fmtDuration(fitMs)}, returned right away.\n` : '') +
-          `${fit >= 1 ? '2' : '1'}. The full ${d}-day report in the background: call again with background: true. It runs on the server (about ${fmtDuration(est.ms)}), ` +
+          (small ? 'Ask the user which they want:\n' : 'No smaller window is clearly under that limit, so ask the user about the background run:\n') +
+          (small ? `1. A smaller window: days: ${small.days}, about ${fmtDuration(small.ms)}, returned right away.\n` : '') +
+          `${small ? '2' : '1'}. The full ${d}-day report in the background: call again with background: true. It runs on the server (about ${fmtDuration(est.ms)}), ` +
           'can be checked or cancelled at any time and is handed back when ready; waiting costs no tokens.'
         );
       }

@@ -44,10 +44,11 @@ import {
   formatProjectTestSummary,
 } from '../utils/response-formatter.js';
 import { outputFormatParam, respond } from '../utils/output-format.js';
+import { fitRows, budgetNote, writeRowsFile } from '../utils/response-budget.js';
 import { repairHint } from './test-debug-tools.js';
 import { commandPayload } from '../utils/command-payload.js';
 import { parseReportRef } from '../utils/report-ref.js';
-import { selectLogLines, DEFAULT_LOG_CONTEXT, DEFAULT_LOG_MAX_CHARS } from '../utils/log-view.js';
+import { selectLogLines, DEFAULT_LOG_CONTEXT, DEFAULT_LOG_MAX_CHARS, DEFAULT_LOG_LINE_CHARS } from '../utils/log-view.js';
 import { getRunningTestRequests, type RunningTestRequest } from '../api/test-requests.js';
 import { getAllProjects } from '../api/projects.js';
 import { countsFromPivotRow, tallyStatuses, passRate, statusOutcome, unknownStatusCount, PASS_RATE_BASIS } from '../utils/test-status.js';
@@ -769,10 +770,14 @@ ${text}` : text);
       projectId: z.number().int().optional().describe(REPORTER_PROJECT_ID_DESC),
       projectName: z.string().optional().describe('Scope to this project name. Without projectName, projectId or allProjects the answer covers the access key\'s OWN project only (the answer\'s scope field says so).'),
       allProjects: z.boolean().optional().describe('Run the query for EVERY reporter project this key can see (Cloud Admin: the whole instance) and add a "project" column to each row; 15 s or more on an instance with many projects. For all-time counts by project, user and status as a finished report, use create_test_inventory_report.'),
+      outputPath: z.string().optional().describe('Write EVERY group row to this file (.csv, else JSON) and return only where and how many; maxGroups and the answer size limit do not apply to the file. ' + serverFsOutputParam()),
       outputFormat: outputFormatParam,
     },
-    async ({ groupBy: writtenGroupBy, pivotBy, filter: writtenFilter, keysAsWritten, sortBy, maxGroups, exactCase, days, startDate, endDate, returnTotalCount, projectId, projectName, allProjects, outputFormat }) => {
+    async ({ groupBy: writtenGroupBy, pivotBy, filter: writtenFilter, keysAsWritten, sortBy, maxGroups, exactCase, days, startDate, endDate, returnTotalCount, projectId, projectName, allProjects, outputPath, outputFormat }) => {
       try {
+        // A path the file cannot be written to is refused before the counts are asked for, not after.
+        const pathError = outputPath ? validateOutputPath(outputPath) : null;
+        if (pathError) return { content: [{ type: 'text', text: pathError }], isError: true };
         // The plain words (platform, framework, model …) are read as the platform's keys, as the report tools read them.
         // keysAsWritten: a tenant's own column can carry one of those words as its name (addTestProperty("category", …));
         // read as the built-in key it could not be reached under any spelling.
@@ -956,7 +961,7 @@ ${text}` : text);
         // how many were left out; the totals are still those of every group.
         const cap = maxGroups ?? DEFAULT_MAX_GROUPS;
         let cutNote: string | undefined;
-        if (everyGroup && everyGroup.length > cap) {
+        if (everyGroup && everyGroup.length > cap && !outputPath) {
           const shown = [...everyGroup].sort((a, b) => runsIn([b]) - runsIn([a])).slice(0, cap);
           const n = (x: number) => x.toLocaleString('en-US');
           cutNote = `${n(everyGroup.length)} groups: ${cap === 1 ? 'the one with the most runs is returned' : `the ${n(cap)} with the most runs are returned`} (${n(runsIn(shown))} of ${n(totalRecords)} runs). ` +
@@ -1010,8 +1015,39 @@ ${text}` : text);
           : undefined;
         payload = { scope, ...(range ? { range } : {}), ...(across ? { projectsQueried: across.projects.length, ...withRuns, ...(across.failed.length ? { projectsFailed: across.failed, projectsFailedNote: failedText } : {}) } : {}), ...payload };
 
-        return respond(outputFormat, payload, `Scope: ${scope}.${range ? `\nRange: ${range}.` : ''}${boundsByProject ? `\nProjects with runs in the range: ${boundsByProject.size} (the others were not asked).` : ''}\n\n` + formatGroupedTestReports(result) + (userNote ? `\n\n${userNote}` : '') + (caseNote ? `\n\n${caseNote}${Object.entries(filterMatched).map(([k, v]) => ` ${k} matched ${v.map((y) => `"${y}"`).join(', ')}.`).join('')}` : '') + (cutNote ? `\n\n${cutNote}` : '') +
-          (failedText ? `\n\n⚠️ ${failedText}` : ''));
+        const head = `Scope: ${scope}.${range ? `\nRange: ${range}.` : ''}${boundsByProject ? `\nProjects with runs in the range: ${boundsByProject.size} (the others were not asked).` : ''}\n\n`;
+        const tail = (userNote ? `\n\n${userNote}` : '') + (caseNote ? `\n\n${caseNote}${Object.entries(filterMatched).map(([k, v]) => ` ${k} matched ${v.map((y) => `"${y}"`).join(', ')}.`).join('')}` : '') + (cutNote ? `\n\n${cutNote}` : '') +
+          (failedText ? `\n\n⚠️ ${failedText}` : '');
+        const rows: Array<Record<string, unknown>> = Array.isArray(result?.data) ? result.data : [];
+
+        // The file route: every group in a file; the answer says where and how many, without the rows.
+        if (outputPath) {
+          const err = await writeRowsFile(outputPath, rows, { scope, ...(range ? { range } : {}), groups: rows.length, ...(everyGroup ? { totalRecords } : {}) });
+          if (err) return { content: [{ type: 'text', text: err }], isError: true };
+          const { data: _rows, ...rest } = payload as Record<string, unknown>;
+          void _rows;
+          return respond(outputFormat, { ...rest, writtenTo: outputPath, rowsWritten: rows.length },
+            `${head}${rows.length.toLocaleString('en-US')} group row(s) written to ${outputPath}.${tail}`);
+        }
+
+        // The answer size limit: keep as many rows as fit (they are already in the asked order) and say how to get the rest.
+        const render = (part: Array<Record<string, unknown>>) => outputFormat === 'human'
+          ? head + formatGroupedTestReports({ ...result, data: part }) + tail
+          : JSON.stringify({ ...payload, data: part });
+        const fit = fitRows(rows, render);
+        if (fit.cut) {
+          // One note for both cuts: the maxGroups note would still say "the 5,000 with the most runs are returned".
+          const allGroups = everyGroup?.length ?? rows.length;
+          const largestFirst = Boolean(cutNote) && sortBy !== 'value' || sortBy === 'count';
+          const note = budgetNote(fit.rows.length, allGroups, largestFirst ? 'groups (the ones with the most runs first)' : 'groups',
+            `narrow the question (days, a filter, fewer groupBy keys)${largestFirst ? '' : ', or sortBy "count" for the largest first'}`);
+          const { groupsCut: _cut, ...rest } = payload as Record<string, unknown>;
+          void _cut;
+          const tailNoCut = cutNote ? tail.replace(`\n\n${cutNote}`, '') : tail;
+          return respond(outputFormat, { ...rest, data: fit.rows, groupsReturned: fit.rows.length, sizeCut: note },
+            head + formatGroupedTestReports({ ...result, data: fit.rows }) + tailNoCut + `\n\n${note}`);
+        }
+        return respond(outputFormat, payload, head + formatGroupedTestReports(result) + tail);
       } catch (e) {
         return { content: [{ type: 'text', text: `Error: ${(e as Error).message}` }], isError: true };
       }
@@ -1454,14 +1490,23 @@ ${text}` : text);
         .optional()
         .default(DEFAULT_LOG_MAX_CHARS)
         .describe(`Hard ceiling on returned characters; whole lines are kept from the end. Default: ${DEFAULT_LOG_MAX_CHARS}.`),
+      maxLineChars: z
+        .number()
+        .int()
+        .min(0)
+        .max(20_000)
+        .optional()
+        .describe(`Longest line shown; longer lines are cut and marked. Default: ${DEFAULT_LOG_LINE_CHARS} with contains, whole lines without. 0 = whole lines.`),
     },
-    async ({ uuid: given, logType, maxLines, contains, context, maxChars }) => {
+    async ({ uuid: given, logType, maxLines, contains, context, maxChars, maxLineChars }) => {
       try {
         // A report id (as the other report tools take: "report 854727") is turned into its UUID first.
         const uuid = /^#?\d+$/.test(given.trim()) ? (await getTestById(Number(given.trim().replace(/^#/, '')))).uuid : given;
         if (!uuid) return { content: [{ type: 'text' as const, text: `Error: report ${given} has no UUID in the reporter; pass the uuid from get_test_report.` }], isError: true };
         const { filename, content, fellBackFrom } = await extractAttachmentLog(uuid, logType ?? 'appium');
-        const view = selectLogLines(content, { maxLines: maxLines ?? 200, contains, context, maxChars });
+        // Appium response lines run to 1,000 characters: 20 matches made a 15,000-character answer.
+        const lineCap = maxLineChars ?? (contains !== undefined ? DEFAULT_LOG_LINE_CHARS : 0);
+        const view = selectLogLines(content, { maxLines: maxLines ?? 200, contains, context, maxChars, maxLineChars: lineCap });
         const parts = [`${filename} — ${view.totalLines} lines`];
         if (fellBackFrom) parts.unshift(`no ${fellBackFrom} log in this report — showing its only log instead`);
         if (contains !== undefined) parts.push(`${view.matches} line(s) contain "${contains}"`);
@@ -1473,6 +1518,7 @@ ${text}` : text);
           parts.push(view.truncated ? `showing the last ${view.shownLines}` : `showing ${view.shownLines}`);
         }
         if (view.charCapped) parts.push(`cut at maxChars=${maxChars ?? DEFAULT_LOG_MAX_CHARS} — narrow with contains or lower maxLines`);
+        if (view.linesCut) parts.push(`${view.linesCut} long line(s) cut at ${lineCap} characters (maxLineChars: 0 shows them whole)`);
         const header = `[${parts.join(' — ')}]\n\n`;
         return { content: [{ type: 'text', text: header + view.text }] };
       } catch (e) {

@@ -31,6 +31,13 @@ describe('summarizeRows', () => {
     assert.equal(summarizeRows(parseCsv(LICENSE_USAGE_SAMPLE), { groupBy: 'Username' }).note, undefined);
   });
 
+  it('ranks groups by the sum when sumColumn is given, not by the row count', () => {
+    const parsed = parseCsv('Project,Hours\nSmall,1\nSmall,1\nSmall,1\nBig,618.33\nMid,40\n');
+    const summary = summarizeRows(parsed, { groupBy: 'Project', sumColumn: 'Hours' });
+    assert.deepEqual(summary.groups.map((g) => g.value), ['Big', 'Mid', 'Small']);
+    assert.deepEqual(summarizeRows(parsed, { groupBy: 'Project' }).groups[0].value, 'Small');
+  });
+
   it('is case-insensitive when matching the groupBy column name', () => {
     const parsed = parseCsv(LICENSE_USAGE_SAMPLE);
     const summary = summarizeRows(parsed, { groupBy: 'username' });

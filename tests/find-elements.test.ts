@@ -10,24 +10,65 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { resetClient } from '../src/api/client.js';
-import { registerSession, setFindTimeoutsForTests, reportDeleteReason, findAttributeBudgetMs, GRID_FIND_BUDGET_MS, findElements } from '../src/api/webdriver.js';
+import { registerSession, setFindTimeoutsForTests, reportDeleteReason, findAttributeBudgetMs, GRID_FIND_BUDGET_MS, findElements, permissionsRefusal, gridFindQueueSizeForTests } from '../src/api/webdriver.js';
 import { registerInspectionTools } from '../src/tools/inspection-tools.js';
 import type { InspectionSession } from '../src/types/digital-ai.js';
+import { androidNodesByBounds, sourceNodeFor } from '../src/utils/source-attributes.js';
 
 const MATCHES = 30;
 const attrHits = new Set<string>();
 // The Appium Grid session (sid-jwp): its attribute reads take 40 ms each and are counted while in flight.
 let jwpInFlight = 0;
 let jwpMaxInFlight = 0;
+// A Grid session that answers ONE command at a time, 40 ms each, as the Appium Grid does (sid-serial).
+let serialBusy: Promise<void> = Promise.resolve();
+// The order its commands arrived in: F = a find, R = an attribute read.
+let serialOrder = '';
+// A Grid session whose page source can be read (sid-src): six matches, and how many reads each one took.
+const SRC_BOUNDS: Record<string, string> = { 1: '[0,0][100,50]', 2: '[0,50][100,100]', 3: '[0,100][100,150]', 4: '[0,150][100,200]', 5: '[0,200][100,300]', 6: '[5,5][6,6]' };
+const SRC_XML = `<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0">
+  <android.widget.FrameLayout bounds="[0,0][100,400]" class="android.widget.FrameLayout" clickable="false" enabled="true">
+    <android.widget.TextView bounds="[0,0][100,50]" class="android.widget.TextView" clickable="false" enabled="true" text="Tom &amp; Co" resource-id="com.acme:id/title" />
+    <android.widget.Button bounds="[0,50][100,100]" class="android.widget.Button" clickable="true" enabled="true" text="Pay" content-desc="Pay now" />
+    <android.widget.Button bounds="[0,100][100,150]" class="android.widget.Button" clickable="true" enabled="false" text="Later" />
+    <android.view.View bounds="[0,150][100,200]" class="android.view.View" clickable="true" enabled="true" text="Row" />
+    <android.view.View bounds="[0,150][100,200]" class="android.view.View" clickable="true" enabled="true" text="Row" />
+    <android.widget.LinearLayout bounds="[0,200][100,300]" class="android.widget.LinearLayout" clickable="false" enabled="true">
+      <android.widget.EditText bounds="[0,200][100,300]" class="android.widget.EditText" clickable="true" enabled="true" text="Amount" />
+    </android.widget.LinearLayout>
+  </android.widget.FrameLayout>
+</hierarchy>`;
+const srcReads = new Map<string, string[]>();
+let srcSourceReads = 0;
 let server: http.Server;
 let client: Client;
 
 beforeAll(async () => {
   server = http.createServer((req, res) => {
-    req.on('data', () => {});
+    let body = '';
+    req.on('data', (c) => { body += c; });
     req.on('end', () => {
       const url = req.url ?? '';
       res.setHeader('Content-Type', 'application/json');
+      if (url.includes('/sid-serial/')) {
+        serialOrder += url.endsWith('/elements') ? 'F' : 'R';
+        const turn = serialBusy.then(() => new Promise<void>((r) => setTimeout(r, 40)));
+        serialBusy = turn;
+        return void turn.then(() => {
+          if (!url.endsWith('/elements')) return res.end(JSON.stringify({ status: 0, value: url.endsWith('/class') ? 'android.widget.Button' : null }));
+          if (body.includes('boom')) { res.statusCode = 500; return res.end(JSON.stringify({ status: 13, value: { message: 'An unknown server-side error occurred' } })); }
+          res.end(JSON.stringify({ status: 0, value: [{ ELEMENT: '1' }] }));
+        });
+      }
+      if (url.includes('/sid-src/')) {
+        if (url.endsWith('/elements')) return void res.end(JSON.stringify({ status: 0, value: Object.keys(SRC_BOUNDS).map((id) => ({ ELEMENT: id })) }));
+        if (url.endsWith('/source')) { srcSourceReads++; return void res.end(JSON.stringify({ status: 0, value: SRC_XML })); }
+        const read = url.match(/\/element\/([^/]+)\/attribute\/([^/?]+)/);
+        if (read) {
+          srcReads.set(read[1], [...(srcReads.get(read[1]) ?? []), read[2]]);
+          return void res.end(JSON.stringify({ status: 0, value: read[2] === 'bounds' ? SRC_BOUNDS[read[1]] : read[2] === 'class' ? 'android.widget.EditText' : `read-${read[2]}` }));
+        }
+      }
       if (url.includes('/sid-jwp/')) {
         if (url.endsWith('/elements')) return void res.end(JSON.stringify({ status: 0, value: Array.from({ length: 120 }, (_, i) => ({ ELEMENT: String(i + 1) })) }));
         jwpMaxInFlight = Math.max(jwpMaxInFlight, ++jwpInFlight);
@@ -309,5 +350,121 @@ describe('find attribute budget', () => {
     const done = els.filter((e) => e.enriched);
     assert.ok(done.length >= 1 && done.length < 20, `${done.length} detailed`);
     assert.ok(done.every((e) => e.className === 'android.widget.TextView'), 'a detailed element has all its reads');
+  });
+
+  const gridSession = (handle: string) => registerSession({
+    handle, gridSessionId: 'sid-serial', reportTestId: 0, reportUrl: '', cloudViewLink: null, deviceUDID: 'Q',
+    deviceName: 'Galaxy S20', deviceModel: 'Galaxy S20', deviceOs: 'Android', deviceVersion: '12', appPackage: '',
+    startedAt: Date.now(), lastUsedAt: Date.now(), canDeleteReport: true, sessionFormat: 'jwp', platform: 'android',
+  } as InspectionSession);
+
+  it('finds sent together on one Grid session run one after the other, each with its own budget', async () => {
+    // Three finds at once each answered "Attributes shown for 0 of 1": their reads queued behind each other on the Grid
+    // while one budget clock ran for all. The proof is the ORDER the Grid saw, not a clock (a loaded machine stretched
+    // the 40 ms answers past a tight budget and failed this test): each find and its reads arrive before the next find.
+    gridSession('GRIDQ001');
+    resetClient(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, 'aut_1_find_test', 'find');
+    serialOrder = '';
+    const three = await Promise.all([1, 2, 3].map(() => findElements('GRIDQ001', 'id', 'login', { budgetMs: 10_000 })));
+    assert.deepEqual(three.map((els) => els[0].className), ['android.widget.Button', 'android.widget.Button', 'android.widget.Button']);
+    assert.match(serialOrder, /^(FR+){3}$/, `a find never started inside another find's reads: ${serialOrder}`);
+    assert.equal(gridFindQueueSizeForTests(), 0, 'the queue entry goes when the finds are done');
+  });
+
+  it('a find that fails does not hold up the finds behind it', async () => {
+    gridSession('GRIDQ002');
+    const [bad, good] = await Promise.allSettled([findElements('GRIDQ002', 'id', 'boom'), findElements('GRIDQ002', 'id', 'login', { budgetMs: 10_000 })]);
+    assert.equal(bad.status, 'rejected');
+    assert.equal(good.status === 'fulfilled' && good.value[0].enriched, true);
+    assert.equal(gridFindQueueSizeForTests(), 0);
+  });
+
+  it('a Grid find always details its first match, however short the budget, and says why the rest of a list is not detailed', async () => {
+    // Seven reads of one element took longer than the whole budget: a find sent alone answered "0 of 1".
+    gridSession('GRIDQ003');
+    setFindTimeoutsForTests({ gridBudget: 1 });
+    try {
+      const one = await find({ handle: 'GRIDQ003', strategy: 'id', selector: 'login' });
+      assert.match(one, /type: +Button/);
+      assert.doesNotMatch(one, /Attributes shown for 0 of/);
+      const many = await find({ handle: 'GRIDFIND', strategy: 'xpath', selector: '//*' });
+      assert.match(many, /Attributes shown for 1 of 120/);
+      assert.match(many, /On the Appium Grid every command takes about a second, so the time budget ends before a long list is read: a narrower selector gets every match detailed\./);
+    } finally {
+      setFindTimeoutsForTests(null);
+    }
+    assert.doesNotMatch(await find(), /On the Appium Grid/);
+  });
+
+  it('on the Grid, Android attributes come from ONE page-source read: one read per match, two when its bounds are shared, all of them only when the source cannot tell', async () => {
+    registerSession({
+      handle: 'GRIDSRC1', gridSessionId: 'sid-src', reportTestId: 0, reportUrl: '', cloudViewLink: null, deviceUDID: 'S',
+      deviceName: 'Galaxy S20', deviceModel: 'Galaxy S20', deviceOs: 'Android', deviceVersion: '12', appPackage: '',
+      startedAt: Date.now(), lastUsedAt: Date.now(), canDeleteReport: true, sessionFormat: 'jwp', platform: 'android',
+    } as InspectionSession);
+    srcReads.clear();
+    srcSourceReads = 0;
+    const els = await findElements('GRIDSRC1', 'xpath', '//*', { budgetMs: 10_000 });
+    assert.equal(srcSourceReads, 1, 'the page source is read once for the whole find');
+    assert.equal(els.every((e) => e.enriched), true);
+    assert.deepEqual([els[0].className, els[0].resourceId, els[0].text, els[0].clickable, els[0].enabled, els[0].bounds],
+      ['android.widget.TextView', 'com.acme:id/title', 'Tom & Co', false, true, '[0,0][100,50]']);
+    assert.deepEqual([els[1].text, els[1].contentDesc, els[1].clickable], ['Pay', 'Pay now', true]);
+    assert.equal(els[2].enabled, false);
+    // Two nodes that are the same in everything shown: either is the element.
+    assert.equal(els[3].text, 'Row');
+    for (const id of ['1', '2', '3', '4']) assert.deepEqual(srcReads.get(id), ['bounds'], `element ${id}`);
+    // A container and its only child share their bounds: the class tells them apart.
+    assert.deepEqual(srcReads.get('5'), ['bounds', 'class']);
+    assert.deepEqual([els[4].className, els[4].text], ['android.widget.EditText', 'Amount']);
+    // Bounds the page source does not hold (the screen moved on): the element's own attributes are read.
+    assert.equal(srcReads.get('6')!.length, 1 + 7);
+    assert.equal(els[5].text, 'read-text');
+  });
+});
+
+describe('element attributes from an Android page source', () => {
+  it('groups nodes by bounds, decodes values, and reads an absent or empty attribute as none', () => {
+    const nodes = androidNodesByBounds(SRC_XML);
+    assert.equal(nodes.get('[0,0][100,50]')![0].text, 'Tom & Co');
+    assert.equal(nodes.get('[0,0][100,50]')![0].contentDesc, null);
+    assert.equal(nodes.get('[0,150][100,200]')!.length, 2);
+    assert.equal(nodes.has('[9,9][9,9]'), false);
+  });
+  it('one node, or several alike, settle it; nodes that differ name the attribute to read next, and only one that tells them apart', () => {
+    const nodes = androidNodesByBounds(SRC_XML
+      + '<a.B bounds="[1,1][2,2]" class="a.B" text="x" /><a.B bounds="[1,1][2,2]" class="a.B" text="y" />'
+      + '<a.C bounds="[3,3][4,4]" class="a.C" /><a.C bounds="[3,3][4,4]" class="a.C" resource-id="android:id/content" />');
+    const node = (r: ReturnType<typeof sourceNodeFor>) => r as { text: string | null; clickable: boolean | null; resourceId: string | null };
+    assert.equal(node(sourceNodeFor(nodes, '[0,50][100,100]')).text, 'Pay');
+    assert.equal(node(sourceNodeFor(nodes, '[0,150][100,200]')).text, 'Row');
+    assert.deepEqual(sourceNodeFor(nodes, '[0,200][100,300]'), { read: 'class' });
+    assert.equal(node(sourceNodeFor(nodes, '[0,200][100,300]', { class: 'android.widget.LinearLayout' })).clickable, false);
+    // Same class, different text: the class is not asked for, the text is.
+    assert.deepEqual(sourceNodeFor(nodes, '[1,1][2,2]'), { read: 'text' });
+    assert.equal(node(sourceNodeFor(nodes, '[1,1][2,2]', { text: 'y' })).text, 'y');
+    // Nested containers of one class: the id settles it, and an empty id read from the element means "none".
+    assert.deepEqual(sourceNodeFor(nodes, '[3,3][4,4]'), { read: 'resource-id' });
+    assert.equal(node(sourceNodeFor(nodes, '[3,3][4,4]', { 'resource-id': '' })).resourceId, null);
+    assert.equal(node(sourceNodeFor(nodes, '[3,3][4,4]', { 'resource-id': 'android:id/content' })).resourceId, 'android:id/content');
+    // Nothing fits: the screen moved on since the source was read.
+    assert.equal(sourceNodeFor(nodes, '[0,200][100,300]', { class: 'android.widget.Other' }), undefined);
+    assert.equal(sourceNodeFor(nodes, null), undefined);
+    assert.equal(sourceNodeFor(nodes, '[7,7][8,8]'), undefined);
+  });
+});
+
+describe('app permissions on a session that cannot change them', () => {
+  it('an Android session on the Appium Grid is told about the Grid, not about iOS', () => {
+    const grid = permissionsRefusal({ platform: 'android', sessionFormat: 'jwp' }) ?? '';
+    assert.match(grid, /This session is on an Appium Grid project; permissions need an Appium Server project\. A permission dialog on screen is a normal element: find and tap it\./);
+    assert.doesNotMatch(grid, /iOS|alert/);
+  });
+
+  it('an iOS session is told about alerts only; Android on Appium Server is not refused', () => {
+    const ios = permissionsRefusal({ platform: 'ios', sessionFormat: 'w3c' }) ?? '';
+    assert.match(ios, /device_control accept_alert \/ dismiss_alert/);
+    assert.doesNotMatch(ios, /Android|Appium Grid/);
+    assert.equal(permissionsRefusal({ platform: 'android', sessionFormat: 'w3c' }), null);
   });
 });

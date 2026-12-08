@@ -138,8 +138,8 @@ or writing any code.
   not `switch_environment` to a more privileged profile to get around it unless
   the user asks.
 - Generated tests read the access key from the `DIGITAL_AI_ACCESS_KEY`
-  environment variable and never contain it. The command tools
-  (`get_*_command`) and the script from `get_remote_debug_command` DO contain the
+  environment variable and never contain it; so does the script from
+  `get_remote_debug_command`. The command tools (`get_*_command`) DO contain the
   active profile's key: run them, do not commit or share them. Never commit or
   upload `.env` files or keys.
 ```

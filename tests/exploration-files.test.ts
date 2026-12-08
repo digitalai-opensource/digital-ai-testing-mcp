@@ -6,7 +6,7 @@ import { describe, it, assert, beforeAll, afterAll, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { exportManifest, parseExplorationFile, compareManifests } from '../src/utils/exploration-files.js';
+import { exportManifest, parseExplorationFile, compareManifests, generatedId } from '../src/utils/exploration-files.js';
 import type { Manifest } from '../src/api/app-crawl.js';
 import { connectTools, type ToolClient } from './helpers/offline.js';
 import { registerExplorationTools, setExplorationRootsProvider } from '../src/tools/exploration-tools.js';
@@ -102,6 +102,23 @@ describe('compareManifests', () => {
     const c = compareManifests(before, 'a', { ...after, device: { name: 'Galaxy S22', os: 'Android', version: '13', serial: 'S22' } }, 'b');
     assert.match(c.notes.join(' '), /different phones/);
   });
+  it('an id made anew on every run is not a locator change: such pairs are counted, not listed, and no flow is affected by them', () => {
+    const id = (value: string) => ({ using: 'id' as const, value });
+    const rows = (run: string) => base([
+      screen('Home', [], [], { navigation: [
+        { label: 'Coffee shop', locator: id(`com.acme.shop:id/tx.${run}-0000-4000-8000-000000000001`) },
+        { label: 'Book store', locator: { using: 'xpath', value: `//*[@resource-id='tx.${run}-0000-4000-8000-000000000002']` } },
+        { label: 'Orders', locator: id(run === 'aaaaaaaa' ? 'orders_tab' : 'orders_button') },
+      ] }),
+      screen('Coffee shop', ['Coffee shop'], ['Back']),
+    ], { acceptedFlows: [{ id: 'open-coffee-shop', title: 'Open Coffee shop', acceptedAt: '' }] });
+    const c = compareManifests(rows('aaaaaaaa'), 'explore-old1', rows('bbbbbbbb'), 'explore-new1');
+    assert.deepEqual(c.changed.find((x) => x.screen === 'Home')!.locatorsChanged.map((l) => l.label), ['Orders'], 'a real change is still listed');
+    assert.equal(c.generatedIdsIgnored, 2);
+    assert.deepEqual(c.flowsAffected, []);
+    assert.ok(generatedId('tx.0f8fad5b-d9cb-469f-a165-70867728950e') && generatedId('row_1733400000123') && generatedId('cell-9f86d081884c7d65'));
+    assert.ok(!generatedId('com.acme.shop:id/btn_checkout') && !generatedId("//*[@text='Checking ••0954']") && !generatedId('accessibility_feedback'));
+  });
 });
 
 describe('tools read a map file and compare', () => {
@@ -135,6 +152,7 @@ describe('tools read a map file and compare', () => {
     const r = await tools.call('app_map_compare', { beforeFile: join(project, 'exploration', 'explore-old1.json'), after: 'explore-new1', outputFormat: 'human' });
     assert.match(r.text, /New screens: Deals/);
     assert.match(r.text, /Home: routes added Deals/);
+    assert.notMatch(r.text, /generated anew/, 'no line about generated ids when none was ignored');
   });
   it('reads a RELATIVE map path from the client workspace folder', async () => {
     setExplorationRootsProvider(async () => [pathToFileURL(join(tmpdir(), 'dai-no-such-root')).href, pathToFileURL(project).href]);
@@ -218,6 +236,70 @@ describe('accepting flows from a project map file keeps the server’s own copy'
   });
 });
 
+describe('what the tools show of a saved map holds no e-mail address', () => {
+  let tools: ToolClient;
+  const dir = mkdtempSync(join(tmpdir(), 'dai-mapshown-'));
+  const saved = { dir: process.env.MCP_EXPLORATION_DIR, mode: process.env.MCP_DEPLOYMENT_MODE };
+  const mail = 'jane.doe@example.com';
+  const byMail = { using: 'xpath' as const, value: `//*[@text='${mail}']` };
+  // The account screen is titled with the signed-in address, and a row found by that address leads to Profile.
+  const own = base([
+    screen('Home', [], ['Account', 'Orders']),
+    screen(mail, ['Account'], ['Profile'], { assertable: [{ label: mail, locator: byMail }], navigation: [{ label: mail, locator: byMail }] }),
+    { ...screen('Profile', [], ['Back']), path: [{ label: 'Account', locator: loc('Account') }, { label: mail, locator: byMail }] },
+    screen('Orders', ['Orders'], ['Back']),
+  ], { notes: [`Signed in as ${mail}`] });
+  beforeAll(async () => {
+    process.env.MCP_EXPLORATION_DIR = dir;
+    process.env.MCP_DEPLOYMENT_MODE = 'local';
+    writeFileSync(join(dir, 'explore-shown1.json'), JSON.stringify(own));
+    tools = await connectTools(registerExplorationTools);
+  });
+  afterAll(async () => {
+    await tools.close();
+    for (const [k, v] of [['MCP_EXPLORATION_DIR', saved.dir], ['MCP_DEPLOYMENT_MODE', saved.mode]] as const) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('app_map_status detail "full": every text masked, no locator holds the address, and the saved map is not changed', async () => {
+    for (const outputFormat of ['json', 'human']) {
+      const r = await tools.call('app_map_status', { jobId: 'explore-shown1', detail: 'full', outputFormat });
+      assert.notMatch(r.text, /jane\.doe/, outputFormat);
+      assert.match(r.text, /<email>/, outputFormat);
+    }
+    const server = JSON.parse(readFileSync(join(dir, 'explore-shown1.json'), 'utf8'));
+    assert.equal(server.screens[1].title, mail, 'the saved map keeps what was recorded: a resume replays its locators');
+    assert.equal(server.screens[1].navigation[0].locator.value, byMail.value);
+  });
+
+  it('app_map_flows: titles and steps masked, no locator with the address, and a flow id that does not spell the address out', async () => {
+    for (const args of [{ outputFormat: 'json' }, { outputFormat: 'json', detail: 'full' }, { outputFormat: 'human' }]) {
+      const r = await tools.call('app_map_flows', { jobId: 'explore-shown1', ...args });
+      assert.notMatch(r.text, /jane[.-]doe/, JSON.stringify(args));
+      assert.match(r.text, /open-email\b/, JSON.stringify(args));
+      assert.match(r.text, /open-orders\b/, JSON.stringify(args));
+    }
+  });
+
+  it('a flow accepted under an id made from the address keeps that id, so the acceptance still matches', async () => {
+    const { proposeFlows } = await import('../src/utils/exploration-flows.js');
+    const before = { ...own, acceptedFlows: [{ id: 'open-jane-doe-example-com', title: `Open ${mail}`, acceptedAt: '2026-01-01T00:00:00Z' }] };
+    assert.ok(proposeFlows(before).some((f) => f.id === 'open-jane-doe-example-com'));
+    assert.ok(proposeFlows(own).some((f) => f.id === 'open-email'));
+  });
+
+  it('tests from the map: a flow that needs a control found by the address is not written, and no kept flow holds the address', async () => {
+    const { codegenInput, proposeFlows } = await import('../src/utils/exploration-flows.js');
+    const ids = proposeFlows(own).map((f) => f.id);
+    const ci = codegenInput(own, ids);
+    assert.deepEqual(ci.flows.map((f) => f.id).sort(), ['open-email', 'open-orders']);
+    assert.match(ci.skipped.join('\n'), /open-profile \(a step is found by an e-mail address the app showed/);
+    assert.notMatch(JSON.stringify(ci.flows), /jane\.doe/);
+    // The account screen is still opened by a test, but never checked by the address it shows.
+    assert.equal(ci.flows.find((f) => f.id === 'open-email')!.check, undefined);
+  });
+});
+
 describe('maps per app and build: found without an id', () => {
   let tools: ToolClient;
   const dir = mkdtempSync(join(tmpdir(), 'dai-maps-per-build-'));
@@ -234,10 +316,11 @@ describe('maps per app and build: found without an id', () => {
   });
   afterAll(async () => { await tools.close(); if (saved === undefined) delete process.env.MCP_EXPLORATION_DIR; else process.env.MCP_EXPLORATION_DIR = saved; rmSync(dir, { recursive: true, force: true }); });
 
-  it('app_map_status without jobId lists the maps per app, newest first, and marks the map to use for each build, with why', async () => {
+  it('app_map_status without jobId lists the maps per app, newest first, and marks the ONE map to use for the app, with why', async () => {
     const r = await tools.call('app_map_status', { app: 'com.acme.shop', outputFormat: 'human' });
     assert.match(r.text, /^com\.acme\.shop \(android\):/);
-    assert.match(r.text, /map-new1 \[use this one: the only finished map of this build\]: build 2\.0\/7, guided session, 2026-11-20 10:00, 3 screen\(s\)/);
+    assert.match(r.text, /map-new1: build 2\.0\/7, guided session, 2026-11-20 10:00, 3 screen\(s\)/);
+    assert.equal(r.text.match(/\[use this one/g)?.length, 1, 'one map to use for the app, not one per build');
     // The older map of build 1.0 holds the accepted flows (and more screens): it is the one to use, not the newest.
     assert.match(r.text, /explore-old1 \[use this one: it holds the 1 accepted flow\(s\) of this build\]: build 1\.0\/7, exploration, 2026-11-01 10:00, 2 screen\(s\), 1 accepted flow\(s\)/);
     assert.match(r.text, /explore-old2: build 1\.0\/7/);

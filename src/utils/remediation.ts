@@ -730,14 +730,9 @@ export function debugInstructions(source: 'config' | 'set_feedback_reporting' = 
       : 'The server saves each note in an mcp-feedback/ folder of the project you are working in.'
     : 'The tool returns each note as markdown: if you can write files, append it to mcp-feedback/<fileName> in the root of the project you are working in (create the folder, plus mcp-feedback/.gitignore containing "*" so it is never committed); if you cannot, skip saving — never paste notes into the conversation unasked.';
   const how = source === 'config' ? `${feedbackSettingName()}=true` : 'turned on with set_feedback_reporting until the server restarts';
-  return `FEEDBACK REPORTING IS ON (${how}). Its purpose is to improve this MCP's functionality and cut wasted tokens. Call record_feedback_note once per occurrence, when it is resolved or abandoned (never interrupt the user's task for it):
-1. error — an error you hit: what you were doing, the error, any workaround.
-2. unclear-guidance — calls wasted because a tool's guidance was unclear: the request, the misunderstanding, the resolution.
-3. user-correction — the user corrected or stopped you: what you did, what they said, the fix.
-4. gave-up — you could not complete the request: your understanding of the intent and why it could not be done.
-5. better-path — you found a better route than the one the MCP recommended.
-6. improvement — anything that would make the experience cleaner or cheaper in tokens.
-Do NOT record expected outcomes — deliberate negative tests, errors the user asked you to provoke, or guards that worked as intended — they show nothing to improve. Count calls rather than guessing tokens. Never include credentials. Before you finish a task, make sure each qualifying event has a note. ${where}
+  // Short on purpose: it comes before the test-authoring policy, and some clients (Xcode's agent) cut the instructions
+  // at 4,096 characters. What each note holds is in record_feedback_note's own description.
+  return `FEEDBACK REPORTING IS ON (${how}), to improve this MCP's functionality and cut wasted tokens. Call record_feedback_note once per occurrence, when it is resolved or abandoned, never interrupting the user's task: error, unclear-guidance (calls wasted), user-correction, gave-up, better-path (than the one recommended), improvement. Do NOT record expected outcomes — deliberate negative tests, errors the user asked for, guards that worked. Count calls, not tokens. Never include credentials. Before you finish, make sure each event has a note. ${where}
 
 `;
 }

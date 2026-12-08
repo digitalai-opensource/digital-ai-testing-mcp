@@ -1146,7 +1146,11 @@ describe('get_grouped_test_reports returns the largest groups when there are too
     const one = await t.callJson('get_grouped_test_reports', { groupBy: ['status'], maxGroups: 1 });
     assert.match(String(one.groupsCut), /^2 groups: the one with the most runs is returned \(.* runs\)\. To see the rest, narrow the question \(days, a filter\) or raise maxGroups \(up to 5,000\)\.$/);
     answerFrom = Array.from({ length: 5001 }, (_, k) => ({ name: `Run ${k}`, status: 'Passed', n: 1 }));
-    const most = await t.callJson('get_grouped_test_reports', { groupBy: ['name'], maxGroups: 5000 });
+    // maxGroups is checked here, not the answer size limit (tests/response-budget.test.ts): raise the limit.
+    const savedBudget = process.env.MCP_RESPONSE_BUDGET_CHARS;
+    process.env.MCP_RESPONSE_BUDGET_CHARS = '1000000';
+    const most = await t.callJson('get_grouped_test_reports', { groupBy: ['name'], maxGroups: 5000 })
+      .finally(() => { if (savedBudget === undefined) delete process.env.MCP_RESPONSE_BUDGET_CHARS; else process.env.MCP_RESPONSE_BUDGET_CHARS = savedBudget; });
     assert.equal((most.data as unknown[]).length, 5000);
     assert.match(String(most.groupsCut), /^5,001 groups: the 5,000 with the most runs are returned \(5,000 of 5,001 runs\)\. To see the rest, narrow the question \(days, a filter\)\. Test names/);
     assert.doesNotMatch(String(most.groupsCut), /raise maxGroups/, 'it is already at its limit');

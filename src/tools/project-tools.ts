@@ -397,13 +397,15 @@ export function registerProjectTools(server: McpServer): void {
           maxConcurrentBrowserSessions: maxBrowser,
           maxAutomationMemoryMB: automationMemory,
           notes,
+          // A bare -1 was read as "probably unlimited": the JSON form now says it.
+          ...(maxQueued === -1 || maxBrowser === -1 ? { limitsNote: '-1 = no limit' } : {}),
         };
         const humanText = [
           `⚙️  Settings for project ${projectId}:`,
           `Web Cleanup: ${webCleanup}`,
           `Webhook Cleanup: ${webhookCleanup}`,
           `Reservation limit enforced: ${reservationLimitEnforced} (numeric limits: get_project_admin_settings)`,
-          `Max Queued Tests: ${maxQueued ?? 'unknown'}`,
+          `Max Queued Tests: ${maxQueued === -1 ? 'unlimited' : maxQueued ?? 'unknown'}`,
           `Max Concurrent Browsers: ${maxBrowser === -1 ? 'unlimited' : maxBrowser ?? 'unknown'}`,
           `Max Automation Memory: ${automationMemory != null ? `${automationMemory} MB` : 'unknown'}`,
           `Notes: ${notes ?? 'none'}`,

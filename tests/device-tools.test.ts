@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import { registerDeviceTools } from '../src/tools/device-tools.js';
 import { normalizeVirtualDevice, disambiguateByVersion } from '../src/api/virtual-devices.js';
 import { startStubApi, connectTools, accountInfo, type StubApi, type ToolClient } from './helpers/offline.js';
+import { rememberMinSdk, clearMinSdkMemoryForTests } from '../src/utils/app-min-sdk.js';
 
 const TEMPLATES = [
   // Newer schema: exact template name
@@ -182,6 +183,36 @@ describe('find_available_device skips devices marked do-not-use', () => {
     const j = await tools.callJson('find_available_device', { os: 'iOS', preferRegions: [], includeDoNotUse: true });
     assert.equal((j.device as { id: number }).id, 1);
     assert.equal(j.skippedDoNotUse, undefined);
+  });
+});
+
+describe('find_available_device for a build with a known minimum Android', () => {
+  const phone = (id: number, osVersion: string) => ({ id, udid: `SER${id}`, deviceName: `Phone ${id}`, deviceOs: 'Android', osVersion, manufacturer: 'Acme', model: 'P', modelName: 'P', tags: [], displayStatus: 'Available', region: 'US1', agentName: 'a', bluetooth: null });
+  afterAll(() => { devicesFixture = []; clearMinSdkMemoryForTests(); });
+
+  it('the JSON answer says how to pin the device', async () => {
+    devicesFixture = [phone(1, '14.0')];
+    const j = await tools.callJson('find_available_device', { os: 'Android', preferRegions: [] });
+    assert.equal((j.device as { pinQuery: string }).pinQuery, "@serialnumber='SER1'");
+  });
+
+  it('applicationId leaves out devices below what a failed install showed, and says so; an unknown build changes nothing', async () => {
+    devicesFixture = [phone(1, '14.0'), phone(2, '15.0')];
+    const before = await tools.callJson('find_available_device', { os: 'Android', preferRegions: [], applicationId: 77 });
+    assert.equal((before.device as { id: number }).id, 1);
+    assert.equal(before.minOsNote, undefined);
+    // The failed install of build 77 on this cloud: needs SDK 35 (Android 15).
+    rememberMinSdk(api.baseUrl, 77, 35, { packageName: 'com.example.shop' });
+    const j = await tools.callJson('find_available_device', { os: 'Android', preferRegions: [], applicationId: 77 });
+    assert.equal((j.device as { id: number }).id, 2);
+    assert.equal(j.alternativesAvailable, 0);
+    assert.match(String(j.minOsNote), /this build needs Android 15 \(SDK 35\) or newer \(learned from a failed install on \d{4}-\d\d-\d\d\)/);
+    // Another build of the same cloud is not affected.
+    assert.equal(((await tools.callJson('find_available_device', { os: 'Android', preferRegions: [], applicationId: 78 })).device as { id: number }).id, 1);
+    devicesFixture = [phone(1, '14.0')];
+    const none = await tools.callJson('find_available_device', { os: 'Android', preferRegions: [], applicationId: 77 });
+    assert.equal(none.found, false);
+    assert.match(String(none.minOsNote), /Android 15/);
   });
 });
 

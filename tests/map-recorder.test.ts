@@ -165,3 +165,25 @@ describe('screen identity', () => {
     assert.equal(m.screens.length, 1);
   });
 });
+
+describe('collapseAlike: untapped controls that differ only by a number are one entry', async () => {
+  const { collapseAlike } = await import('../src/api/map-recorder.js');
+  const unknown = (label: string) => ({ label, kind: 'unknown' as const, reason: `"${label}": a button whose effect is not known; recorded, not tapped (write paths not allowed for this session)` });
+
+  it('labelled buttons collapse although each reason quotes its own label', () => {
+    const years = Array.from({ length: 20 }, (_, i) => unknown(`Go to year ${2001 + i}`));
+    const out = collapseAlike([unknown('Help'), ...years]);
+    assert.deepEqual(out.map((n) => n.label), ['Help', 'Go to year 2001 (+19 similar)']);
+    assert.match(out[1].reason, /^"Go to year 2001": a button whose effect is not known/);
+  });
+
+  it('controls of another kind or left for another reason stay apart, and so do fields', () => {
+    const list = [
+      unknown('Page 1'), unknown('Page 2'),
+      { label: 'Page 3', kind: 'action' as const, reason: '"Page 3" may change data (write paths not allowed for this session)' },
+      { label: 'Page 4', kind: 'unknown' as const, reason: 'not tappable' },
+      ...[1, 2, 3].map((i) => ({ label: `Line ${i}`, kind: 'input' as const, reason: 'a text field: typing is never done without the user' })),
+    ];
+    assert.deepEqual(collapseAlike(list).map((n) => n.label), list.map((n) => n.label));
+  });
+});

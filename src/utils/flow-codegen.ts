@@ -60,6 +60,13 @@ export const LOGIN_PASSWORD_ENV = 'APP_TEST_PASSWORD';
 export const REPORT_NOTE = 'the report step list records typed text: use a test-only account';
 const SECRET_FIELD = /pass(?:word|wd|code|phrase)|(?<![a-z])(?:pwd|pin(?:code)?|otp|cvv)(?![a-z])|secret|token|one[\s_-]?time|api[\s_-]?key|card[\s_-]?number/i;
 
+/**
+ * A field whose caption says the app does not need it ("Memo (optional)", "Note - optional", "if any"): its step types
+ * only when its variable is set, so leaving it out is a valid run.
+ */
+const OPTIONAL_FIELD = /\boptional\b|\(opt\.?\)|\bif any\b|\bnot required\b/i;
+export const isOptionalField = (label: string) => OPTIONAL_FIELD.test(label);
+
 /** Environment variable for a form field's test data: TEST_DATA_<FIELD>. */
 export function dataEnv(label: string): string {
   const base = label.replace(/\$?[\d.,]+/g, ' ').replace(/[^A-Za-z0-9]+/g, '_').replace(/^_+|_+$/g, '').toUpperCase().slice(0, 40);
@@ -98,7 +105,7 @@ function robotLoc(l: Locator): string {
   return `xpath=${v}`;
 }
 
-type Op = ({ kind: 'tap' | 'check'; at: Locator; note: string; scroll?: number; once?: true } | { kind: 'type'; at: Locator; env: string; note: string; scroll?: number } | { kind: 'choose'; at: Locator; env: string; note: string; scroll?: number; field: string; options?: string[] } | { kind: 'expect'; env: string; note: string }) & { phase: string };
+type Op = ({ kind: 'tap' | 'check'; at: Locator; note: string; scroll?: number; once?: true } | { kind: 'type'; at: Locator; env: string; note: string; scroll?: number; optional?: true } | { kind: 'choose'; at: Locator; env: string; note: string; scroll?: number; field: string; options?: string[] } | { kind: 'expect'; env: string; note: string }) & { phase: string };
 
 /**
  * Variable for the text a form flow's result must show: TEST_EXPECT_<FLOW>. The exploration never submits a form, so it
@@ -149,7 +156,10 @@ export function flowOps(f: CodegenFlow, login?: CodegenLogin): Op[] {
   const fill = f.screen ? `Fill in ${f.screen}` : 'Fill in the form';
   // A control the exploration found below the fold is scrolled to first (the pages it was down, plus two for a smaller phone).
   const scrollOf = (st: FlowStep) => (st.scrollPage ? { scroll: st.scrollPage + 2 } : {});
-  for (const fld of f.fields ?? []) ops.push({ phase: fill, kind: 'type', at: fld.locator, env: dataEnv(fld.label), ...scrollOf(fld), note: `Enter "${fld.label}" (${dataEnv(fld.label)}${SECRET_FIELD.test(`${fld.label} ${dataEnv(fld.label)}`) ? `; ${REPORT_NOTE}` : ''})${byPosition(fld.locator)} -> expect: the field holds it` });
+  for (const fld of f.fields ?? []) {
+    const optional = isOptionalField(fld.label);
+    ops.push({ phase: fill, kind: 'type', at: fld.locator, env: dataEnv(fld.label), ...scrollOf(fld), ...(optional ? { optional: true as const } : {}), note: `Enter "${fld.label}" (${dataEnv(fld.label)}${optional ? ', optional: typed only when it is set' : ''}${SECRET_FIELD.test(`${fld.label} ${dataEnv(fld.label)}`) ? `; ${REPORT_NOTE}` : ''})${byPosition(fld.locator)} -> expect: the field holds it` });
+  }
   for (const c of f.choices ?? []) ops.push({ phase: fill, kind: 'choose', at: c.locator, env: dataEnv(c.label), field: c.label, ...(c.options?.length ? { options: c.options } : {}), ...scrollOf(c), note: `${c.label} (drop-down)` });
   if (f.action) {
     const phase = f.kind === 'destructive' ? f.action.label : `Submit (${f.action.label})`;
@@ -203,6 +213,66 @@ function intentBlock(lang: CodegenLanguage, lines: string[], ind: string): strin
  * session answered with (direct connect), where reloadSession cannot create a new session.
  * Point wdio back at the hub from wdio.conf.js first.
  */
+/**
+ * The access key decides the project a session starts in. A test written from a map of an Appium Grid project, run with the
+ * key of an Appium Server project (or the reverse), still ran and passed there, and its runs were missing from the
+ * project the map belongs to. The session's own answer shows the kind of project: an Appium Grid session answers with
+ * the platform's fields (reportFormat, test.type, device.os), an Appium Server session without them. Each test checks it
+ * first and stops with a message that names the access key.
+ */
+export const GRID_MARKERS = ['reportFormat', 'test.type', 'device.os'];
+function modeMessage(grid: boolean): string {
+  const want = grid ? 'an Appium Grid' : 'an Appium Server';
+  const got = grid ? 'an Appium Server' : 'an Appium Grid';
+  return `This test was written for ${want} project, but the session started in ${got} project: DIGITAL_AI_ACCESS_KEY holds the key of another project. Set the access key of the project the app map was made in.`;
+}
+function modeHelper(lang: CodegenLanguage, ind: string, grid: boolean): string {
+  const msg = modeMessage(grid);
+  const kind = grid ? 'an Appium Grid' : 'an Appium Server';
+  const lines = (() => {
+    switch (lang) {
+      case 'java-junit5':
+      case 'java-testng':
+        return [
+          `// The access key decides the project: stop at once when the session is not in ${kind} project.`,
+          'private void checkProjectMode() {',
+          '    org.openqa.selenium.Capabilities caps = driver.getCapabilities();',
+          `    boolean grid = ${GRID_MARKERS.map((k) => `caps.getCapability(${jstr(k)}) != null`).join(' || ')};`,
+          `    if (grid != ${grid}) throw new IllegalStateException(${jstr(msg)});`,
+          '}',
+        ];
+      case 'python':
+        return [
+          'def check_project_mode(self):',
+          `    """The access key decides the project: stop at once when the session is not in ${kind} project."""`,
+          '    caps = self.driver.capabilities or {}',
+          `    grid = any(key in caps for key in (${GRID_MARKERS.map((k) => pystr(k)).join(', ')}))`,
+          `    if grid != ${grid ? 'True' : 'False'}:`,
+          `        raise AssertionError(${pystr(msg)})`,
+        ];
+      case 'nodejs':
+        return [
+          `// The access key decides the project: stop at once when the session is not in ${kind} project.`,
+          'async function checkProjectMode() {',
+          '  const caps = browser.capabilities || {};',
+          `  const grid = [${GRID_MARKERS.map((k) => jsstr(k)).join(', ')}].some((key) => key in caps);`,
+          `  if (grid !== ${grid}) throw new Error(${jsstr(msg)});`,
+          '}',
+        ];
+      default:
+        return [];
+    }
+  })();
+  return lines.map((l) => (l ? ind + l : l)).join('\n');
+}
+/** The first line of every test: the project check (Robot has none: its client cannot start an Appium Grid session). */
+function modeCall(lang: CodegenLanguage, ind: string): string {
+  if (lang === 'java-junit5' || lang === 'java-testng') return `${ind}checkProjectMode(); // the session is in the kind of project this test was written for\n`;
+  if (lang === 'python') return `${ind}self.check_project_mode()  # the session is in the kind of project this test was written for\n`;
+  if (lang === 'nodejs') return `${ind}await checkProjectMode(); // the session is in the kind of project this test was written for\n`;
+  return '';
+}
+
 const FRESH_SESSION = [
   '// A fresh session for each flow after the first, created through the hub URL in wdio.conf.js.',
 
@@ -528,6 +598,7 @@ function body(lang: CodegenLanguage, ops: Op[], indent: string, f: CodegenFlow, 
       case 'java-testng':
         if (op.kind === 'tap' && op.once) out.push(`${indent}tapIfShown(${jBy(op.at)}); // ${note}`);
         else if (op.kind === 'tap') out.push(`${indent}${jFind}(${jBy(op.at)}).click(); // ${note}`);
+        else if (op.kind === 'type' && op.optional) out.push(`${indent}if (System.getenv(${jstr(op.env)}) != null) ${jFind}(${jBy(op.at)}).sendKeys(System.getenv(${jstr(op.env)})); // ${note}`);
         else if (op.kind === 'type') out.push(`${indent}${jFind}(${jBy(op.at)}).sendKeys(java.util.Objects.requireNonNull(System.getenv(${jstr(op.env)}), ${jstr(`Set ${op.env} (test data; never written into the test)`)})); // ${note}`);
         else if (op.kind === 'choose') out.push(
           `${indent}if (System.getenv(${jstr(op.env)}) != null) { // ${note}: pick the option named in ${op.env}, else keep the value shown`,
@@ -543,6 +614,7 @@ function body(lang: CodegenLanguage, ops: Op[], indent: string, f: CodegenFlow, 
       case 'python':
         if (op.kind === 'tap' && op.once) out.push(`${indent}self.tap_if_shown(${pyBy(op.at)})  # ${note}`);
         else if (op.kind === 'tap') out.push(`${indent}${pyStep}(${pyBy(op.at)}).click()  # ${note}`);
+        else if (op.kind === 'type' && op.optional) out.push(`${indent}# ${note}`, `${indent}if os.environ.get(${pystr(op.env)}):`, `${indent}    ${pyStep}(${pyBy(op.at)}).send_keys(os.environ[${pystr(op.env)}])`);
         else if (op.kind === 'type') out.push(`${indent}${pyStep}(${pyBy(op.at)}).send_keys(os.environ[${pystr(op.env)}])  # ${note}`);
         else if (op.kind === 'choose') out.push(
           `${indent}if os.environ.get(${pystr(op.env)}):  # ${note}: pick the option named in ${op.env}, else keep the value shown`,
@@ -556,6 +628,7 @@ function body(lang: CodegenLanguage, ops: Op[], indent: string, f: CodegenFlow, 
       case 'nodejs':
         if (op.kind === 'tap' && op.once) out.push(`${indent}await tapIfShown(${jsSel(op.at)}); // ${note}`);
         else if (op.kind === 'tap') out.push(`${indent}await (await ${jsFind}(${jsSel(op.at)})).click(); // ${note}`);
+        else if (op.kind === 'type' && op.optional) out.push(`${indent}if (process.env[${jsstr(op.env)}]) await (await ${jsFind}(${jsSel(op.at)})).setValue(process.env[${jsstr(op.env)}]); // ${note}`);
         else if (op.kind === 'type') out.push(`${indent}await (await ${jsFind}(${jsSel(op.at)})).setValue(testData(${jsstr(op.env)})); // ${note}`);
         else if (op.kind === 'choose') out.push(
           `${indent}if (process.env[${jsstr(op.env)}]) { // ${note}: pick the option named in ${op.env}, else keep the value shown`,
@@ -572,6 +645,11 @@ function body(lang: CodegenLanguage, ops: Op[], indent: string, f: CodegenFlow, 
         break;
       case 'robot':
         // Android: wait for the element past a first-use sheet first; the step's own keyword then finds it at once.
+        // An optional field: its steps run only when its variable is set (Robot reads %{X} without a default as required).
+        if (op.kind === 'type' && op.optional) {
+          out.push(`${indent}IF    os.environ.get('${op.env}')`, ...(sheet ? [`${indent}    Find Past Sheet    ${robotLoc(op.at)}`] : []), `${indent}    Wait And Input    ${robotLoc(op.at)}    %{${op.env}}`, `${indent}END`);
+          break;
+        }
         if (sheet && !(op.kind === 'tap' && op.once) && (op.kind === 'tap' || op.kind === 'type' || op.kind === 'check')) out.push(`${indent}Find Past Sheet    ${robotLoc(op.at)}`);
         if (op.kind === 'tap' && op.once) out.push(`${indent}Tap If Shown    ${robotLoc(op.at)}`);
         else if (op.kind === 'tap') out.push(`${indent}Wait And Click    ${robotLoc(op.at)}`);
@@ -660,13 +738,19 @@ function methodName(lang: CodegenLanguage, title: string, used: Set<string>): st
 export function envVarsFor(flows: CodegenFlow[], login?: CodegenLogin): string[] {
   const names = new Set<string>();
   if (login) { names.add(LOGIN_USER_ENV); names.add(LOGIN_PASSWORD_ENV); }
-  for (const f of flows) for (const fld of f.fields ?? []) names.add(dataEnv(fld.label));
+  for (const f of flows) for (const fld of f.fields ?? []) if (!isOptionalField(fld.label)) names.add(dataEnv(fld.label));
   return [...names];
 }
 
-/** Optional variables: a drop-down keeps the value it shows unless its variable names an option. */
+/**
+ * Optional variables: a drop-down keeps the value it shows unless its variable names an option; a field whose caption
+ * says optional is typed only when its variable is set.
+ */
 export function optionalEnvVarsFor(flows: CodegenFlow[]): string[] {
-  return [...new Set(flows.flatMap((f) => (f.choices ?? []).map((c) => dataEnv(c.label))))];
+  return [...new Set(flows.flatMap((f) => [
+    ...(f.fields ?? []).filter((fld) => isOptionalField(fld.label)).map((fld) => dataEnv(fld.label)),
+    ...(f.choices ?? []).map((c) => dataEnv(c.label)),
+  ]))];
 }
 
 /** The options the exploration read for each drop-down variable, for the comments of .env.example. */
@@ -696,7 +780,7 @@ export function renderFlowTests(template: string, input: CodegenInput): string |
   const once = flows.some((f) => f.steps.some((st) => st.once));
   const sheet = input.platform === 'android';
   // Helpers added once, before the tests: scroll, tap-if-shown, find-past-sheet.
-  const helpers = (ind: string) => (scroll ? scrollHelper(language, ind, !!input.grid) + '\n' : '') + (once ? onceHelper(language, ind, !!input.grid) + '\n' : '') + (sheet ? sheetHelper(language, ind, !!input.grid) + '\n' : '');
+  const helpers = (ind: string) => (language === 'robot' ? '' : modeHelper(language, ind, !!input.grid) + '\n') + (scroll ? scrollHelper(language, ind, !!input.grid) + '\n' : '') + (once ? onceHelper(language, ind, !!input.grid) + '\n' : '') + (sheet ? sheetHelper(language, ind, !!input.grid) + '\n' : '');
   const used = new Set<string>();
   let out = template;
   if (language === 'java-junit5' || language === 'java-testng') {
@@ -704,7 +788,7 @@ export function renderFlowTests(template: string, input: CodegenInput): string |
     const m = re.exec(out);
     if (!m) return null;
     const ind = m[1];
-    const methods = flows.map((f) => `${intentBlock(language, flowIntent(f, login), ind)}${ind}@Test\n${ind}public void ${methodName(language, f.title, used)}() {\n${decorate(body(language, flowOps(f, login), ind + '    ', f, input.grid, groups, sheet), ind + '    ')}\n${ind}}\n`).join('\n');
+    const methods = flows.map((f) => `${intentBlock(language, flowIntent(f, login), ind)}${ind}@Test\n${ind}public void ${methodName(language, f.title, used)}() {\n${modeCall(language, ind + '    ')}${decorate(body(language, flowOps(f, login), ind + '    ', f, input.grid, groups, sheet), ind + '    ')}\n${ind}}\n`).join('\n');
     out = out.replace(re, () => helpers(ind) + methods);
     if (/AppiumBy\./.test(methods) && !/import io\.appium\.java_client\.AppiumBy;/.test(out)) out = `import io.appium.java_client.AppiumBy;\n${out}`;
     if (/MobileBy\./.test(methods) && !/import io\.appium\.java_client\.MobileBy;/.test(out)) out = `import io.appium.java_client.MobileBy;\n${out}`;
@@ -719,7 +803,7 @@ export function renderFlowTests(template: string, input: CodegenInput): string |
     const m = re.exec(out);
     if (!m) return null;
     const ind = m[1];
-    const methods = flows.map((f) => `${ind}def ${methodName(language, f.title, used)}(self):\n${intentBlock(language, flowIntent(f, login), ind + '    ')}${decorate(body(language, flowOps(f, login), ind + '    ', f, input.grid, groups, sheet), ind + '    ')}\n`).join('\n');
+    const methods = flows.map((f) => `${ind}def ${methodName(language, f.title, used)}(self):\n${intentBlock(language, flowIntent(f, login), ind + '    ')}${modeCall(language, ind + '    ')}${decorate(body(language, flowOps(f, login), ind + '    ', f, input.grid, groups, sheet), ind + '    ')}\n`).join('\n');
     out = out.replace(re, () => helpers(ind) + methods);
     const choose = flows.some((f) => f.choices?.length);
     if ((once || sheet || choose) && !/^from selenium\.common\.exceptions import .*\bTimeoutException\b/m.test(out)) out = out.replace(/^(from selenium\.webdriver\.support\.ui import WebDriverWait\n)/m, '$1from selenium.common.exceptions import TimeoutException\n');
@@ -737,13 +821,14 @@ export function renderFlowTests(template: string, input: CodegenInput): string |
     const its = names.map((n, i) => `it(${jsstr(n)}, flow${i + 1})`).join('\n    ');
     const helper = `${ind}// Test data from the environment, never written into the test.\n${ind}function testData(name) {\n${ind}  const v = process.env[name];\n${ind}  if (!v) throw new Error(\`Set \${name} (test data; never written into the test)\`);\n${ind}  return v;\n${ind}}\n`
       + (flows.length > 1 ? FRESH_SESSION.split('\n').map((l) => `${ind}${l}`).join('\n') + '\n' : '')
+      + modeHelper(language, ind, !!input.grid) + '\n'
       + (scroll ? scrollHelper(language, ind, !!input.grid) : '')
       + (once ? onceHelper(language, ind, !!input.grid) : '')
       + (sheet ? sheetHelper(language, ind, !!input.grid) : '');
     const fns = flows.map((f, i) => {
       // One session per spec file in wdio: every flow after the first starts a fresh session (fresh install, start screen).
       const reload = i ? `${ind}  await freshSession(); // a fresh session: this flow starts from the app's start screen\n` : '';
-      return `${intentBlock(language, flowIntent(f, login), ind)}${ind}async function flow${i + 1}() {\n${reload}${decorate(body(language, flowOps(f, login), ind + '  ', f, input.grid, groups, sheet), ind + '  ')}\n${ind}}`;
+      return `${intentBlock(language, flowIntent(f, login), ind)}${ind}async function flow${i + 1}() {\n${reload}${modeCall(language, ind + '  ')}${decorate(body(language, flowOps(f, login), ind + '  ', f, input.grid, groups, sheet), ind + '  ')}\n${ind}}`;
     }).join('\n');
     out = out.replace(itRe, () => its).replace(fnRe, () => `${helper}${fns}`);
     return out;

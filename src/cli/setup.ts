@@ -57,6 +57,10 @@ import {
   claudeCodeCommand,
   claudeCodeEntry,
   claudeCodeTarget,
+  xcodeTarget,
+  xcodeAgentConfigDir,
+  inheritedXcodeConfigDir,
+  type ClaudeCli,
   claudeCodeProjectOverrides,
   currentJsonEntry,
   mergedJsonEntry,
@@ -870,6 +874,8 @@ async function cmdDoctor(io: SetupIO, flags: Flags): Promise<boolean> {
     say(`  ${t.id.padEnd(22)} ${statusLine(t, entry)}${t.detected && !t.choices ? ` — ${t.file}` : ''}`);
   }
   say(`  ${'claude-code'.padEnd(22)} ${claudeStatusLine(ctx, entry, false)}${claudeCodeTarget(ctx).detected ? ` — ${claudeCodeTarget(ctx).file} (user scope)` : ''}`);
+  const xs = xcodeStatusLine(ctx, entry);
+  if (xs) say(`  ${'xcode'.padEnd(22)} ${xs}${xcodeAgent(ctx)?.target.detected ? ` — ${xcodeAgent(ctx)!.target.file}` : ''}`);
   for (const l of overrideLines(ctx)) say(l);
   const old = collectDeprecated(ctx);
   if (old.length) {
@@ -1182,7 +1188,24 @@ function claudeStatusLine(ctx: ClientContext, entry: LaunchEntry, commandBelow =
       ? ui.gray('not installed (the claude command was not found) — if you use it, run the command below in a terminal where it works')
       : ui.gray(`not installed (the claude command was not found). If you use it, "${setupCommand()} clients" prints the command to run`);
   }
-  return statusLine(t, claudeCodeEntry(entry, ctx.platform));
+  return statusLine(t, claudeCodeEntry(entry, ctx.platform)) + bundledNote(ctx.claudeCli?.()) +
+    (inheritedXcodeConfigDir(ctx) ? ui.gray(' (this terminal is an Xcode agent\'s: its CLAUDE_CONFIG_DIR is Xcode\'s and is ignored for Claude Code)') : '');
+}
+
+/** " (Claude Desktop's / Xcode's own copy)" when the claude command used is one an app bundles, not one on PATH. */
+function bundledNote(cli: ClaudeCli | undefined): string {
+  const p = cli?.path ?? '';
+  if (/[\\/]Application Support[\\/]Claude[\\/]claude-code[\\/]/.test(p)) return ui.gray(' (using the copy Claude Desktop bundles)');
+  if (/[\\/]XcodeVersions[\\/]/.test(p)) return ui.gray(' (using the copy Xcode bundles)');
+  return '';
+}
+
+/** Xcode's Claude Agent status (macOS), or undefined on other systems. */
+function xcodeStatusLine(ctx: ClientContext, entry: LaunchEntry): string | undefined {
+  const a = xcodeAgent(ctx);
+  if (!a) return undefined;
+  if (!a.target.detected) return ui.gray('not installed (no Claude Agent settings folder in Xcode, or no claude command)');
+  return statusLine(a.target, claudeCodeEntry(entry, ctx.platform)) + bundledNote(a.cli);
 }
 
 /**
@@ -1228,6 +1251,8 @@ function cmdClientsList(io: SetupIO, ctx: ClientContext) {
     io.out(t.detected ? row : ui.gray(ui.stripStyle(row))); // a client that is not installed is background
   }
   io.out(`  ${'claude-code'.padEnd(22)} Claude Code (all your projects): ${claudeStatusLine(ctx, entry)}`);
+  const xs = xcodeStatusLine(ctx, entry);
+  if (xs) io.out(`  ${'xcode'.padEnd(22)} Xcode (Claude Agent): ${xs}`);
   for (const l of overrideLines(ctx)) io.out(l);
   io.out('');
   io.out(ui.bold('Set up by hand'));
@@ -1453,50 +1478,90 @@ async function addToClients(io: SetupIO, ctx: ClientContext, targets: ClientTarg
  * `explicit`: Claude Code was named, so "not found" or a decline counts as not changed. `approved`: the user already said
  * yes to adding (guided setup), so a NEW entry is not asked about again.
  */
-async function addToClaudeCode(io: SetupIO, ctx: ClientContext, yes: boolean, explicit: boolean, approved = false): Promise<{ changed: number; attention: number }> {
+/**
+ * A client whose MCP settings are Claude Code's user scope, changed through a claude command: Claude Code itself
+ * (~/.claude.json), and Xcode's Claude Agent (macOS), which is Claude Code run by Xcode with CLAUDE_CONFIG_DIR set to
+ * Xcode's ClaudeAgentConfig folder.
+ */
+interface ClaudeAgent {
+  id: 'claude-code' | 'xcode';
+  label: string;
+  /** Where the entry applies, in words ("all your projects"). */
+  scope: string;
+  target: ClientTarget;
+  cli: ClaudeCli | undefined;
+  /** The command a person runs by hand when setup cannot. */
+  command(entry: LaunchEntry): string;
+}
+
+function claudeCodeAgent(ctx: ClientContext): ClaudeAgent {
+  return {
+    id: 'claude-code', label: 'Claude Code', scope: 'all your projects', target: claudeCodeTarget(ctx), cli: ctx.claudeCli?.(),
+    command: (entry) => claudeCodeCommand(entry, ctx.platform),
+  };
+}
+
+/** Xcode's Claude Agent (macOS only; undefined elsewhere). */
+function xcodeAgent(ctx: ClientContext): ClaudeAgent | undefined {
+  const target = xcodeTarget(ctx);
+  const dir = xcodeAgentConfigDir(ctx);
+  if (!target || !dir) return undefined;
+  const cli = ctx.xcodeCli?.();
+  return {
+    id: 'xcode', label: 'Xcode', scope: 'Xcode\'s Claude Agent', target, cli,
+    command: (entry) => `CLAUDE_CONFIG_DIR='${dir}' ${claudeCodeCommand(entry, ctx.platform).replace(/^claude /, cli?.path ? `'${cli.path}' ` : 'claude ')}`,
+  };
+}
+
+async function addToClaudeCode(io: SetupIO, ctx: ClientContext, yes: boolean, explicit: boolean, approved = false, agent: ClaudeAgent = claudeCodeAgent(ctx)): Promise<{ changed: number; attention: number }> {
   const entry = buildLaunchEntry(ctx);
-  const cmd = claudeCodeCommand(entry, ctx.platform);
+  const cmd = agent.command(entry);
+  const L = agent.label;
   const unchanged = { changed: 0, attention: explicit ? 1 : 0 };
-  const cli = ctx.claudeCli?.();
+  const cli = agent.cli;
   if (!cli) {
-    if (explicit) io.out(`Claude Code: the claude command was not found. Run this once in a terminal where it works:\n  ${ui.command(cmd)}`);
+    if (explicit) {
+      io.out(agent.id === 'xcode'
+        ? `Xcode: its Claude Agent settings folder (${dirname(agent.target.file)}) or a claude command was not found. Open Xcode's Intelligence settings and sign in to Claude Agent once, then run setup again.`
+        : `Claude Code: the claude command was not found. Run this once in a terminal where it works:\n  ${ui.command(cmd)}`);
+    }
     return unchanged;
   }
-  const t = claudeCodeTarget(ctx);
+  const t = agent.target;
   const ce = claudeCodeEntry(entry, ctx.platform);
   const s = clientStatus(t, ce);
   if (s.unreadable) {
-    io.out(`Claude Code: ${ui.yellow('not changed')} — ${t.file} could not be read (${s.unreadable}). Run this once in a terminal:\n  ${ui.command(cmd)}`);
+    io.out(`${L}: ${ui.yellow('not changed')} — ${t.file} could not be read (${s.unreadable}). Run this once in a terminal:\n  ${ui.command(cmd)}`);
     return { changed: 0, attention: 1 };
   }
   if (s.upToDate) {
-    io.out(`Claude Code: ${ui.green('already set up')} (all your projects).`);
+    io.out(`${L}: ${ui.green('already set up')} (${agent.scope}).`);
     return { changed: 0, attention: 0 };
   }
   if (s.hasEntry) adoptEntryReportDir(io, t);
   const lost = s.hasEntry && s.entryHasKeys ? await importEntryProfiles(io, t, yes) : [];
   const saved = s.entryHasKeys && entryProfiles(t).some((p) => p.url && p.key);
-  const where = `"${SERVER_ENTRY_NAME}" entry for all your projects`;
+  const where = `"${SERVER_ENTRY_NAME}" entry (${agent.scope})`;
   const question = !s.hasEntry
-    ? `Add the server to Claude Code for all your projects (runs "claude mcp add-json --scope user ${SERVER_ENTRY_NAME} …")? [Y/n] `
+    ? `Add the server to ${L} (${agent.scope}; runs "claude mcp add-json --scope user ${SERVER_ENTRY_NAME} …")? [Y/n] `
     : lost.length
-      ? `Replace Claude Code's ${where} anyway? It would lose: ${lost.map((n) => (n === 'default' ? 'its default connection' : `"${n}"`)).join(', ')}. [y/N] `
+      ? `Replace ${L}'s ${where} anyway? It would lose: ${lost.map((n) => (n === 'default' ? 'its default connection' : `"${n}"`)).join(', ')}. [y/N] `
       : saved
-        ? `The profiles in Claude Code's ${where} are in the credential store now. Replace the entry with one that uses the credential store? [y/N] `
+        ? `The profiles in ${L}'s ${where} are in the credential store now. Replace the entry with one that uses the credential store? [y/N] `
         : s.entryHasKeys
-          ? `Claude Code already has a ${where} with its own access key. Replace it with one that uses the credential store? [y/N] `
-          : `Claude Code already has a ${where} with a different launch command. Replace it? [y/N] `;
+          ? `${L} already has a ${where} with its own access key. Replace it with one that uses the credential store? [y/N] `
+          : `${L} already has a ${where} with a different launch command. Replace it? [y/N] `;
   let go = yes || (approved && !s.hasEntry);
   if (!go) {
     if (!io.interactive) {
-      io.out(`Claude Code: ${ui.yellow('not changed')} — add --yes to ${s.hasEntry ? 'replace' : 'add'} it, or run this once in a terminal:\n  ${ui.command(cmd)}`);
+      io.out(`${L}: ${ui.yellow('not changed')} — add --yes to ${s.hasEntry ? 'replace' : 'add'} it, or run this once in a terminal:\n  ${ui.command(cmd)}`);
       return { changed: 0, attention: 1 };
     }
     const a = await io.ask(question);
     go = s.hasEntry ? /^y(es)?$/i.test(a) : !/^n(o)?$/i.test(a);
   }
   if (!go) {
-    io.out(`Claude Code: ${ui.yellow('not changed')}. To add it later: ${ui.command(`${setupCommand()} clients add claude-code`)}`);
+    io.out(`${L}: ${ui.yellow('not changed')}. To add it later: ${ui.command(`${setupCommand()} clients add ${agent.id}`)}`);
     return s.hasEntry ? { changed: 0, attention: 1 } : unchanged;
   }
 
@@ -1507,27 +1572,29 @@ async function addToClaudeCode(io: SetupIO, ctx: ClientContext, yes: boolean, ex
   if (s.hasEntry) {
     const r = cli.run(['mcp', 'remove', SERVER_ENTRY_NAME, '-s', 'user']);
     if (!r.ok) {
-      io.err(`Claude Code: not changed — "claude mcp remove" failed: ${firstLine(r.output)}`);
+      io.err(`${L}: not changed — "claude mcp remove" failed: ${firstLine(r.output)}`);
       return { changed: 0, attention: 1 };
     }
   }
   const r = cli.run(['mcp', 'add-json', '--scope', 'user', SERVER_ENTRY_NAME, JSON.stringify(json)]);
   if (!r.ok) {
-    // Put the old entry back, so a failed add never leaves Claude Code without the server.
+    // Put the old entry back, so a failed add never leaves the client without the server.
     const restored = old !== undefined && cli.run(['mcp', 'add-json', '--scope', 'user', SERVER_ENTRY_NAME, JSON.stringify(old)]).ok;
     io.err(
-      `Claude Code: not changed — "claude mcp add-json" failed: ${firstLine(r.output)}.` +
+      `${L}: not changed — "claude mcp add-json" failed: ${firstLine(r.output)}.` +
         (old !== undefined ? (restored ? ' The previous entry was put back.' : ' The previous entry could NOT be put back.') : '') +
         ` Run this once in a terminal instead:\n  ${ui.command(cmd)}`
     );
     return { changed: 0, attention: 1 };
   }
-  io.out(`Claude Code: ${ui.green(s.hasEntry ? 'updated' : 'added')} for all your projects ${ui.gray(`(claude mcp add-json --scope user; ${t.file})`)}.`);
+  io.out(`${L}: ${ui.green(s.hasEntry ? 'updated' : 'added')} for ${agent.scope} ${ui.gray(`(claude mcp add-json --scope user; ${t.file})`)}.${bundledNote(cli)}`);
   if (!clientStatus(t, ce).upToDate) io.out(`  Note: reading ${t.file} back did not show the new entry yet — check with: claude mcp get ${SERVER_ENTRY_NAME}`);
   io.out(
     ui.gray(
-      `  A project whose .mcp.json defines "${SERVER_ENTRY_NAME}" keeps using that one. Claude Code sessions already running ` +
-        'pick up the change after a restart (or /mcp → reconnect).'
+      agent.id === 'xcode'
+        ? '  A new Xcode agent conversation starts the server; one already open does not.'
+        : `  A project whose .mcp.json defines "${SERVER_ENTRY_NAME}" keeps using that one. Claude Code sessions already running ` +
+          'pick up the change after a restart (or /mcp → reconnect).'
     )
   );
   return { changed: 1, attention: 0 };
@@ -1616,7 +1683,9 @@ async function prepareManagedInstall(io: SetupIO, ctx: ClientContext, flags: Fla
     let source: CurrentPointer['policySource'] = asked ? 'command' : saved?.policySource ?? 'default';
     if (asked && saved && !samePolicy(asked, saved.policy)) {
       const q = `Updates: this computer's copy ${describePolicy(saved.policy)}; the command you ran ${describePolicy(asked).replace(/^follows/, 'would follow').replace(/^stays/, 'would stay')}. Change it? [Y/n] `;
-      const yes = flags.yes ? true : io.interactive ? !/^n/i.test((await io.ask(q)).trim()) : false;
+      // --pin is the answer already: the user named this version and asked to stay on it (an agent's shell has no
+      // terminal, so without this the old pin was kept while the new version was installed beside it).
+      const yes = flags.yes || flags.pin ? true : io.interactive ? !/^n/i.test((await io.ask(q)).trim()) : false;
       if (!yes) {
         policy = saved.policy; source = saved.policySource;
         io.out(`Updates: kept — ${describePolicy(saved.policy)}${!io.interactive && !flags.yes ? ' (add --yes to change it, or use setup update-policy)' : ''}.`);
@@ -1681,21 +1750,29 @@ async function cmdClients(io: SetupIO, sub: string | undefined, ids: string[], f
     return;
   }
   const isClaude = (id: string) => id.toLowerCase() === 'claude-code';
+  const isXcode = (id: string) => id.toLowerCase() === 'xcode';
   const namedClaude = ids.some(isClaude);
-  const otherIds = ids.filter((id) => !isClaude(id));
-  if (namedClaude && flags.config !== undefined) throw new SetupError('--config does not apply to Claude Code: setup changes it with the claude command.', 2);
+  const namedXcode = ids.some(isXcode);
+  const otherIds = ids.filter((id) => !isClaude(id) && !isXcode(id));
+  if ((namedClaude || namedXcode) && flags.config !== undefined) throw new SetupError('--config does not apply to Claude Code or Xcode: setup changes them with the claude command.', 2);
+  const xcode = xcodeAgent(ctx);
+  if (namedXcode && !xcode) throw new SetupError('Xcode\'s Claude Agent exists on macOS only.', 2);
+  const onlyAgents = (namedClaude || namedXcode) && otherIds.length === 0;
   if (sub === 'add') {
-    const targets = namedClaude && otherIds.length === 0 ? [] : pickTargets(ctx, otherIds, flags.config);
-    // Claude Code: when named, or with "every installed client" (no names, no --config).
-    const withClaude = namedClaude || (ids.length === 0 && flags.config === undefined && claudeCodeTarget(ctx).detected);
-    if (targets.length === 0 && !withClaude) {
+    const targets = onlyAgents ? [] : pickTargets(ctx, otherIds, flags.config);
+    // Claude Code / Xcode: when named, or with "every installed client" (no names, no --config).
+    const every = ids.length === 0 && flags.config === undefined;
+    const withClaude = namedClaude || (every && claudeCodeTarget(ctx).detected);
+    const withXcode = !!xcode && (namedXcode || (every && xcode.target.detected));
+    if (targets.length === 0 && !withClaude && !withXcode) {
       throw new SetupError(`No AI clients were found on this machine. Name one: ${setupCommand()} clients add <client> (list: setup clients)`, 1);
     }
     describeEntry(io, buildLaunchEntry(ctx));
     const res = await addToClients(io, ctx, targets, !!flags.yes);
     const cc = withClaude ? await addToClaudeCode(io, ctx, !!flags.yes, namedClaude) : { changed: 0, attention: 0 };
-    const changed = res.changed + cc.changed;
-    const attention = res.attention + cc.attention;
+    const xc = withXcode && xcode ? await addToClaudeCode(io, ctx, !!flags.yes, namedXcode, false, xcode) : { changed: 0, attention: 0 };
+    const changed = res.changed + cc.changed + xc.changed;
+    const attention = res.attention + cc.attention + xc.attention;
     for (const l of overrideLines(ctx)) io.out(l); // starts with its own blank line
     // Always, not only after a change: run after a release with every entry already right, it downloads the new
     // version before a client's first start needs it (README Troubleshooting).
@@ -1706,15 +1783,19 @@ async function cmdClients(io: SetupIO, sub: string | undefined, ids: string[], f
   }
   if (sub === 'remove') {
     const entry = buildLaunchEntry(ctx);
-    const picked = namedClaude && otherIds.length === 0 ? [] : pickTargets(ctx, otherIds, flags.config);
-    const claude = claudeCodeTarget(ctx);
-    const cli = ctx.claudeCli?.();
-    const claudeHas = (namedClaude || (ids.length === 0 && flags.config === undefined)) && !!cli && clientStatus(claude, claudeCodeEntry(entry, ctx.platform)).hasEntry;
-    if (namedClaude && !cli) io.out(`Claude Code: the claude command was not found. Remove it by hand: claude mcp remove ${SERVER_ENTRY_NAME} -s user`);
+    const picked = onlyAgents ? [] : pickTargets(ctx, otherIds, flags.config);
+    const every = ids.length === 0 && flags.config === undefined;
+    const claudeA = claudeCodeAgent(ctx);
+    const agents = [
+      ...(namedClaude || every ? [claudeA] : []),
+      ...(xcode && (namedXcode || every) ? [xcode] : []),
+    ].filter((a) => a.cli && clientStatus(a.target, claudeCodeEntry(entry, ctx.platform)).hasEntry);
+    if (namedClaude && !claudeA.cli) io.out(`Claude Code: the claude command was not found. Remove it by hand: claude mcp remove ${SERVER_ENTRY_NAME} -s user`);
+    if (namedXcode && xcode && !xcode.cli) io.out(`Xcode: a claude command was not found. Remove "${SERVER_ENTRY_NAME}" from ${xcode.target.file} by hand while Xcode is closed.`);
     for (const t of picked.filter((p) => p.choices && ids.length > 0)) io.out(`${t.label}: not changed — ${CHOOSE_HINT(t).replace('setup clients add', 'setup clients remove')}`);
     const targets = picked.filter((t) => !t.choices && clientStatus(t, entry).hasEntry);
-    const names = [...targets.map((t) => `${t.label} (${t.file})`), ...(claudeHas ? ['Claude Code (all your projects)'] : [])].join(', ');
-    if (targets.length === 0 && !claudeHas) {
+    const names = [...targets.map((t) => `${t.label} (${t.file})`), ...agents.map((a) => `${a.label} (${a.scope})`)].join(', ');
+    if (targets.length === 0 && agents.length === 0) {
       io.out(`No AI client has a "${SERVER_ENTRY_NAME}" entry to remove.`);
       return;
     }
@@ -1730,12 +1811,12 @@ async function cmdClients(io: SetupIO, sub: string | undefined, ids: string[], f
         io.out(`${t.label}: removed${r.backup ? ` (previous version kept as ${r.backup})` : ''}.`);
       }
     }
-    if (claudeHas && cli) {
-      const r = cli.run(['mcp', 'remove', SERVER_ENTRY_NAME, '-s', 'user']);
+    for (const a of agents) {
+      const r = a.cli!.run(['mcp', 'remove', SERVER_ENTRY_NAME, '-s', 'user']);
       if (r.ok) {
         removed++;
-        io.out('Claude Code: removed (all your projects).');
-      } else io.err(`Claude Code: not changed — "claude mcp remove" failed: ${redact(r.output.split(/\r?\n/)[0] ?? '')}`);
+        io.out(`${a.label}: removed (${a.scope}).`);
+      } else io.err(`${a.label}: not changed — "claude mcp remove" failed: ${redact(r.output.split(/\r?\n/)[0] ?? '')}`);
     }
     if (removed > 0) io.out(RESTART_CLIENTS);
     return;

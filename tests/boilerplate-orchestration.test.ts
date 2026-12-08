@@ -42,6 +42,8 @@ vi.mock('../src/api/applications.js', async (importOriginal) => ({
 import { registerBoilerplateTools, detectFabricationIssues } from '../src/tools/boilerplate-tools.js';
 import { setAccessLevelOverrideForTests } from '../src/utils/access-level.js';
 import { resetClient } from '../src/api/client.js';
+import { setFrameworkContext } from '../src/utils/framework-choice.js';
+import { pathToFileURL } from 'node:url';
 
 interface ToolResult { content: Array<{ type: string; text?: string }>; isError?: boolean }
 interface Gen {
@@ -1194,6 +1196,91 @@ describe('get_test_boilerplate: the app under test (repository build, installed 
     assert.match(String((ios as unknown as { osVersionNote?: string }).osVersionNote), /pinned to OS iOS 17/);
   });
 
+  it('minOsVersion asks for that version or newer, with no upper bound, in every language; not together with osVersion', async () => {
+    account.isAppiumOss = true; account.fail = false;
+    for (const language of LANGS) {
+      const { json } = await gen({ platform: 'android', language, minOsVersion: '15', region: 'US2', orchestration: 'off' });
+      assert.match(all(json), /@category='PHONE' and @version>='15\.0' and @region='US2'/, language);
+      assert.doesNotMatch(all(json), /@version</, `${language}: no upper bound`);
+    }
+    account.isAppiumOss = false;
+    for (const language of LANGS.filter((l) => l !== 'robot')) {
+      const { json } = await gen({ platform: 'android', language, minOsVersion: '8.1', orchestration: 'off' });
+      assert.match(all(json), /@category='PHONE' and @version>='8\.1'(?! and @version)/, `grid ${language}`);
+    }
+    account.isAppiumOss = true;
+    const ios = (await gen({ platform: 'ios', language: 'python', minOsVersion: '17', orchestration: 'off' })).json;
+    assert.match(String((ios as unknown as { osVersionNote?: string }).osVersionNote), /asks for iOS 17\.0 or newer \(@version>='17\.0'\), with no upper bound/);
+    const both = await call('get_test_boilerplate', { platform: 'android', language: 'python', demo: true, osVersion: '15', minOsVersion: '15' });
+    assert.equal(both.isError, true);
+    assert.match(both.content.map((c) => c.text ?? '').join(''), /pass osVersion .* or minOsVersion .*, not both/);
+  });
+
+  it('a Grid Node config has no unprefixed non-W3C capability: the app from the repository and the installed-app form', async () => {
+    // wdio 7.40 (the Grid pin) refuses a session over one ("Invalid or unsupported WebDriver capabilities"); the
+    // installed-app form added a bare noReset.
+    const W3C = new Set(['platformName', 'browserName', 'browserVersion', 'acceptInsecureCerts', 'pageLoadStrategy', 'proxy', 'setWindowRect', 'timeouts', 'strictFileInteractability', 'unhandledPromptBehavior']);
+    account.isAppiumOss = false; account.fail = false;
+    for (const platform of ['android', 'ios']) {
+      const id = platform === 'android' ? { packageName: 'com.acme.shop' } : { bundleIdentifier: 'com.acme.shop' };
+      for (const [form, apps] of [['repository', [record(platform)]], ['installed', []]] as const) {
+        repo.apps = [...apps];
+        const { json } = await gen({ platform, language: 'nodejs', ...id, newSessionWaitTimeout: 60, reportKeys: { runId: 'n1' } });
+        const conf = json.files.find((f) => f.filename === 'wdio.conf.js')!.content;
+        const caps = conf.match(/capabilities:\s*\[\{([\s\S]*?)\}\]/)![1];
+        const keys = [...caps.matchAll(/^\s*'?([\w:.-]+)'?\s*:/gm)].map((m) => m[1]);
+        assert.ok(keys.length > 3, `${platform} ${form}`);
+        for (const k of keys) assert.ok(W3C.has(k) || k.includes(':'), `${platform} ${form}: unprefixed capability "${k}"`);
+        assert.equal(/'appium:noReset': true/.test(conf), form === 'installed', `${platform} ${form}`);
+      }
+    }
+    reset();
+  });
+
+  it('serverModeNote names the client of the requested language only', async () => {
+    const note = async (language: string, oss: boolean) => {
+      account.isAppiumOss = oss; account.fail = false;
+      return String(((await gen({ platform: 'android', language, orchestration: 'off' })).json as unknown as { serverModeNote: string }).serverModeNote);
+    };
+    const py = await note('python', true);
+    assert.match(py, /Python: Appium-Python-Client 6\.x/);
+    assert.doesNotMatch(py, /java-client|WebdriverIO/);
+    const node = await note('nodejs', false);
+    assert.match(node, /Appium Grid.*Node\.js: WebdriverIO 7\.40 pinned/);
+    assert.doesNotMatch(node, /java-client|appium-python-client/i);
+    assert.match(await note('java-testng', false), /Java: java-client 7\.6\.0/);
+    account.isAppiumOss = true;
+  });
+
+  it('a call that is refused does not save the confirmed framework; an existing framework gets a true note', async () => {
+    const savedMode = process.env.MCP_FRAMEWORK_CHOICE;
+    const store = mkdtempSync(join(tmpdir(), 'dai-fw-store-'));
+    const project = mkdtempSync(join(tmpdir(), 'dai-fw-project-'));
+    writeFileSync(join(project, 'pom.xml'), '<artifactId>junit-jupiter</artifactId>');
+    delete process.env.MCP_FRAMEWORK_CHOICE;
+    process.env.MCP_FRAMEWORK_CHOICE_DIR = store;
+    setFrameworkContext({ roots: async () => [pathToFileURL(project).href], canAsk: () => false, ask: async () => undefined, cloudProject: async () => 'cloud.example/Harness' });
+    account.isAppiumOss = true; account.fail = false;
+    try {
+      const refused = await call('get_test_boilerplate', { platform: 'android', language: 'java-junit5', confirmedByUser: true, appId: 999 });
+      assert.equal(refused.isError, true);
+      assert.equal(existsSync(join(store, 'test-frameworks.json')), false, 'nothing was generated, so nothing is saved');
+      const ok = await call('get_test_boilerplate', { platform: 'android', language: 'java-junit5', confirmedByUser: true, demo: true, outputFormat: 'json' });
+      const j = JSON.parse(ok.content.map((c) => c.text ?? '').join('')) as Gen & { framework: { addedToExistingFramework?: boolean; note?: string } };
+      assert.equal(existsSync(join(store, 'test-frameworks.json')), true, 'saved once files are returned');
+      assert.equal(j.framework.addedToExistingFramework, true);
+      assert.match(String(j.framework.note), /no build file is returned; the files are the tests and screens, plus the Test Orchestrator support files/);
+      assert.ok(file(j, 'orchestrator/config.template.yml'), 'the support files the note names are returned');
+      assert.equal(j.files.some((f) => /pom\.xml|build\.gradle/.test(f.filename)), false);
+    } finally {
+      setFrameworkContext(null);
+      if (savedMode === undefined) delete process.env.MCP_FRAMEWORK_CHOICE; else process.env.MCP_FRAMEWORK_CHOICE = savedMode;
+      delete process.env.MCP_FRAMEWORK_CHOICE_DIR;
+      rmSync(store, { recursive: true, force: true }); rmSync(project, { recursive: true, force: true });
+      reset();
+    }
+  });
+
   it('a build the key cannot read is "not found in this project", never called deleted for a project key', async () => {
     account.isAppiumOss = true; account.fail = false;
     setAccessLevelOverrideForTests('project-user');
@@ -1222,7 +1309,9 @@ describe('validate_test_script: advice for the kind of script', () => {
     assert.equal(web.verdict, 'fail');
     assert.match(web.guidance, /start_browser_inspection_session -> get_page_dom \/ find_web_elements/);
     assert.doesNotMatch(web.guidance, /start_inspection_session|get_element_tree|open_mobile_studio/);
-    assert.match(web.guidance, /environment variables.*setup app-login.*Never ask for a password in the chat/);
+    assert.match(web.guidance, /environment variables.*Never ask for a password in the chat/);
+    // type_into_element with a saved test login is the mobile session's tool: a browser test is not sent to it.
+    assert.doesNotMatch(web.guidance, /type_into_element|setup app-login/);
     assert.doesNotMatch(web.guidance, /real credentials from the user/);
     const many = await run({ files: [{ fileName: 'login.spec.ts', content: spec }] });
     assert.match(many.guidance, /start_browser_inspection_session/);
