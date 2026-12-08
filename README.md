@@ -236,7 +236,7 @@ Quit Claude Desktop completely (also from the system tray or menu bar) and start
 
 ### Claude Code (VS Code)
 
-The easiest way: run `npx -y digital-ai-testing-mcp@latest setup clients add claude-code` (`npx.cmd` on Windows). It adds the server for all your projects with Claude Code's own `claude` command, using the profiles you saved with [setup](#the-setup-command). If the `claude` command isn't available in your terminal, it prints the command to run instead.
+The easiest way: run `npx -y digital-ai-testing-mcp@latest setup clients add claude-code` (`npx.cmd` on Windows). It adds the server for all your projects with Claude Code's own `claude` command, using the profiles you saved with [setup](#the-setup-command). On macOS, when `claude` is not on your PATH, it uses the copy Claude Desktop or Xcode bundles. If no `claude` command is found, it prints the command to run instead.
 
 To add it by hand, run this once (it works in the terminal and from the VS Code, JetBrains and Android Studio extensions):
 
@@ -327,7 +327,8 @@ Using Docker? See [Docker client configuration](#docker-client-configuration).
 | OpenAI Codex (CLI, IDE extension, ChatGPT desktop app) | `~/.codex/config.toml` | a `[mcp_servers.digital-ai-testing]` table with `command`, `args` and an `[mcp_servers.digital-ai-testing.env]` table, or `codex mcp add` |
 | OpenCode | `~/.config/opencode/opencode.json` | an `mcp` entry with `"type": "local"` and `command` as one array |
 | Gemini CLI | `~/.gemini/settings.json` | `mcpServers` entry, as for Claude Desktop |
-| Xcode 26.3 and later (Claude Agent, Codex) | Xcode's agent MCP settings | the same command and arguments. Xcode starts its agents without your shell's PATH, so use the absolute-path entry that `setup clients` prints |
+| Xcode's Claude Agent (macOS) | `~/Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig/.claude.json` | `setup clients add xcode` adds it with Xcode's own `claude` command (`CLAUDE_CONFIG_DIR` set to that folder, then `claude mcp add-json --scope user`). Do not edit `mcp-servers.json` beside it: Xcode rewrites that file. Xcode starts its agents without your shell's PATH, so use the absolute-path entry that `setup clients` prints |
+| Xcode's Codex agent | its MCP settings | the same command and arguments |
 
 Gemini in Android Studio accepts only remote (HTTP) MCP servers, so it cannot start this server. In Android Studio, use the [Claude Code plugin](#claude-code-jetbrains--android-studio) instead.
 
@@ -464,7 +465,7 @@ Options: `--url <url>` and `--key-stdin` (pipe the key in, for scripts) · `--pl
 
 ### Adding the server to AI clients
 
-`setup clients add` adds the server to every AI client it finds — Claude Desktop, VS Code and VS Code Insiders (GitHub Copilot), Cursor, Windsurf, OpenAI Codex, OpenCode and Gemini CLI — or only the ones you name, e.g. `npx -y digital-ai-testing-mcp@latest setup clients add vscode cursor` (`npx.cmd` on Windows).
+`setup clients add` adds the server to every AI client it finds — Claude Desktop, Claude Code, VS Code and VS Code Insiders (GitHub Copilot), Cursor, Windsurf, OpenAI Codex, OpenCode, Gemini CLI and, on macOS, Xcode's Claude Agent — or only the ones you name, e.g. `npx -y digital-ai-testing-mcp@latest setup clients add vscode cursor` (`npx.cmd` on Windows).
 
 - The entry contains no key.
 - Each file is copied to `<file>.digital-ai-testing.bak` before it is changed, and every other server and setting in it stays as it was.
@@ -588,6 +589,7 @@ Set these as environment variables: in the client's `env` block (npm install) or
 | `MCP_CREDENTIAL_STORE_DIR` | Optional | `%APPDATA%\digital-ai-testing` (Windows), `~/.config/digital-ai-testing` (macOS, Linux) | Folder of the saved profiles file (`profiles.json`). Keys that profiles in a moved folder keep in the OS keychain are named `<profile>@<folder>`, apart from your usual ones |
 | `MCP_TOOLSETS` | Optional | all | Comma-separated toolsets to load in full: `devices`, `apps`, `reporting`, `performance`, `inspection`, `authoring`, `browsers`, `admin` (or `all`, or `core` for only the always-loaded core). See [Toolsets](#toolsets-reducing-context-size). Also `setup options toolsets <names>` |
 | `MCP_UPDATE_CHECK` | Optional | `true` | `false` turns off the daily check for a newer release and its notice. See [Update notices](#update-notices). Also `setup options update-check off` |
+| `MCP_RESPONSE_BUDGET_CHARS` | Optional | `100000` | The most characters one list answer holds (`get_grouped_test_reports`, `list_transactions`). Above it the answer keeps the rows that fit and says how many were left out; `outputPath` writes all of them to a file. At least 10,000 |
 | `MCP_REPORT_POINTER` | Optional | `true` | `false` removes the one-line note that data tools add to a large result, telling the AI it can present the data as a report. Also `setup options report-pointer off` |
 | `MCP_FEEDBACK_REPORTING` | Optional | `false` | `true` records feedback notes and a tool-call event log to help improve this MCP. You can also turn it on or off by asking the AI, until the server restarts. See [Feedback reporting](#feedback-reporting-feedback-notes). Also `setup options feedback-reporting on` |
 | `MCP_INSPECTION_MAP` | Optional | `true` | `false` stops guided inspection sessions from recording a map of the screens they go through. Also `setup options inspection-maps off` |

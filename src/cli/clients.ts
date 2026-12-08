@@ -62,6 +62,8 @@ export interface ClientContext {
   realPath?(path: string): string | undefined;
   /** The claude command (Claude Code), when installed — default findClaudeCli; tests fake it. */
   claudeCli?(): ClaudeCli | undefined;
+  /** The claude command set up to edit Xcode's agent settings (macOS) — default findXcodeClaudeCli; tests fake it. */
+  xcodeCli?(): ClaudeCli | undefined;
   /** Starts the entry once and times the first answer (default warmStart). Absent → setup skips the warm start. */
   warmStart?(entry: LaunchEntry): Promise<WarmResult>;
   /**
@@ -86,6 +88,9 @@ export function defaultClientContext(): ClientContext {
     ...(existsSync(join(installRoot(), LAUNCHER_FILE)) ? { managedRoot: installRoot() } : {}),
     claudeCli() {
       return findClaudeCli(this);
+    },
+    xcodeCli() {
+      return findXcodeClaudeCli(this);
     },
     warmStart: (entry) => warmStart(entry),
     realPath: (p) => {
@@ -342,9 +347,9 @@ export function knownClients(ctx: ClientContext): ClientTarget[] {
 export function manualClients(): ManualClient[] {
   return [
     {
-      id: 'xcode',
-      label: 'Xcode 26.3+ (Claude Agent, Codex)',
-      how: 'Not edited yet: the location of Xcode\'s agent settings is not verified. Use the same entry in Xcode\'s agent MCP settings.',
+      id: 'xcode-codex',
+      label: 'Xcode (Codex agent)',
+      how: 'Not edited: the location of its MCP settings is not verified. Use the same entry there. (Xcode\'s Claude Agent is set up by "clients add xcode".)',
     },
     {
       id: 'android-studio-gemini',
@@ -383,12 +388,37 @@ export function claudeCodeEntry(entry: LaunchEntry, platform: NodeJS.Platform): 
 }
 
 /**
+ * True when CLAUDE_CONFIG_DIR is the one Xcode gives its Claude Agent: setup was started from a terminal of an Xcode agent
+ * conversation. That folder is Xcode's, not Claude Code's: without this check "Claude Code" was read from and added to
+ * Xcode's settings, and reported as set up while Claude Code itself had no entry.
+ */
+export function inheritedXcodeConfigDir(ctx: ClientContext): boolean {
+  const set = ctx.env.CLAUDE_CONFIG_DIR?.trim();
+  const xcode = xcodeAgentConfigDir(ctx);
+  const norm = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '');
+  return !!set && !!xcode && norm(set) === norm(xcode);
+}
+
+/** Claude Code's own configuration folder when CLAUDE_CONFIG_DIR moves it (never Xcode's agent folder). */
+function claudeConfigDir(ctx: ClientContext): string | undefined {
+  return inheritedXcodeConfigDir(ctx) ? undefined : ctx.env.CLAUDE_CONFIG_DIR?.trim() || undefined;
+}
+
+/** The environment Claude Code's own claude command runs with: without Xcode's CLAUDE_CONFIG_DIR. */
+function claudeCodeEnv(ctx: ClientContext): NodeJS.ProcessEnv | undefined {
+  if (!inheritedXcodeConfigDir(ctx)) return undefined;
+  const env = { ...ctx.env };
+  delete env.CLAUDE_CONFIG_DIR;
+  return env;
+}
+
+/**
  * Claude Code's USER-scope servers (every project) — the top-level "mcpServers" of ~/.claude.json, or of
  * $CLAUDE_CONFIG_DIR/.claude.json. Setup only READS this file (status, the profiles an old entry holds); changes go
  * through the claude command (`claude mcp add-json` / `remove`), because Claude Code rewrites the file while it runs.
  */
 export function claudeCodeTarget(ctx: ClientContext): ClientTarget {
-  const dir = ctx.env.CLAUDE_CONFIG_DIR?.trim() || ctx.home;
+  const dir = claudeConfigDir(ctx) || ctx.home;
   return {
     id: 'claude-code',
     label: 'Claude Code',
@@ -426,7 +456,7 @@ export interface ClaudeCodeOverride {
  * Layers: the project's entry in ~/.claude.json, <folder>/.claude/settings(.local).json, the user's settings.json.
  */
 function mcpjsonApproval(ctx: ClientContext, project: string, name: string, projectEntry: Json): 'approved' | 'off' | 'pending' {
-  const userDir = ctx.env.CLAUDE_CONFIG_DIR?.trim() || pathJoin(ctx, ctx.home, '.claude');
+  const userDir = claudeConfigDir(ctx) || pathJoin(ctx, ctx.home, '.claude');
   const layers: Json[] = [
     projectEntry,
     readJson(pathJoin(ctx, project, '.claude', 'settings.local.json')).data ?? {},
@@ -478,6 +508,8 @@ export function claudeCodeProjectOverrides(ctx: ClientContext): ClaudeCodeOverri
 export interface ClaudeCli {
   /** Runs `claude <args>` without a shell (no quoting to get wrong). ok = exit code 0. */
   run(args: string[]): { ok: boolean; output: string };
+  /** The binary that runs (shown by setup; absent in test fakes). */
+  path?: string;
 }
 
 /**
@@ -485,15 +517,108 @@ export interface ClaudeCli {
  * wrapper, whose target (`"%dp0%\…\claude.exe"`, or a .js run with this Node) is read from the file — Node refuses to
  * start a .cmd without a shell. Elsewhere: the `claude` file on PATH.
  */
-export function findClaudeCli(ctx: ClientContext): ClaudeCli | undefined {
-  const win = ctx.platform === 'win32';
-  const dirs = (ctx.env.PATH ?? ctx.env.Path ?? '').split(win ? ';' : ':').filter((d) => d.trim());
-  const runner = (file: string, prefix: string[] = []): ClaudeCli => ({
+function claudeRunner(file: string, prefix: string[] = [], env?: NodeJS.ProcessEnv): ClaudeCli {
+  return {
+    path: file,
     run: (args) => {
-      const r = spawnSync(file, [...prefix, ...args], { encoding: 'utf8', timeout: 120_000, windowsHide: true });
+      const r = spawnSync(file, [...prefix, ...args], { encoding: 'utf8', timeout: 120_000, windowsHide: true, ...(env ? { env } : {}) });
       return { ok: r.status === 0, output: `${r.stdout ?? ''}${r.stderr ?? ''}${r.error ? r.error.message : ''}`.trim() };
     },
+  };
+}
+
+/** Version-like folder names, newest first (numeric compare part by part; other names last). */
+function newestFirst(names: string[]): string[] {
+  const parts = (s: string) => s.split(/[^0-9]+/).filter(Boolean).map(Number);
+  return [...names].sort((a, b) => {
+    const pa = parts(a);
+    const pb = parts(b);
+    for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+      const d = (pb[i] ?? -1) - (pa[i] ?? -1);
+      if (d) return d;
+    }
+    return b.localeCompare(a);
   });
+}
+
+/** Xcode's own Claude Agent binary (macOS): ~/Library/Developer/Xcode/CodingAssistant/Agents/XcodeVersions/<build>/claude/claude. */
+function xcodeBundledClaude(ctx: ClientContext): string | undefined {
+  if (ctx.platform !== 'darwin') return undefined;
+  const root = pathJoin(ctx, ctx.home, 'Library', 'Developer', 'Xcode', 'CodingAssistant', 'Agents', 'XcodeVersions');
+  for (const build of newestFirst(listDir(ctx, root))) {
+    const f = pathJoin(ctx, root, build, 'claude', 'claude');
+    if (ctx.exists(f)) return f;
+  }
+  return undefined;
+}
+
+/**
+ * The Claude Code that Claude Desktop bundles (macOS): ~/Library/Application Support/Claude/claude-code/<version>/…/
+ * claude.app/Contents/MacOS/claude. The folders between the version and claude.app are not fixed, so up to three levels
+ * are searched.
+ */
+function desktopBundledClaude(ctx: ClientContext): string | undefined {
+  if (ctx.platform !== 'darwin') return undefined;
+  const root = pathJoin(ctx, ctx.home, 'Library', 'Application Support', 'Claude', 'claude-code');
+  const find = (dir: string, depth: number): string | undefined => {
+    const app = pathJoin(ctx, dir, 'claude.app', 'Contents', 'MacOS', 'claude');
+    if (ctx.exists(app)) return app;
+    if (depth === 0) return undefined;
+    for (const d of listDir(ctx, dir)) {
+      if (d.startsWith('.') || d.endsWith('.app')) continue;
+      const hit = find(pathJoin(ctx, dir, d), depth - 1);
+      if (hit) return hit;
+    }
+    return undefined;
+  };
+  for (const v of newestFirst(listDir(ctx, root))) {
+    const hit = find(pathJoin(ctx, root, v), 3);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+/**
+ * The claude command on PATH, else (macOS) the copy Claude Desktop or Xcode bundles — a Mac with only those has no
+ * claude on PATH, and setup then said Claude Code was not installed.
+ */
+export function findClaudeCli(ctx: ClientContext): ClaudeCli | undefined {
+  const onPath = claudeOnPath(ctx, claudeCodeEnv(ctx));
+  if (onPath) return onPath;
+  const bundled = desktopBundledClaude(ctx) ?? xcodeBundledClaude(ctx);
+  return bundled ? claudeRunner(bundled, [], claudeCodeEnv(ctx)) : undefined;
+}
+
+/** Xcode's agent configuration folder (macOS): Xcode starts its Claude Agent with CLAUDE_CONFIG_DIR set to it. */
+export function xcodeAgentConfigDir(ctx: ClientContext): string | undefined {
+  if (ctx.platform !== 'darwin') return undefined;
+  return pathJoin(ctx, ctx.home, 'Library', 'Developer', 'Xcode', 'CodingAssistant', 'ClaudeAgentConfig');
+}
+
+/**
+ * A claude command that edits Xcode's agent settings: Xcode's own bundled binary (else any claude) run with
+ * CLAUDE_CONFIG_DIR = the agent configuration folder, so "claude mcp add-json --scope user" writes
+ * ClaudeAgentConfig/.claude.json — the file Xcode's agent reads. (mcp-servers.json beside it is Xcode's own and is
+ * emptied by Xcode when an agent conversation starts.)
+ */
+export function findXcodeClaudeCli(ctx: ClientContext): ClaudeCli | undefined {
+  const dir = xcodeAgentConfigDir(ctx);
+  if (!dir || !ctx.exists(dir)) return undefined;
+  const file = xcodeBundledClaude(ctx) ?? claudeOnPath(ctx)?.path ?? desktopBundledClaude(ctx);
+  return file ? claudeRunner(file, [], { ...ctx.env, CLAUDE_CONFIG_DIR: dir }) : undefined;
+}
+
+/** Xcode's Claude Agent as a target: user-scope servers in ClaudeAgentConfig/.claude.json (read only; changed via claude). */
+export function xcodeTarget(ctx: ClientContext): ClientTarget | undefined {
+  const dir = xcodeAgentConfigDir(ctx);
+  if (!dir) return undefined;
+  return { id: 'xcode', label: 'Xcode (Claude Agent)', format: 'mcpServers', file: pathJoin(ctx, dir, '.claude.json'), detected: !!ctx.xcodeCli?.() };
+}
+
+function claudeOnPath(ctx: ClientContext, env?: NodeJS.ProcessEnv): ClaudeCli | undefined {
+  const win = ctx.platform === 'win32';
+  const dirs = (ctx.env.PATH ?? ctx.env.Path ?? '').split(win ? ';' : ':').filter((d) => d.trim());
+  const runner = (file: string, prefix: string[] = []) => claudeRunner(file, prefix, env);
   for (const dir of dirs) {
     if (!win) {
       const f = pathJoin(ctx, dir, 'claude');

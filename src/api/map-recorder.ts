@@ -3,10 +3,10 @@
  * it today; guided inspection sessions use the same recorder, so both modes write one kind of map and
  * each can use what the other wrote. No device calls here: the caller reads the screen and hands it over.
  */
-import type { ExplorePlatform, Locator, ScreenElement } from '../utils/app-exploration.js';
+import type { ExplorePlatform, Locator, ScreenElement, TapClass } from '../utils/app-exploration.js';
 import {
   candidateTaps, containerOf, dataChange, distinctTitle, hasWords, locatorFor, loginParts, pageHost, rowTemplate,
-  baseLabel, screenTitle, scrollArea, similarScreen, siteOf, titleIsLive, typeOnlyLabel, cardLike, maskEmails,
+  baseLabel, choiceRows, screenTitle, scrollArea, similarScreen, siteOf, titleIsLive, typeOnlyLabel, cardLike, maskEmails,
 } from '../utils/app-exploration.js';
 import type { Manifest, ManifestScreen, ManifestStep } from './app-crawl.js';
 
@@ -23,6 +23,34 @@ export interface ScreenRead {
 
 /** The "(+N similar rows)" a collapsed list route carries in its label: never part of a screen's title. */
 const SIMILAR_ROWS = / \(\+\d+ similar rows\)$/;
+
+/** The "(+N similar)" a collapsed run of untapped controls carries in its label. */
+export const SIMILAR_CONTROLS = / \(\+\d+ similar\)$/;
+
+/**
+ * Untapped controls of one kind that differ only by a number ("Navigate to year 2023" to "2044", none of which the crawl
+ * may tap) are one entry with a count, as list rows are: 78 of them filled one screen's list in a map. Only controls left
+ * untapped for the same reason, three or more; fields and drop-downs stay one by one (a test fills each), and so
+ * do destructive controls (each can be a flow).
+ *
+ * The reason is compared without the control's own label at its start: a button's reason quotes its label
+ * ('"Navigate to year 2023": a button whose effect is not known …'), so labelled buttons never fell into one group and
+ * twenty year buttons stayed twenty entries. Accepted cost (owner decision): a later run that allows write paths follows
+ * only the FIRST control of a collapsed group (reopenForWrites reopens the entry, which keeps one locator); the count
+ * is kept in a note of the map.
+ */
+export function collapseAlike<T extends { label: string; kind: TapClass; reason: string }>(list: T[]): T[] {
+  const groups = new Map<string, T[]>();
+  const keyOf = (n: T) => ((n.kind === 'action' || n.kind === 'unknown') && /\d/.test(n.label) ? `${n.kind}|${n.reason.replace(/^"[^"]*"/, '')}|${baseLabel(n.label)}` : '');
+  for (const n of list) { const k = keyOf(n); if (k) groups.set(k, [...(groups.get(k) ?? []), n]); }
+  const out: T[] = [];
+  for (const n of list) {
+    const g = groups.get(keyOf(n));
+    if (!g || g.length < 3) out.push(n);
+    else if (g[0] === n) out.push({ ...n, label: `${n.label} (+${g.length - 1} similar)` });
+  }
+  return out;
+}
 
 /** The name a control is listed under in a map. */
 export const labelOf = (e: ScreenElement) => (e.text ?? e.description ?? e.innerText ?? e.id ?? e.type.split('.').pop() ?? '?').slice(0, 60);
@@ -152,6 +180,7 @@ export function createRecorder(o: RecorderOptions): MapRecorder {
       throw new Error(crash ? `the app crashed ("${crash}") on ${manifest.device.name}` : `refused to record a screen of ${s.pkg}: not the app under test`);
     }
     const found = candidateTaps(s.els, o.allowWritePaths);
+    const options = choiceRows(s.els);
     // The app's structure before its content: tabs and drawer items, then the navigation bar, then other controls, then
     // list rows (articles, products, messages). A depth-first crawl follows the routes in this order, so a screen whose
     // list comes before its tabs (a feed above a bottom bar) no longer spends the budget in the feed.
@@ -168,14 +197,17 @@ export function createRecorder(o: RecorderOptions): MapRecorder {
     const screen: ManifestScreen = {
       signature: s.sig, title: distinctTitle(s.els, screenTitle(s.els), new Set(manifest.screens.map((x) => x.title)), (path.length ? path[path.length - 1].label : taps[0] ? labelOf(taps[0].element) : undefined)?.replace(SIMILAR_ROWS, '')), foreground: s.fg, path, elements: s.els.length, assertable,
       navigation: taps.map((t) => {
+        // A row of a list of options, followed because write paths are allowed: marked, so a read-only run of this map
+        // does not tap it or the list's other rows.
+        const selects = options.has(t.element) ? { selects: true as const } : {};
         const rows = (t.siblings ?? []).slice(0, 15).map((e) => ({ label: labelOf(e), locator: locatorFor(e, p, s.els) })).filter((r): r is ManifestStep => !!r.locator && !!r.label);
-        return { label: labelOf(t.element) + (t.collapsed ? ` (+${t.collapsed} similar rows)` : ''), locator: locatorFor(t.element, p, s.els), ...(hasWords(t.element) ? {} : { unlabeled: true as const }), ...(rows.length ? { rows } : {}), ...(t.element.inList || t.element.row ? { template: rowTemplate(t.element) } : {}), ...(t.once ? { once: true as const } : {}), ...(t.element.inNavigation === 'tabs' ? { tab: true as const } : {}), ...(!t.element.inList && !t.element.row && cardLike(t.element) ? { card: true as const } : {}) };
+        return { label: labelOf(t.element) + (t.collapsed ? ` (+${t.collapsed} similar rows)` : ''), locator: locatorFor(t.element, p, s.els), ...(hasWords(t.element) ? {} : { unlabeled: true as const }), ...(rows.length ? { rows } : {}), ...(t.element.inList || t.element.row ? { template: rowTemplate(t.element) } : {}), ...(t.once ? { once: true as const } : {}), ...(t.element.inNavigation === 'tabs' ? { tab: true as const } : {}), ...(!t.element.inList && !t.element.row && cardLike(t.element) ? { card: true as const } : {}), ...selects };
       }),
-      notVisited: unvisited.map((u) => {
+      notVisited: collapseAlike(unvisited.map((u) => {
         const loc = u.kind === 'input' ? fieldLocator(p, s.els, u.element) : u.kind === 'choice' ? choiceLocator(p, s.els, u.element) : locatorFor(u.element, p, s.els);
         const field = (u.kind === 'input' || u.kind === 'choice') && u.element.caption && u.element.caption !== labelOf(u.element) ? u.element.caption.slice(0, 60) : undefined;
         return { label: labelOf(u.element), kind: u.kind, reason: u.reason, ...(loc ? { locator: loc } : {}), ...(field ? { field } : {}) };
-      }).slice(0, 40),
+      })).slice(0, 40),
       ...(login ? { login } : {}),
       ...(s.settleMs !== undefined && path.length ? { settleMs: s.settleMs } : {}),
       ...(s.settled === false ? { unstable: true as const } : {}),

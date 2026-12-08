@@ -9,7 +9,7 @@ import {
   resetJobsForTests, markJobNotified, markJobCollected,
 } from '../src/utils/report-jobs.js';
 import { reporterEstimate, usageEstimateMs } from '../src/api/report-recipes.js';
-import { fittingDays, fittingDaysBy, syncLimitMs } from '../src/tools/report-tools.js';
+import { fittingDays, fittingDaysBy, smallerWindow, syncLimitMs } from '../src/tools/report-tools.js';
 
 const tick = () => new Promise((r) => setTimeout(r, 5));
 const DAY = 86_400_000;
@@ -55,6 +55,17 @@ describe('time estimates', () => {
     assert.equal(fittingDaysBy(30, () => 60_000, 45_000), 0, 'nothing fits');
     assert.equal(fittingDaysBy(1, () => 1_000, 45_000), 0, 'no smaller window than one day');
     assert.equal(fittingDaysBy(90, (d) => 8_000 + d * 2_000, 45_000), 18, 'a linear model agrees with fittingDays');
+  });
+
+  it('a smaller window is offered only when its estimate is clearly under the limit', () => {
+    // 2 days estimated at exactly the limit: offered before, and its retry could be refused the same way.
+    const atLimit = (d: number) => (d >= 3 ? 61_000 : d === 2 ? 45_000 : 40_000);
+    assert.equal(smallerWindow(3, 61_000, 45_000, atLimit), null, '45 s and 40 s are not clearly under 45 s');
+    const clear = (d: number) => (d >= 3 ? 61_000 : d === 2 ? 45_000 : 30_000);
+    assert.deepEqual(smallerWindow(3, 61_000, 45_000, clear), { days: 1, ms: 30_000 });
+    // Without a per-window estimate the variable part is scaled to 80% of the limit: (36-8)/(188-8) × 90 = 14.
+    assert.deepEqual(smallerWindow(90, 188_000, 45_000, null), { days: 14, ms: 36_000 });
+    assert.equal(smallerWindow(2, 900_000, 45_000, null), null);
   });
 
   it('the sync limit defaults to 45 s and can be configured', () => {

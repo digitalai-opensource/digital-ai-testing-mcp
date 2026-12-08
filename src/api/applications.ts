@@ -1,8 +1,9 @@
 import { createReadStream } from 'fs';
 import { olderSdk, olderSdkAdvice } from '../utils/older-sdk.js';
+import { rememberMinSdk } from '../utils/app-min-sdk.js';
 import { writeDownloadFile } from '../utils/write-download.js';
 import FormData from 'form-data';
-import { apiGet, apiPost, apiPatch, apiPostForm, apiDownload } from './client.js';
+import { apiGet, apiPost, apiPatch, apiPostForm, apiDownload, getActiveUrl } from './client.js';
 import type {
   ApiResponse,
   Application,
@@ -124,6 +125,52 @@ export async function updateApplicationPlugins(
   }
 }
 
+/**
+ * How long the install call may take. The platform answers when the install is done, and an instrumented install ran
+ * past the shared 30 s request timeout: the caller could not tell a slow install from a failed one.
+ */
+export function installTimeoutMs(instrument?: boolean, env: NodeJS.ProcessEnv = process.env): number {
+  const set = Number(env.INSTALL_TIMEOUT_MS);
+  return Number.isFinite(set) && set > 0 ? set : instrument ? 180_000 : 120_000;
+}
+
+/**
+ * The platform repeats its own lead-in ("Failed to install application - Failed to install application - …") in front
+ * of a message that is cut by length: one copy leaves more room for the reason.
+ */
+export function collapseRepeatedPhrase(message: string): string {
+  return message.replace(/\b(\S[^\n]{7,120}?)(?: - \1)+(?= - |[:.]|$)/g, '$1');
+}
+
+const INSTALL_TIMED_OUT_RE = /\[unknown\]: timeout of \d+\s*ms exceeded/i;
+const DEVICE_NOT_AVAILABLE_RE = /device is not available/i;
+
+/** What to do after an install error whose platform text does not say it; '' for any other error. */
+export function installFailureAdvice(message: string): string {
+  if (INSTALL_TIMED_OUT_RE.test(message)) {
+    return 'No answer in time: the platform may still be installing. Retry in a minute; the build may be ready then. ' +
+      'Do not start a session on the device just to check: the cleanup after a session makes the device unavailable for a minute or two.';
+  }
+  if (DEVICE_NOT_AVAILABLE_RE.test(message)) {
+    return 'The device\'s state changed since it was listed (in use, or the reset after a session). ' +
+      'Pick another with find_available_device, or wait a minute or two.';
+  }
+  return '';
+}
+
+/**
+ * Keeps what a failed install showed (the lowest SDK the build accepts) for later installs and device picks. The
+ * package and unique name are a best-effort lookup: it must never change the install error.
+ */
+export async function rememberOlderSdk(applicationId: number, needs: number): Promise<void> {
+  let about: { packageName?: string; uniqueName?: string } = {};
+  try {
+    const app = await getApplicationInfo(applicationId);
+    about = { packageName: app.packageName ?? undefined, uniqueName: app.uniqueName?.trim() || undefined };
+  } catch { /* the id and the SDK are enough */ }
+  rememberMinSdk(getActiveUrl(), applicationId, needs, about);
+}
+
 export async function installApplication(
   applicationId: number,
   options: {
@@ -138,13 +185,16 @@ export async function installApplication(
     const res = await apiPost<ApiResponse<Record<string, string>>>(
       `/api/v1/applications/${applicationId}/install`,
       undefined,
-      options
+      options,
+      { timeoutMs: installTimeoutMs(options.instrument) }
     );
     return res.data;
   } catch (e) {
-    const msg = (e as Error).message;
+    const msg = collapseRepeatedPhrase((e as Error).message);
     const sdk = olderSdk(msg);
-    throw new Error(`installApplication failed: ${msg}${sdk ? ` ${olderSdkAdvice(sdk)}` : ''}`);
+    if (sdk) await rememberOlderSdk(applicationId, sdk.needs);
+    const advice = sdk ? olderSdkAdvice(sdk) : installFailureAdvice(msg);
+    throw new Error(`installApplication failed: ${msg}${advice ? ` ${advice}` : ''}`);
   }
 }
 
@@ -155,6 +205,9 @@ export async function uninstallApplication(
   try {
     const res = await apiPost<ApiResponse<Record<string, string>>>(
       `/api/v1/applications/${applicationId}/uninstall`,
+      // The platform reads the device from the query string, as for install: sent as a JSON body, every uninstall
+      // was refused with a 400 "validation error".
+      undefined,
       options
     );
     return res.data;
@@ -168,7 +221,8 @@ export async function uninstallApplicationByPackage(
   packageName: string
 ): Promise<void> {
   try {
-    await apiPost('/api/v1/applications/uninstall-by-packageName', { deviceId, packageName });
+    // Query string, not a body: with a body the platform answered 400 "Invalid value for parameter 'deviceId'".
+    await apiPost('/api/v1/applications/uninstall-by-packageName', undefined, { deviceId, packageName });
   } catch (e) {
     throw new Error(`uninstallApplicationByPackage failed: ${(e as Error).message}`);
   }
@@ -179,7 +233,7 @@ export async function uninstallApplicationByPackageFromDevices(
   packageName: string
 ): Promise<void> {
   try {
-    await apiPost('/api/v1/applications/uninstall-by-packageName-devices', {
+    await apiPost('/api/v1/applications/uninstall-by-packageName-devices', undefined, {
       devicesList,
       packageName,
     });

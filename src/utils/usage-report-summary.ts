@@ -88,7 +88,8 @@ export function summarizeRows(parsed: ParsedCsv, opts: SummarizeOptions): Summar
 
   const sorted: GroupResult[] = [...buckets.entries()]
     .map(([value, { count, sum }]) => (sumIdx !== -1 ? { value, count, sum: Math.round(sum * 100) / 100 } : { value, count }))
-    .sort((a, b) => b.count - a.count);
+    // With a sum the groups are ranked by it (hours of use), the count breaking ties; without one, by the count.
+    .sort((a, b) => (sumIdx !== -1 ? (b.sum ?? 0) - (a.sum ?? 0) : 0) || b.count - a.count);
 
   const topN = opts.topN ?? DEFAULT_TOP_N;
   const truncated = sorted.length > topN;

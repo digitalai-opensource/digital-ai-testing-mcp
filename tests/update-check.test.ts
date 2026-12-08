@@ -281,6 +281,11 @@ describe('update steps follow the install', () => {
     assert.match(updateSteps('npm', 'linux'), /`npx -y digital-ai-testing-mcp@latest`/);
     assert.match(updateSteps('npx'), /^Restart your AI client.*digital-ai-testing-mcp@latest/);
     assert.doesNotMatch(updateSteps('npx'), /npm install/);
+    // A beta names its own channel: "@latest" would move a beta tester to an older stable build.
+    assert.match(updateSteps('npx', 'linux', '9.9.0-beta.2'), /newest beta when the server starts.*`digital-ai-testing-mcp@next`.*exact version stays/);
+    assert.doesNotMatch(updateSteps('npx', 'linux', '9.9.0-beta.2'), /@latest/);
+    assert.match(updateSteps('npm', 'linux', '9.9.0-beta.2'), /`npm install -g digital-ai-testing-mcp@next`/);
+    assert.doesNotMatch(updateSteps('npm', 'linux', '9.9.0-beta.2'), /@latest/);
     // A pinned local copy: a beta is moved to betas with its OWN setup (2.5.2's setup has no update-policy), a release to releases.
     assert.match(updateSteps('managed', 'win32', '2.6.0-beta.12'), /npx\.cmd -y digital-ai-testing-mcp@2\.6\.0-beta\.12 setup update-policy next` to follow betas/);
     assert.match(updateSteps('managed', 'linux', '2.6.0'), /npx -y digital-ai-testing-mcp@latest setup update-policy latest` to follow releases/);

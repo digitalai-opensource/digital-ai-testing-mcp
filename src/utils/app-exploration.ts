@@ -70,6 +70,13 @@ export interface ScreenElement {
   toggles?: boolean;
   /** A container that scrolls (Android scrollable="true"; iOS table, collection and scroll views). */
   scrollable?: boolean;
+  /**
+   * It carries a selected mark: its own (iOS value "checked" / "selected", selected="true", a checked radio button) or a
+   * check-mark image inside it. In a list of options the mark says which one is chosen.
+   */
+  selected?: true;
+  /** What an iOS text field holds (its value attribute): its label stays when its content changes. */
+  value?: string;
 }
 
 /** An XML attribute value as the app shows it: entities decoded, numeric references too (iOS writes line breaks as &#13;). */
@@ -93,6 +100,25 @@ const CHOICE_TYPES = /(^|\.)Spinner$|XCUIElementType(PopUpButton|ComboBox|Picker
  * with the signed-in user's address. The same pattern and mark as the exported map file.
  */
 export const maskEmails = (text: string) => text.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<email>');
+/** Whether a text holds an e-mail address (the pattern maskEmails replaces). */
+export const holdsEmail = (text: string) => /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(text);
+
+/**
+ * Masks e-mail addresses in every TEXT of a value (titles, labels, notes). A locator ({ using, value }) is never
+ * rewritten: a locator with "<email>" in it finds nothing, and a test or a resume would wait for an element that does
+ * not exist. With `dropLocators` a locator that holds an address becomes null (a view for reading, where it must not
+ * be shown); without it, whoever shows the value takes such locators out first.
+ */
+export function maskEmailsDeep<T>(v: T, dropLocators = false): T {
+  if (typeof v === 'string') return maskEmails(v) as T;
+  if (Array.isArray(v)) return v.map((x) => maskEmailsDeep(x, dropLocators)) as T;
+  if (v && typeof v === 'object') {
+    const o = v as { using?: unknown; value?: unknown };
+    if (typeof o.using === 'string' && typeof o.value === 'string') return (dropLocators && holdsEmail(o.value) ? null : v) as T;
+    return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, maskEmailsDeep(x, dropLocators)])) as T;
+  }
+  return v;
+}
 
 /** Elements of one page source, with their tree position. */
 export function parseScreen(xml: string, platform: ExplorePlatform, opts: { keepSystemUi?: boolean; appPackage?: string } = {}): ScreenElement[] {
@@ -138,7 +164,9 @@ export function parseScreen(xml: string, platform: ExplorePlatform, opts: { keep
       description: platform === 'android' ? attr(attrs, 'content-desc') || null : attr(attrs, 'label') || null,
       innerText: null,
       innerParts: [],
-      clickable: platform === 'android' ? attr(attrs, 'clickable') === 'true' : visible && attr(attrs, 'enabled') !== 'false' && /Button|Cell|Link|Tab|MenuItem|Switch|TextField|SecureTextField|SearchField/.test(type),
+      // "Tab" is a tab, never a Table: a table whose cells carry their own labels was listed as one control named after
+      // its first rows, and a run with write paths tapped its centre (whatever row lay there).
+      clickable: platform === 'android' ? attr(attrs, 'clickable') === 'true' : visible && attr(attrs, 'enabled') !== 'false' && /Button|Cell|Link|Tab(?!le)|MenuItem|Switch|TextField|SecureTextField|SearchField/.test(type),
       enabled: attr(attrs, 'enabled') !== 'false',
       checkable: attr(attrs, 'checkable') === 'true' || /Switch|CheckBox|Toggle/.test(type),
       password: attr(attrs, 'password') === 'true' || /SecureTextField$/.test(type),
@@ -148,6 +176,7 @@ export function parseScreen(xml: string, platform: ExplorePlatform, opts: { keep
       inList: parentList,
       inNavigation: parentNav,
       ...(CHOICE_TYPES.test(type) ? { choice: true } : {}),
+      ...(platform === 'ios' && /TextField$|SearchField$/.test(type) && attr(attrs, 'value') !== null ? { value: attr(attrs, 'value')! } : {}),
       ...((platform === 'android' ? attr(attrs, 'scrollable') === 'true' : /XCUIElementType(Table|CollectionView|ScrollView)$/.test(type)) ? { scrollable: true } : {}),
     };
     const short = type.split('.').pop() ?? type;
@@ -155,6 +184,10 @@ export function parseScreen(xml: string, platform: ExplorePlatform, opts: { keep
     const scroller = [...stack].reverse().find((s) => s.scroll);
     if (scroller) el.inScroll = true;
     if (visible) shape.set(el, { parent: stack[stack.length - 1], scroller });
+    if (visible && selectedMark(platform, type, attrs)) {
+      if (el.clickable) el.selected = true;
+      else for (let i = stack.length - 1; i >= 0; i--) { const anc = stack[i].el; if (anc && anc.clickable) { anc.selected = true; break; } }
+    }
     if (el.checkable) {
       const on = platform === 'android' ? attr(attrs, 'checked') : attr(attrs, 'value');
       if (on !== null) el.checked = on === 'true' || on === '1';
@@ -198,12 +231,58 @@ export function parseScreen(xml: string, platform: ExplorePlatform, opts: { keep
   return kept;
 }
 
+// What marks the chosen row of a list of options. A read-only run tapped three rows of a single-choice list on a
+// preferences screen: the chosen row (value "checked", with a "checkmark" image inside) changed each time, nothing was
+// flagged, and the phone was left with another setting.
+const SELECTED_VALUE = /^(checked|selected)$/i;
+const CHECK_IMAGE = /^(checkmark( [a-z ]+)?|check ?mark|checked|selected|tick)$/i;
+function selectedMark(platform: ExplorePlatform, type: string, attrs: string): boolean {
+  if (attr(attrs, 'selected') === 'true') return true;
+  const says = (v: string | null | undefined) => !!v && CHECK_IMAGE.test(v.replace(/[._-]+/g, ' ').trim());
+  if (platform === 'ios') {
+    return SELECTED_VALUE.test((attr(attrs, 'value') ?? '').trim()) || (/Image$/.test(type) && (says(attr(attrs, 'name')) || says(attr(attrs, 'label'))));
+  }
+  if (attr(attrs, 'checked') === 'true' && /RadioButton|CheckedTextView/.test(type)) return true;
+  return /Image/.test(type) && (says(attr(attrs, 'content-desc')) || says((attr(attrs, 'resource-id') ?? '').split('/').pop()));
+}
+
+/**
+ * The rows of a list of options: tappable rows of one template (a list's rows, cells that share an id), stacked, of
+ * which some carry a selected mark and some do not. Tapping one chooses it, which changes a setting. Not tabs or
+ * drawer items (the selected tab is navigation), not rows side by side (a strip of tabs or chips), and not a list whose
+ * rows are all marked (a text marked selected only to scroll its words is no choice).
+ */
+export function choiceRows(elements: ScreenElement[]): Set<ScreenElement> {
+  const groups = new Map<string, ScreenElement[]>();
+  for (const e of elements) {
+    if (!e.clickable || e.inNavigation || e.checkable || !(e.inList || e.row)) continue;
+    const k = rowTemplate(e);
+    groups.set(k, [...(groups.get(k) ?? []), e]);
+  }
+  const out = new Set<ScreenElement>();
+  for (const g of groups.values()) {
+    const marked = g.filter((e) => e.selected).length;
+    if (g.length >= 2 && marked >= 1 && marked < g.length && new Set(g.map((e) => e.bounds?.[1] ?? -1)).size > 1) for (const e of g) out.add(e);
+  }
+  return out;
+}
+
 interface ParseEntry { n: number; up?: ParseEntry; type: string; list: boolean; nav: ScreenElement['inNavigation']; el: ScreenElement | null; scroll: boolean; desc: Set<string> }
 
 // What varies between rows of one template inside an id: a uuid, a number ("tx.39dc0020-a742-…", "row_12", "statement.2026-11").
 const ROW_ID_VARIES = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\d+/gi;
 /** An id with the per-row part (uuid, numbers) replaced: rows of one template share it. */
 export const rowIdOf = (id: string) => id.replace(ROW_ID_VARIES, '#');
+
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+// A hex run of 8 or more with two digits in it, standing on its own (so no word made of a to f counts), or 6 digits or more.
+const GENERATED_RUN = /(?<![a-z0-9])(?=[0-9a-f]*\d[0-9a-f]*\d)[0-9a-f]{8,}(?![a-z0-9])|\d{6,}/i;
+/**
+ * Whether an id looks generated per item (a uuid, a long hex or digit run: "tx.<uuid>", "order_1733500000"):
+ * it names nothing a person reads, and the same item can carry another id on the next run. A route listed under such an
+ * id read `following "tx.<uuid>"`, and a locator built from it finds nothing later.
+ */
+export const looksGeneratedId = (id: string): boolean => UUID.test(id) || GENERATED_RUN.test(id);
 
 /**
  * Rows of a list drawn without a list widget: Compose's LazyColumn, Flutter and React Native lists are plain scrollable
@@ -339,6 +418,11 @@ const ENDS_PHRASE = /\b(cancel|terminate)\s+(this|the|my|your|a|an|all)\s+\p{L}/
 /** The parts of a label a person reads separately: comma / dot separated parts and a row's own texts (title, subtitle). */
 export const labelParts = (e: Pick<ScreenElement, 'innerParts'>, label: string) =>
   [...label.split(/[,·•|\n]/), ...(e.innerParts ?? [])].map((p) => p.replace(/^[^\p{L}]+/u, '').trim()).filter(Boolean);
+// A label that ASKS ("Can I cancel a payment?", "How do I delete my account?") is a help or FAQ entry: it opens an answer,
+// it does not act, so its words are not read as the control's action. Only a question that begins with a question word
+// counts: "Delete account?" is a prompt to act and stays destructive. The id is still read.
+const QUESTION = /^(how|can|could|what|why|when|where|who|which|is|are|am|do|does|did|should|will|would|may|might|must|has|have)\b[^?]*\?$/i;
+export const isQuestionLabel = (text: string) => QUESTION.test(text.trim());
 const endsSomething = (parts: string[]) => parts.some((p) => ENDS_PART.test(p) || ENDS_PHRASE.test(p));
 const clearsSomething = (label: string, id: string) => label.split(/[,·•|\n]/).some((p) => CLEAR_VERB.test(p.replace(/^[^\p{L}]+/u, '').trim())) || /\bclear\b/i.test(id);
 // Account controls (sign in, add account) touch the phone's accounts, not only app data: write paths only. Reserve and
@@ -409,7 +493,10 @@ export const baseLabel = (label: string) => label.replace(/ \(\+\d+ similar rows
 // such a word is the same control in another display state.
 const DISPLAY_WORDS = /\b(show|shown|hide|hidden|reveal|unhide|unmask|mask|masked|expand|expanded|collapse|collapsed|more|less)\b/gi;
 /** A label with its display-state words replaced by one token, so "Show balances" and "Hide balances" compare equal. */
-export const displayLabel = (label: string) => baseLabel(label).replace(DISPLAY_WORDS, '<display>');
+// A value the screen hides is drawn as a run of mask marks ("$••••••" for "$1,000.00"): it counts as the number it stands
+// for. After a "Hide balances" toggle the start screen's cards read "Available $••••••", shared too few labels with the
+// screen as first read, and was recorded a second time.
+export const displayLabel = (label: string) => baseLabel(label).replace(/[•●∙*]{2,}/g, '#').replace(/#[\s#]*#/g, '#').replace(DISPLAY_WORDS, '<display>');
 /** A control whose label says it shows or hides content on the screen ("Show full number", "Collapse", "See more"). */
 export const isDisplayToggle = (label: string) => /^(show|hide|reveal|unhide|unmask|mask|expand|collapse)\b|^(see|read|view|load|show) (more|less)$/i.test(baseLabel(label).trim());
 
@@ -558,7 +645,54 @@ export function asWords(text: string): string {
   return text.replace(/(^|\s)[A-Za-z][\w.]*:id\//g, '$1').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_\-./:]+/g, ' ');
 }
 
+// A key of an app's own keypad (a decimal point beside an amount field, a backspace, the digits of a PIN or amount pad):
+// tapping it types. With write paths allowed a "Decimal point ." key was tapped on three forms, the amount fields then
+// read "0.", and each result was recorded as a screen of its own. The crawl never types, in either mode.
+const KEY_LABEL = /^(decimal (point|separator|mark|comma)|backspace|back space|(delete|erase) (last )?(digit|character|number))(\s*[.,⌫←])?$/i;
+export const isKeypadKeyLabel = (label: string) => KEY_LABEL.test(label.trim());
+const keypadReason = (label: string) => `"${label}" is a key of an on-screen keypad: tapping it types into a field, and the crawl never types`;
+/**
+ * The digit keys of a keypad drawn by the app: four or more different single digits with a 0 among them, and no larger
+ * number beside them (a calendar's days and a pager's page numbers are no keypad). Returns what its keys are labelled.
+ */
+export function keypadKeys(elements: ScreenElement[]): Set<string> {
+  const said = (e: ScreenElement) => (e.text ?? e.description ?? e.innerText ?? '').trim();
+  const keys = elements.filter((e) => e.clickable).map(said);
+  const digits = new Set(keys.filter((k) => /^\d$/.test(k)));
+  if (digits.size < 4 || !digits.has('0') || keys.some((k) => /^[1-9]\d+$/.test(k))) return new Set();
+  return new Set(keys.filter((k) => /^(\d|00|000|[.,*#])$/.test(k)));
+}
+
+/**
+ * Whether a tap typed into a text field: the same fields before and after, one of them holding another text, and the rest
+ * of the screen still there. Such a tap made a state of the screen (typed text), not a screen of its own. Returns the
+ * field's caption and what it shows now (never a password field's content).
+ */
+export function typedInto(before: ScreenElement[], after: ScreenElement[]): { field: string; shows: string | null } | null {
+  const fields = (els: ScreenElement[]) => els.filter(isTextField);
+  const fb = fields(before), fa = fields(after);
+  if (!fb.length || fb.length !== fa.length) return null;
+  const held = (e: ScreenElement) => e.value ?? e.text ?? '';
+  let hit: { b: ScreenElement; a: ScreenElement } | undefined;
+  for (let i = 0; i < fa.length; i++) {
+    if ((fb[i].id ?? '') !== (fa[i].id ?? '')) return null;
+    if (held(fb[i]) !== held(fa[i])) hit ??= { b: fb[i], a: fa[i] };
+  }
+  if (!hit) return null;
+  // Another screen with fields of the same ids is not this screen typed into: what is not a field must still be there.
+  const rest = (els: ScreenElement[]) => new Set(els.filter((e) => !isTextField(e)).map((e) => `${e.type}:${e.id ?? ''}:${e.text ?? e.description ?? ''}`));
+  const rb = rest(before), ra = rest(after);
+  let both = 0;
+  for (const k of rb) if (ra.has(k)) both++;
+  if (both < Math.max(rb.size, ra.size) * 0.8) return null;
+  const field = (hit.a.caption ?? hit.b.caption ?? hit.b.innerText ?? hit.a.description ?? (hit.a.id ?? '').split('/').pop() ?? '').trim().slice(0, 60) || 'a text field';
+  return { field, shows: hit.a.password || hit.b.password ? null : maskEmails(held(hit.a)).slice(0, 20) };
+}
+
 /** Whether the crawler may tap an element by itself, and why. */
+/** "Switch to text input mode", "Switch to selecting a year", "tap to switch back to selecting a day", "Grid view". */
+const VIEW_MODE = /\bswitch (?:back )?to\b[^.]*?\b(?:mode|view|input|selecting|calendar|list|grid|layout)\b|^(?:list|grid|calendar|compact|card|map) (?:view|mode|layout)$/i;
+
 export function classifyTap(e: ScreenElement, allowWritePaths = false): { kind: TapClass; reason: string } {
   // Punctuation only ("▾", ".") is no label: such a control's effect cannot be read from the screen.
   const label = hasWords(e) ? (e.text ?? e.description ?? e.innerText ?? '').trim() : '';
@@ -568,22 +702,29 @@ export function classifyTap(e: ScreenElement, allowWritePaths = false): { kind: 
   if (!e.clickable || !e.enabled) return { kind: 'unknown', reason: 'not tappable' };
   // A sheet's drag handle (by label or id) moves the sheet; it opens nothing.
   if (HANDLE_LABEL.test(label) || HANDLE_ID.test(asWords(e.id ?? '').trim())) return { kind: 'unknown', reason: `"${label || (e.id ?? '').split('/').pop()}" is a sheet's drag handle: it moves the sheet and opens nothing` };
+  if (isKeypadKeyLabel(label)) return { kind: 'action', reason: keypadReason(label) };
   // A label made of punctuation only ("—", "•", "…") names nothing; what the control does cannot be read.
   if (!label && /\S/.test(e.text ?? e.description ?? e.innerText ?? '')) return { kind: 'unknown', reason: 'a label of punctuation only: its effect cannot be known from the screen' };
   if (e.toggles) return { kind: 'action', reason: `"${label || (e.id ?? '').split('/').pop() || 'this row'}" holds a switch: tapping the row turns a setting on or off` };
   // The safety words are checked on the label AND the id, split into words: "logoutButton", "btn_delete",
   // "com.app:id/sign_out" are destructive too (ExperiBank iOS names its logout control "logoutButton", which a plain word
   // match would miss).
-  const said = `${asWords(label)} ${asWords(e.id ?? '')}`;
+  // A question's words are left out (it asks, it does not act); its id still counts.
+  const acting = isQuestionLabel(label) ? '' : label;
+  const actingParts = labelParts(e, acting).filter((p) => !isQuestionLabel(p));
+  const said = `${asWords(acting)} ${asWords(e.id ?? '')}`;
   const shown = label || (e.id ?? '').split('/').pop() || '';
-  if (DESTRUCTIVE.test(said) || clearsSomething(label, asWords(e.id ?? '')) || endsSomething(labelParts(e, label))) return { kind: 'destructive', reason: `"${shown}" may delete or end something: needs the user’s confirmation each time` };
+  if (DESTRUCTIVE.test(said) || clearsSomething(acting, asWords(e.id ?? '')) || endsSomething(actingParts)) return { kind: 'destructive', reason: `"${shown}" may delete or end something: needs the user’s confirmation each time` };
   if (STORE_LABEL.test(label) || STORE_PRICE.test(label) || STORE_ID.test(asWords(e.id ?? ''))) return { kind: 'destructive', reason: `"${shown}" may install or buy something on the phone: needs the user’s confirmation each time` };
   // A link that opens the app store leaves the app for a store page whose only purpose is to install or buy: Apple Maps'
   // "App Store" row (id ActionRowItemTypeApp) opens the store's notice and product page.
   // Never tapped, write paths or not.
   if (STORE_LINK.test(label)) return { kind: 'action', reason: `"${shown}" opens the app store, outside the app: not mapped` };
-  if (AD_LINK.test(label)) return { kind: 'action', reason: `"${shown}" is an advertisement or a link to another web site, outside the app: not mapped` };
-  if (WRITE.test(said) || TRIP_START.test(label) || softWrite(label) || labelParts(e, label).some((p) => SOFT_WRITE.test(p)) || SOFT_WRITE_ID.test(asWords(e.id ?? ''))) {
+  if (AD_LINK.test(maskEmails(label))) return { kind: 'action', reason: `"${shown}" is an advertisement or a link to another web site, outside the app: not mapped` };
+  // A control that switches how this screen is shown (a date picker's text-input or year mode, a list/grid view) opens
+  // no other screen: followed, each mode was recorded as a screen of its own (one date picker became three).
+  if (VIEW_MODE.test(label)) return { kind: 'action', reason: `"${shown}" changes how this screen is shown (another mode of the same screen): not mapped as a screen` };
+  if (WRITE.test(said) || TRIP_START.test(label) || softWrite(acting) || actingParts.some((p) => SOFT_WRITE.test(p)) || SOFT_WRITE_ID.test(asWords(e.id ?? ''))) {
     if (!allowWritePaths || !e.clickable || !e.enabled) return { kind: 'action', reason: `"${shown}" may change data (write paths not allowed for this session)` };
     return { kind: 'navigation', reason: `"${shown}" may lead to a write path (allowed for this session; nothing is typed or submitted with data)` };
   }
@@ -616,7 +757,7 @@ export function unsafeStoredRoute(label: string, locatorValue?: string, allowWri
   // (such as "Home, Add" or "Pin") is not followed by a read-only resume.
   // A drag handle stored as a route by an older run opens nothing: not followed again either.
   if (c.kind === 'unknown' && /drag handle/.test(c.reason)) return c.reason;
-  return c.kind === 'destructive' || c.kind === 'action' || STORE_LINK.test(label.trim()) || AD_LINK.test(label.trim()) ? c.reason : undefined;
+  return c.kind === 'destructive' || c.kind === 'action' || STORE_LINK.test(label.trim()) || AD_LINK.test(maskEmails(label.trim())) ? c.reason : undefined;
 }
 
 /** Whether a STORED screen held a form (judged from what the crawl recorded and left untapped there). */
@@ -636,8 +777,19 @@ export function storedSystemPicker(locatorValues: Array<string | undefined>, pla
 /** once: the way past a first-launch screen (a welcome, a tour, a notice): an app shows such a screen once, so a test taps it only when it is shown. */
 export interface CandidateTap { element: ScreenElement; reason: string; collapsed: number; siblings?: ScreenElement[]; once?: true }
 
-/** The navigation taps of a screen. Rows of one list template are collapsed to the first (the others lead to the same screen type). */
-export function candidateTaps(elements: ScreenElement[], allowWritePaths = false): { taps: CandidateTap[]; unvisited: Array<{ element: ScreenElement; kind: TapClass; reason: string }> } {
+/** What an element says, with spaces evened out and trailing separators dropped: how the words of an advertisement are compared. */
+const adWords = (e: ScreenElement): string => (e.text ?? e.description ?? e.innerText ?? '').replace(/\s+/g, ' ').replace(/[\s,;·|-]+$/, '').trim();
+/** A label long enough to be told apart from an ordinary control ("Directions", "Menu"): two words and 12 characters. */
+const adSpecific = (words: string): boolean => words.length >= 12 && /\S\s+\S/.test(words);
+
+/**
+ * The navigation taps of a screen. Rows of one list template are collapsed to the first (the others lead to the same screen type).
+ *
+ * earlierAds: what the advertisements on the pages of this screen read so far said (the `ads` of the call for the page
+ * before). A sponsored card is often taller than the part of it a page shows: once its "Sponsored" mark has scrolled
+ * away, its tiles and rows look like ordinary rows, and only their words still tie them to the advertisement.
+ */
+export function candidateTaps(elements: ScreenElement[], allowWritePaths = false, earlierAds: string[] = []): { taps: CandidateTap[]; unvisited: Array<{ element: ScreenElement; kind: TapClass; reason: string }>; ads: string[] } {
   const taps: CandidateTap[] = [];
   const unvisited: Array<{ element: ScreenElement; kind: TapClass; reason: string }> = [];
   const rowSeen = new Map<string, CandidateTap>();
@@ -645,9 +797,15 @@ export function candidateTaps(elements: ScreenElement[], allowWritePaths = false
   const form = holdsForm(elements);
   // A screen that says going on IS agreeing ("By continuing you agree to the Terms"): its ways forward agree to something.
   const agreeing = goingOnIsAgreeing(elements);
+  const pad = keypadKeys(elements);
+  const options = allowWritePaths ? new Set<ScreenElement>() : choiceRows(elements);
   for (const e of elements) {
     const said = (e.text ?? e.description ?? e.innerText ?? '').trim();
-    const c = form && e.clickable && isCommitLabel(said)
+    const c = pad.size && e.clickable && pad.has(said)
+      ? { kind: 'action' as const, reason: keypadReason(said) }
+      : options.has(e)
+      ? { kind: 'action' as const, reason: `"${said || (e.id ?? '').split('/').pop() || 'this row'}" is a row of a list of options with one selected: tapping it selects an option and changes a setting (write paths not allowed for this session)` }
+      : form && e.clickable && isCommitLabel(said)
       ? { kind: 'action' as const, reason: `"${said}" on a screen with a form saves what the form holds: never tapped by the crawl (it would submit data nobody typed)` }
       : agreeing && e.clickable && ONWARD_RANKS.some(([r, re]) => r > 0 && re.test(said))
       ? { kind: 'action' as const, reason: `"${said}" on a screen that says going on means agreeing: never tapped by the crawl (it would agree for the user)` }
@@ -674,11 +832,39 @@ export function candidateTaps(elements: ScreenElement[], allowWritePaths = false
   // tapped either. A favourites row with no label of its own can hold "Home, Add" and "Work, Add" tiles.
   const blocked = unvisited.filter((u) => u.element.clickable && u.element.bounds && (u.kind === 'action' || u.kind === 'destructive'));
   const adCards = unvisited.filter((u) => u.element.bounds && AD_MARK.test(u.element.text ?? u.element.description ?? u.element.innerText ?? ''));
-  const kept = taps.filter((t) => {
+  // What the advertisements say: the marked cards of this page, the pages before, and (below) whatever is found to be
+  // part of one. A tile of a sponsored carousel reads the same on the page where the card's mark is no longer in view.
+  const ads = new Set<string>([...earlierAds, ...elements.filter((e) => AD_MARK.test(e.text ?? e.description ?? e.innerText ?? '')).map(adWords)].filter(Boolean));
+  // Rows collapsed under a row that turns out to be part of an advertisement are rows in their own right: the next one
+  // takes its place and is judged in turn (an ordinary result below a sponsored one shares its row template).
+  const promoted: CandidateTap[] = [];
+  const partOfAd = (t: CandidateTap, own: string) => {
+    const words = adWords(t.element);
+    if (words) ads.add(words);
+    unvisited.push({ element: t.element, kind: 'action' as const, reason: `"${own}" is part of an advertisement, outside the app: not mapped` });
+    const [next, ...rest] = t.siblings ?? [];
+    if (next) promoted.push({ element: next, reason: t.reason, collapsed: rest.length, ...(rest.length ? { siblings: rest } : {}) });
+    return false;
+  };
+  const area = (r: [number, number, number, number]) => (r[2] - r[0]) * (r[3] - r[1]);
+  const within = (inner: [number, number, number, number], outer: [number, number, number, number]) => inner[0] >= outer[0] && inner[2] <= outer[2] && inner[1] >= outer[1] && inner[3] <= outer[3];
+  const inAdCard = (t: CandidateTap) => {
     const b = t.element.bounds;
+    if (!b) return undefined;
+    const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2;
+    return adCards.find((u) => u.element !== t.element && area(u.element.bounds!) > area(b) && u.element.bounds![0] <= cx && cx <= u.element.bounds![2] && u.element.bounds![1] <= cy && cy <= u.element.bounds![3]);
+  };
+  // First what lies in a marked card, so that the words are known whatever the order of the elements.
+  for (const t of taps) if (inAdCard(t) && adWords(t.element)) ads.add(adWords(t.element));
+  const keep = (t: CandidateTap): boolean => {
+    const b = t.element.bounds;
+    // The words of an advertisement, said again by a control of their own (a tile of a sponsored carousel, a row under
+    // the "Sponsored" mark): part of that advertisement wherever it is drawn. Only words specific enough to be the
+    // advertisement's own; a short label such as "Directions" is judged by where it is (below).
+    const said = adWords(t.element);
+    if (adSpecific(said) && [...ads].some((a) => a.includes(said)) && !inAdCard(t)) return partOfAd(t, (t.element.text ?? t.element.description ?? t.element.innerText ?? '').trim());
     if (!b) return true;
     const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2;
-    const area = (r: [number, number, number, number]) => (r[2] - r[0]) * (r[3] - r[1]);
     // Only a control SMALLER than the container: a control inside it, which takes the tap. A small control drawn inside a
     // larger write control receives its own tap.
     const hit = blocked.find((u) => u.element !== t.element && area(u.element.bounds!) < area(b) && u.element.bounds![0] <= cx && cx <= u.element.bounds![2] && u.element.bounds![1] <= cy && cy <= u.element.bounds![3]);
@@ -696,19 +882,36 @@ export function candidateTaps(elements: ScreenElement[], allowWritePaths = false
     // Inside an advertisement's card (a card that says "Sponsored" / "About this ad"): its photo tiles, headline rows and
     // Website / Menu buttons belong to the ad and lead out of the app, write paths or not (a read-only Google Maps run
     // followed an ad's headline row and queued its "Website" button).
-    const ad = !hit ? adCards.find((u) => u.element !== t.element && area(u.element.bounds!) > area(b) && u.element.bounds![0] <= cx && cx <= u.element.bounds![2] && u.element.bounds![1] <= cy && cy <= u.element.bounds![3]) : undefined;
-    if (ad) {
+    const ad = !hit ? inAdCard(t) : undefined;
+    if (ad) return partOfAd(t, (t.element.text ?? t.element.description ?? t.element.innerText ?? t.element.id ?? '').trim());
+    if (hit) {
       const own = (t.element.text ?? t.element.description ?? t.element.innerText ?? t.element.id ?? '').trim();
-      unvisited.push({ element: t.element, kind: 'action', reason: `"${own}" is part of an advertisement, outside the app: not mapped` });
+      const its = (hit.element.text ?? hit.element.description ?? hit.element.innerText ?? '').trim();
+      unvisited.push({ element: t.element, kind: hit.kind, reason: `"${own}": its centre is on "${its}", which is not tapped (${hit.reason})` });
       return false;
     }
-    if (!hit) return true;
-    const own = (t.element.text ?? t.element.description ?? t.element.innerText ?? t.element.id ?? '').trim();
-    const its = (hit.element.text ?? hit.element.description ?? hit.element.innerText ?? '').trim();
-    unvisited.push({ element: t.element, kind: hit.kind, reason: `"${own}": its centre is on "${its}", which is not tapped (${hit.reason})` });
-    return false;
-  });
-  return { taps: kept, unvisited };
+    // A button in a strip of action buttons under a list entry ("Directions · Call · Share"): the strip is not tapped
+    // because of the writes it holds, and a button beside those writes is a button, not a row of the list. It is judged
+    // by its own words, as the same button is on a screen without a list: read-only, a button whose effect is not known
+    // is recorded and not tapped (a "Directions" button in a results list was queued as a row, and one of an
+    // advertisement with it).
+    if (t.element.inList || t.element.row) {
+      const strip = blocked.find((u) => u.element !== t.element && area(u.element.bounds!) > area(b) && within(b, u.element.bounds!) && u.element.bounds![3] - u.element.bounds![1] <= 2 * (b[3] - b[1]));
+      const beside = strip && blocked.find((u) => u !== strip && u.element !== t.element && within(u.element.bounds!, strip.element.bounds!) && Math.min(u.element.bounds![3], b[3]) - Math.max(u.element.bounds![1], b[1]) >= (b[3] - b[1]) / 2);
+      if (beside) {
+        const alone = classifyTap({ ...t.element, inList: false, row: undefined, inNavigation: null }, allowWritePaths);
+        if (alone.kind !== 'navigation') {
+          unvisited.push({ element: t.element, kind: alone.kind, reason: alone.reason });
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  const kept = taps.filter(keep);
+  // (A promoted row can itself be part of the advertisement and promote the next.)
+  for (let i = 0; i < promoted.length; i++) if (keep(promoted[i])) kept.push(promoted[i]);
+  return { taps: kept, unvisited, ads: [...ads] };
 }
 
 // A first-launch screen (a welcome, "What's New", a feature tour, a privacy notice) is passed by its way forward, read-only
@@ -777,8 +980,37 @@ export function usableAndroidLocator<T extends { using: string; value: string }>
   return l.using === 'id' && !l.value.includes(':id/') ? { ...l, ...androidIdLocator(l.value) } : l;
 }
 
+/**
+ * A locator for an element whose id looks generated per item (looksGeneratedId): from the words it shows, inside the part
+ * of the id that stays ("tx." of "tx.<uuid>"), with as many of its texts as it takes to be the only match on the screen.
+ * Null when it shows no words (a row cut by the fold) or its words do not single it out: then the id is all there is.
+ */
+function generatedIdLocator(e: ScreenElement, platform: ExplorePlatform, all: ScreenElement[]): Locator | null {
+  const id = e.id!;
+  const at = UUID.test(id) ? id.search(UUID) : id.search(GENERATED_RUN);
+  const prefix = /['"]/.test(id.slice(0, at)) ? '' : id.slice(0, at);
+  const own = e.text ?? e.description;
+  const parts = (own ? [own] : e.innerParts).map((t) => t.trim()).filter((t) => t && !/['"]/.test(t));
+  if (!parts.length) return null;
+  const head = prefix ? `starts-with(@${platform === 'android' ? 'resource-id' : 'name'},'${prefix}')` : platform === 'android' && e.clickable ? "@clickable='true'" : '';
+  const node = !prefix && platform === 'ios' ? e.type : '*';
+  const says = (t: string) => (platform === 'android' ? `@text='${t}' or @content-desc='${t}'` : `@label='${t}' or @value='${t}'`);
+  const alike = (x: ScreenElement) => x !== e && (prefix ? (x.id ?? '').startsWith(prefix) : platform === 'android' ? x.clickable || !e.clickable : x.type === e.type);
+  const shows = (x: ScreenElement, t: string) => (own ? x.text === t || x.description === t : x.innerParts.includes(t));
+  for (let k = 1; k <= parts.length; k++) {
+    const used = parts.slice(0, k);
+    if (all.some((x) => alike(x) && used.every((t) => shows(x, t)))) continue;
+    const tests = used.map((t) => (own ? `[${says(t)}]` : `[.//*[${says(t)}]]`)).join('');
+    return { using: 'xpath', value: `//${node}${head ? `[${head}]` : ''}${tests}` };
+  }
+  return null;
+}
+
 export function locatorFor(e: ScreenElement, platform: ExplorePlatform, all?: ScreenElement[]): Locator | null {
   const quote = (s: string) => (s.includes("'") ? `"${s}"` : `'${s}'`);
+  // A generated id is not there on the next run: the element's words locate it, when they single it out. An id that IS
+  // the element's own words (iOS: the name falls back to the label, "Order 1733500000") is not generated: it stays.
+  if (e.id && e.id !== e.text && e.id !== e.description && looksGeneratedId(e.id)) { const byWords = generatedIdLocator(e, platform, all ?? [e]); if (byWords) return byWords; }
   // An id several elements share finds the FIRST of them. Apple Maps names every pinned tile "PinnedTile", so a tap on
   // "Nearby Transit" by that id would open the "Home, Add" tile's add-a-place flow. When the element is
   // not the first with its id, its label narrows the match; without a label it gets no locator (it is not tapped).
@@ -893,12 +1125,23 @@ function routeShape(n: { label: string; locator?: { using?: string; value: strin
   return `id:${rowIdOf(v)}`;
 }
 
+const DATE_WORD = /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs(?:day)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|q[1-4])\b|(?<![a-z])[\d$€£¥.,:/#%+–-]+(?![a-z])/gi;
+
+/** A title without its dates and numbers, in lower case ("" when nothing else is left). A number joined to a word
+ *  ("Menu12", "Level2") is part of a name and stays: those pages are told apart by it. */
+function titleKind(title?: string): string {
+  return (title ?? '').replace(DATE_WORD, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
 export function sameKindOfScreen(
-  a: { foreground: string | null; container?: string; elements: number; navigation: Array<{ label: string; locator?: { using?: string; value: string } | null; template?: string }>; notVisited: Array<{ kind: TapClass; label?: string }> },
-  b: { foreground: string | null; container?: string; elements: number; navigation: Array<{ label: string; locator?: { using?: string; value: string } | null; template?: string }>; notVisited: Array<{ kind: TapClass; label?: string }> },
+  a: { title?: string; foreground: string | null; container?: string; elements: number; navigation: Array<{ label: string; locator?: { using?: string; value: string } | null; template?: string }>; notVisited: Array<{ kind: TapClass; label?: string }> },
+  b: { title?: string; foreground: string | null; container?: string; elements: number; navigation: Array<{ label: string; locator?: { using?: string; value: string } | null; template?: string }>; notVisited: Array<{ kind: TapClass; label?: string }> },
 ): boolean {
   if (a.foreground !== b.foreground || (a.container ?? '') !== (b.container ?? '')) return false;
-  const kinds = (x: typeof a) => [...new Set(x.notVisited.map((n) => n.kind))].sort().join(',');
+  // A control of unknown effect or one that cannot be tapped (a disabled "Pending" chip on one transaction's detail screen)
+  // says nothing about the kind of screen: with write paths allowed it was the only control left untapped on the first
+  // row's screen, the second row's had none, and a list of transactions was followed row by row as a menu.
+  const kinds = (x: typeof a) => [...new Set(x.notVisited.map((n) => n.kind).filter((k) => k !== 'unknown'))].sort().join(',');
   if (kinds(a) !== kinds(b)) return false;
   // Two screens that list rows of the same template and hold the same other controls (by shape, not by text) are one kind,
   // however many rows each shows: two statements list other transactions (other merchant names, other counts), so their
@@ -918,6 +1161,13 @@ export function sameKindOfScreen(
   if (!x.size && !y.size) {
     const left = (s: typeof a) => new Set(s.notVisited.map((n) => baseLabel(n.label ?? '')).filter(Boolean));
     const p = left(a), q = left(b);
+    // Nothing on either screen but the way back (a statement, a receipt): the titles decide, once their dates and
+    // numbers are left out ("November 2026 statement" / "October 2026 statement"). With nothing to compare, three
+    // statements were judged three kinds and the list a menu.
+    if (!p.size && !q.size) {
+      const ka = titleKind(a.title), kb = titleKind(b.title);
+      return !!ka && ka === kb;
+    }
     let shared = 0;
     for (const l of p) if (q.has(l)) shared++;
     return shared >= 1 && shared / Math.min(p.size, q.size) >= 0.6;
@@ -1084,6 +1334,16 @@ export function dataChange(before: ScreenElement[], after: ScreenElement[]): str
     const rx = rest(x), ry = rest(y);
     if ((rx.size || ry.size) && ![...rx].some((w) => ry.has(w))) continue;
     return `"${words(b).slice(0, 60)}" became "${words(e).slice(0, 60)}"`;
+  }
+  // A selected mark that moved from one row of a list of options to another: the tap chose another option. Rows that
+  // are in both reads, one above the other (a strip of tabs or chips side by side shows another view, not another setting).
+  const optionKey = (e: ScreenElement) => `${e.id ?? e.type}|${words(e)}`;
+  const optionRows = (els: ScreenElement[]) => els.filter((e) => e.clickable && !e.inNavigation && !e.checkable && (e.inList || !!e.row) && words(e));
+  const rowsBefore = new Map(optionRows(before).map((e) => [optionKey(e), e])), rowsAfter = new Map(optionRows(after).map((e) => [optionKey(e), e]));
+  const gained = [...rowsAfter].find(([k, e]) => e.selected && rowsBefore.has(k) && !rowsBefore.get(k)!.selected);
+  const lost = [...rowsBefore].find(([k, e]) => e.selected && rowsAfter.has(k) && !rowsAfter.get(k)!.selected);
+  if (gained && lost && gained[1].bounds?.[1] !== rowsAfter.get(lost[0])!.bounds?.[1]) {
+    return `the selection moved from "${words(lost[1]).slice(0, 60)}" to "${words(gained[1]).slice(0, 60)}"`;
   }
   const had = new Set(before.map(words));
   const message = after.find((e) => { const t = words(e); return t && !had.has(t) && t.length <= 80 && WROTE_MESSAGE.test(t); });

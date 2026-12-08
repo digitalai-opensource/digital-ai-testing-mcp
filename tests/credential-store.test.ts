@@ -260,6 +260,8 @@ describe('profile-loader with the store', () => {
     expect(getActiveAccessKey()).toBe(KEY_B);
     expect(loneAccessKeyNote()).toMatch(/without DIGITAL_AI_BASE_URL[\s\S]*saved profile "bravo"/);
     expect(loneAccessKeyNote()).not.toContain(KEY_ENV);
+    // The running server speaks about its start in the past: the active profile may be another one by now.
+    expect(loneAccessKeyNote(true)).toMatch(/ignored it and STARTED on the saved profile "bravo"/);
   });
 
   it('only DIGITAL_AI_ACCESS_KEY set and no usable store profile: setup mode names the URL', () => {

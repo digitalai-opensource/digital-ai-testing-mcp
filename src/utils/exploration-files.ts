@@ -7,25 +7,12 @@
  * like an e-mail address (for example an account screen titled with the signed-in user's address) is masked.
  */
 import type { Manifest, ManifestScreen } from '../api/app-crawl.js';
-import { similarScreen, usableAndroidLocator } from './app-exploration.js';
+import { similarScreen, usableAndroidLocator, holdsEmail, maskEmailsDeep } from './app-exploration.js';
 import { proposeFlows } from './exploration-flows.js';
 
 export const EXPLORATION_FILE_VERSION = 1;
-const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 
-const hasEmail = (t: string) => new RegExp(EMAIL.source).test(t);
 const isLocator = (v: object): v is { using: string; value: string } => typeof (v as { using?: unknown }).using === 'string' && typeof (v as { value?: unknown }).value === 'string';
-
-/**
- * Masks e-mail addresses in the TEXT of the map (titles, labels, notes). A locator is never rewritten: a locator with
- * "<email>" in it finds nothing, and a test or a resume would wait for an element that does not exist.
- */
-function mask<T>(v: T): T {
-  if (typeof v === 'string') return v.replace(EMAIL, '<email>') as T;
-  if (Array.isArray(v)) return v.map(mask) as T;
-  if (v && typeof v === 'object') return (isLocator(v) ? v : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, mask(x)]))) as T;
-  return v;
-}
 
 /**
  * Takes every locator that holds an e-mail address out of a map (in place), so the exported file holds none and no
@@ -33,7 +20,7 @@ function mask<T>(v: T): T {
  * locator (it is then listed, never tapped), and a screen whose route passes through such a step has no usable route.
  */
 function dropAddressLocators(m: Manifest): void {
-  const bad = (l: { value: string } | null | undefined) => !!l && hasEmail(l.value);
+  const bad = (l: { value: string } | null | undefined) => !!l && holdsEmail(l.value);
   for (const s of m.screens) {
     s.assertable = s.assertable.filter((a) => !bad(a.locator));
     for (const n of s.navigation) {
@@ -51,11 +38,20 @@ function dropAddressLocators(m: Manifest): void {
 
 export interface ExplorationFile extends Manifest { jobId: string; fileVersion: number; exportedAt: string }
 
-/** The map as written into the user's project: the job id, a format version, and no e-mail addresses. */
-export function exportManifest(m: Manifest, jobId: string, now = new Date()): ExplorationFile {
+/**
+ * A copy of a map with no e-mail address in it: locators that hold one are taken out and every text is masked. This is
+ * the form in which a map is SHOWN or written into a project. The server's own saved map stays as recorded, since a
+ * resume and go_to_screen replay its locators.
+ */
+export function withoutAddresses(m: Manifest): Manifest {
   const copy = structuredClone(m);
   dropAddressLocators(copy);
-  return { fileVersion: EXPLORATION_FILE_VERSION, jobId, exportedAt: now.toISOString(), ...mask(copy) };
+  return maskEmailsDeep(copy);
+}
+
+/** The map as written into the user's project: the job id, a format version, and no e-mail addresses. */
+export function exportManifest(m: Manifest, jobId: string, now = new Date()): ExplorationFile {
+  return { fileVersion: EXPLORATION_FILE_VERSION, jobId, exportedAt: now.toISOString(), ...withoutAddresses(m) };
 }
 
 /** A map read from a file: checked for the fields every tool relies on. Throws with what is missing. */
@@ -103,7 +99,20 @@ export interface MapComparison {
   /** Accepted flows whose screen the new run did not reach (route left to follow): unverified there, not broken. */
   flowsUnverified: Array<{ id: string; title: string; why: string }>;
   sameDevice: boolean;
+  /** Locator pairs not compared, over all screens: their ids are generated per run. */
+  generatedIdsIgnored: number;
   notes: string[];
+}
+
+/**
+ * An id the app makes anew on every run (a list row's "tx.<uuid>"): it holds a UUID, a hex run of 16 or more with a
+ * digit in it, or 8 or more digits. Two maps of ONE build listed about 70 "changed locators" that were only such ids.
+ * Local to the comparison; a shared check of the same kind in app-exploration.ts can replace it.
+ */
+export function generatedId(value: string): boolean {
+  return /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(value)
+    || (value.match(/[0-9a-f]{16,}/gi) ?? []).some((run) => /\d/.test(run))
+    || /\d{8,}/.test(value);
 }
 
 const routeLabel = (l: string) => l.replace(/ \(\+\d+ similar rows\)$/, '');
@@ -142,15 +151,21 @@ export function compareManifests(a: Manifest, aId: string, b: Manifest, bId: str
   }
   const screensAdded = b.screens.filter((o) => !used.has(o)).map((o) => o.title);
   const changed: ScreenChange[] = [];
+  let generatedIdsIgnored = 0;
   for (const [s, o] of pairs) {
     const r = diff(s.navigation.map((n) => routeLabel(n.label)), o.navigation.map((n) => routeLabel(n.label)));
     const locs = new Map<string, string>();
     for (const n of [...s.navigation, ...s.notVisited]) if (n.locator) locs.set(routeLabel(n.label), n.locator.value);
     const locatorsChanged: ScreenChange['locatorsChanged'] = [];
+    let generated = 0;
     for (const n of [...o.navigation, ...o.notVisited]) {
       const before = locs.get(routeLabel(n.label));
-      if (before && n.locator && before !== n.locator.value) locatorsChanged.push({ label: routeLabel(n.label), before, after: n.locator.value });
+      if (!before || !n.locator || before === n.locator.value) continue;
+      // A per-run id on either side says nothing about the build: counted, not listed.
+      if (generatedId(before) || generatedId(n.locator.value)) { generated++; continue; }
+      locatorsChanged.push({ label: routeLabel(n.label), before, after: n.locator.value });
     }
+    generatedIdsIgnored += generated;
     const fieldsOf = (x: ManifestScreen) => x.notVisited.filter((n) => n.kind === 'input' || n.kind === 'choice').map((n) => n.field ?? n.label);
     const f = diff(fieldsOf(s), fieldsOf(o));
     const optionsChanged: ScreenChange['optionsChanged'] = [];
@@ -184,6 +199,6 @@ export function compareManifests(a: Manifest, aId: string, b: Manifest, bId: str
   return {
     before: { jobId: aId, version: a.app.version, device: a.device.name, screens: a.screens.length },
     after: { jobId: bId, version: b.app.version, device: b.device.name, screens: b.screens.length },
-    screensAdded, screensGone, screensNotReached, changed, flowsAffected, flowsUnverified, sameDevice, notes,
+    screensAdded, screensGone, screensNotReached, changed, flowsAffected, flowsUnverified, sameDevice, generatedIdsIgnored, notes,
   };
 }

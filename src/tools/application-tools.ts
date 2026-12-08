@@ -1,4 +1,5 @@
-import { olderSdk, olderSdkAdvice } from '../utils/older-sdk.js';
+import { olderSdk, olderSdkAdvice, queryVersionOfSdk } from '../utils/older-sdk.js';
+import { learnedMinSdk, androidBelowSdk, learnedMinSdkNote } from '../utils/app-min-sdk.js';
 import { z } from 'zod';
 import { osTypeLower } from '../utils/schema.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -14,7 +15,10 @@ import {
   uninstallApplicationByPackage,
   uninstallApplicationByPackageFromDevices,
   extractLanguageFiles,
+  rememberOlderSdk,
+  installFailureAdvice,
 } from '../api/applications.js';
+import { getAllDevices } from '../api/devices.js';
 import { getDevicesInDeviceGroup } from '../api/device-groups.js';
 import { getMyAccountInfo } from '../api/users.js';
 import { listActiveSessions } from '../api/webdriver.js';
@@ -28,8 +32,8 @@ import { applyMaxResults, appendTruncationNotice, withPaging } from '../utils/pa
 import { formatApplicationList, appUploadedAt } from '../utils/response-formatter.js';
 import { outputFormatParam, respond } from '../utils/output-format.js';
 import { commandPayload, PLAINTEXT_KEY_WARNING } from '../utils/command-payload.js';
-import { getActiveAccessKey, getActiveUrl, getActiveAuthScheme } from '../api/client.js';
-import { peekActiveAccessInfo } from '../api/access-level.js';
+import { getActiveAccessKey, getActiveUrl, getActiveAuthScheme, getActiveProfileName } from '../api/client.js';
+import { peekActiveAccessInfo, getAccessInfo } from '../api/access-level.js';
 import { isKnownNotCloudAdmin } from '../utils/access-level.js';
 import { missingBuildText } from '../utils/missing-build.js';
 
@@ -122,6 +126,137 @@ export async function projectNoteFor(app: App): Promise<string | undefined> {
     'Never switch_environment on your own.';
 }
 
+/**
+ * After an install of an Android build that has a unique name: a later session that names only the package gets the
+ * newest upload of that package, which may be another build. '' when the record cannot be read (the install stands).
+ */
+async function keepThisBuildNote(applicationId: number): Promise<string> {
+  try {
+    const app = await getApplicationInfo(applicationId);
+    if (app.osType !== 'ANDROID' || !app.packageName || !app.uniqueName) return '';
+    return `\nA later session with app "cloud:${app.packageName}" installs the newest upload of that package, not necessarily ` +
+      `this build; to keep this build use app "cloud:uniqueName=${app.uniqueName}".`;
+  } catch {
+    return '';
+  }
+}
+
+/** A record created this long before the upload call is an earlier upload, not this one (room for clock difference). */
+const EARLIER_UPLOAD_MS = 2 * 60_000;
+const MOCK_OPTIONS = ['camera', 'touchId', 'networkCaptureSupport'] as const;
+
+/**
+ * The ids the repository holds before an upload that sets one of the mock options, so the answer can tell a reused
+ * record from a new one without comparing clocks. WHY: the platform's `created` flag is true for a reused record too
+ * (probed: the same build uploaded twice under one unique name answered `created: true` and the same id both times),
+ * and this machine's clock can differ from the platform's by minutes. Undefined when no option was passed or the list
+ * cannot be read; the note then falls back to the record's creation time.
+ */
+export async function heldBeforeUpload(asked: { camera?: boolean; touchId?: boolean; networkCaptureSupport?: boolean }): Promise<Set<string> | undefined> {
+  if (!MOCK_OPTIONS.some((k) => asked[k] !== undefined)) return undefined;
+  try {
+    return new Set((await getApplications()).map((a) => String(a.id)));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * After an upload that asked for camera, touchId or networkCaptureSupport: the platform answers an upload of a build it
+ * already holds under the same unique name with the EXISTING record and keeps that record's options, so `camera: true`
+ * on a second upload left cameraSupport false and the injected image never showed. The record has no field for touchId,
+ * so a record the repository already held is the only sign there (`heldBefore`, else a creation time well before the
+ * upload). One lookup, only when one of the options was passed; '' when nothing is wrong or the record cannot be read.
+ */
+export async function keptOptionsNote(
+  applicationId: number | string,
+  asked: { camera?: boolean; touchId?: boolean; networkCaptureSupport?: boolean },
+  uploadStartedAt: number,
+  heldBefore?: Set<string>,
+): Promise<string> {
+  const passed = MOCK_OPTIONS.filter((k) => asked[k] !== undefined);
+  if (!passed.length) return '';
+  try {
+    const app = await getApplicationInfo(Number(applicationId));
+    const cameraMissing = asked.camera === true && app.cameraSupport === false;
+    const earlier = heldBefore
+      ? heldBefore.has(String(applicationId))
+      : typeof app.createdAt === 'number' && app.createdAt > 0 && app.createdAt < uploadStartedAt - EARLIER_UPLOAD_MS;
+    if (!cameraMissing && !earlier) return '';
+    return `⚠️ The repository already held this build and kept its earlier options${cameraMissing ? ' (camera support is off)' : ''}: ` +
+      `${passed.join(', ')} from this upload ${passed.length === 1 ? 'does' : 'do'} not apply. Upload it under a new uniqueName, or delete this record first (delete_application), then upload again.`;
+  } catch {
+    return '';
+  }
+}
+
+type InstallAnswer = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+type InstallOptions = Parameters<typeof installApplication>[1];
+/** One install the platform is working on or has answered. `answer` never rejects: a failure is an answer too. */
+interface InstallJob { answer: Promise<InstallAnswer>; startedAt: number; settledAt?: number }
+
+/**
+ * Installs by what was asked (cloud, build, devices, options). An install can take two or three minutes and some MCP
+ * clients give up on a tool call after about a minute: they never saw the result and started the install again while
+ * it was still running. So the tool answers early and the same call, repeated, collects the result.
+ */
+const installJobs = new Map<string, InstallJob>();
+/** A settled result nobody collected is dropped after this long. */
+const INSTALL_RESULT_KEEP_MS = 10 * 60_000;
+
+/** How long install_application waits before it answers "still running" (INSTALL_ANSWER_AFTER_MS, default 50 s). */
+export function installAnswerAfterMs(env: NodeJS.ProcessEnv = process.env): number {
+  const set = Number(env.INSTALL_ANSWER_AFTER_MS);
+  return Number.isFinite(set) && set > 0 ? set : 50_000;
+}
+
+/** Tests only: forget installs that are running or not collected. */
+export function clearInstallJobsForTests(): void {
+  installJobs.clear();
+}
+
+function installJobKey(applicationId: number, o: InstallOptions): string {
+  const list = (o.devicesList ?? '').split(',').map((d) => d.trim()).filter(Boolean).sort().join(',');
+  // The profile too: two profiles of one cloud are two projects, and one must not collect the other's result.
+  return [getActiveUrl(), getActiveProfileName(), applicationId, (o.deviceId ?? '').trim(), list, !!o.allDevices, !!o.instrument, !!o.keepData].join('|');
+}
+
+function installErrorAnswer(msg: string): InstallAnswer {
+  let hint = '';
+  if (msg.includes("long parameter 'deviceId' is invalid")) {
+    hint = ' — deviceId must be the numeric platform ID (e.g. 12345), not the device serial number. ' +
+      'Pass the serial as deviceId and this tool will resolve it, or use list_devices(@serialNumber=\'...\') to look up the ID.';
+  } else if (olderSdk(msg) || installFailureAdvice(msg)) {
+    // installApplication already added what to do; the generic 400 advice (assign, retry) would contradict it.
+  } else if (msg.includes('400')) {
+    hint = ' — 400 errors on install usually mean the app is not assigned to the target device\'s project ' +
+      '(call assign_app_to_project(projectId, applicationId) and retry), or the device is currently reserved ' +
+      '(e.g. by an rdb tunnel or an inspection session — release it first).';
+  }
+  return { content: [{ type: 'text', text: `Error: ${msg}${hint}` }], isError: true };
+}
+
+/**
+ * The platform call and everything that follows from its result (what an older-SDK failure teaches, the advice, the
+ * note on keeping this build), so it all happens whether or not a caller is still waiting. Never rejects.
+ */
+async function runInstall(applicationId: number, options: InstallOptions): Promise<InstallAnswer> {
+  try {
+    const result = await installApplication(applicationId, options);
+    const lines = Object.entries(result).map(([device, status]) => `  • Device ${device}: ${status}`);
+    const sdk = Object.values(result).map((st) => olderSdk(String(st))).find(Boolean);
+    if (sdk) await rememberOlderSdk(applicationId, sdk.needs);
+    return {
+      content: [{
+        type: 'text',
+        text: `✅ Install results for app ${applicationId}:\n${lines.join('\n')}${sdk ? `\n${olderSdkAdvice(sdk)}` : await keepThisBuildNote(applicationId)}`,
+      }],
+    };
+  } catch (e) {
+    return installErrorAnswer((e as Error).message ?? String(e));
+  }
+}
+
 export function registerApplicationTools(server: McpServer): void {
   server.tool(
     'list_applications',
@@ -195,6 +330,12 @@ export function registerApplicationTools(server: McpServer): void {
         const project = await activeProjectOf();
         const scope = allProjects ? undefined : await projectScope(apps, project);
         if (scope) apps = scope.apps;
+        // allProjects under a project role's key answered with that one project's builds (or none) and no word why.
+        const access = allProjects ? await getAccessInfo().catch(() => undefined) : undefined;
+        const ownProject = project?.name ?? access?.projectName;
+        const oneProjectNote = access && isKnownNotCloudAdmin(access.level)
+          ? `This key sees one project${ownProject ? ` ("${ownProject}")` : ''}: allProjects lists only its builds.`
+          : undefined;
         if (sortBy) {
           apps = [...apps].sort((a, b) => {
             if (sortBy === 'createdAt') {
@@ -228,10 +369,10 @@ export function registerApplicationTools(server: McpServer): void {
           })),
           ...(hidden && project ? { projectsNote: HIDDEN_PROJECTS_NOTE(project.name) } : {}),
           ...(scope && { scope: scope.info }),
+          ...(oneProjectNote && { allProjectsNote: oneProjectNote }),
           _testCreationGuidance: testCreationGuidance(),
         };
-        if (paged.total === 0) {
-          structured._storeInstallGuidance = {
+        const storeGuide = paged.total === 0 ? {
             appNotInRepository: true,
             requested: nameContains ?? packageName ?? bundleIdentifier ?? uniqueName ?? null,
             doNotSubstitute:
@@ -243,10 +384,13 @@ export function registerApplicationTools(server: McpServer): void {
             iosFlow: 'start_inspection_session(no appId) → launch_app(packageName:"com.apple.AppStore") — itms-apps:// deep links are not supported on Appium Grid iOS, use launch_app instead → take_inspection_screenshot — if consent/onboarding screen with disabled buttons appears, stop session and use open_mobile_studio for manual interaction → user taps GET (Face ID/Touch ID cannot be automated). iOS numeric App Store ID is in the apps.apple.com URL after /id.',
             iosAuthNote: 'iOS install requires human confirmation (Face ID, Touch ID, or Apple ID password) — cannot be automated. Use open_mobile_studio to hand control to the user for the GET tap.',
             repositoryNote: 'Installing from the store adds the app to that device only. It will not appear in list_applications and cannot be pushed to other devices via install_application.',
-          };
-        }
+        } : undefined;
+        if (storeGuide) structured._storeInstallGuidance = storeGuide;
         const humanText = appendTruncationNotice(
-          `${scope ? `${scope.info.note}\n\n` : ''}${hidden && project ? `${HIDDEN_PROJECTS_NOTE(project.name)}\n\n` : ''}Found ${paged.total} application(s):\n\n${formatApplicationList(paged.items)}`,
+          `${scope ? `${scope.info.note}\n\n` : ''}${oneProjectNote ? `${oneProjectNote}\n\n` : ''}${hidden && project ? `${HIDDEN_PROJECTS_NOTE(project.name)}\n\n` : ''}Found ${paged.total} application(s):\n\n${formatApplicationList(paged.items)}` +
+          // The steps live here, not in the server instructions: some clients cut those at 4,096 characters and some drop them.
+          (storeGuide ? `\n\nAPP NOT IN REPOSITORY: ${storeGuide.doNotSubstitute} ${storeGuide.suggestion}\n` +
+            `Android: ${storeGuide.androidFlow}\niOS: ${storeGuide.iosFlow}\n${storeGuide.repositoryNote}` : ''),
           paged
         );
         return respond(outputFormat, withPaging(structured, paged), humanText);
@@ -319,8 +463,8 @@ export function registerApplicationTools(server: McpServer): void {
           : 'Absolute path inside the MCP container (not the host path). Volume-mount the directory first. Example: /uploads/MyApp.apk'
       ),
       uniqueName: z.string().optional().describe('A short unique alias for this app (optional).'),
-      camera: z.boolean().optional().describe('Enable camera support instrumentation.'),
-      touchId: z.boolean().optional().describe('Enable Touch ID support (iOS).'),
+      camera: z.boolean().optional().describe('Camera support: inject_camera_image needs it.'),
+      touchId: z.boolean().optional().describe('Biometric mocking (Touch ID / Face ID on iOS, fingerprint on Android): mock_authentication needs it.'),
       project: z.string().optional().describe('Project name to assign the app to. Cloud Admin only — project keys upload to their assigned project; this param is ignored.'),
       uuid: z.string().optional().describe('iOS provisioning profile UUID for signing.'),
       fixKeychainAccess: z.boolean().optional().describe('Fix keychain access for iOS.'),
@@ -370,6 +514,8 @@ export function registerApplicationTools(server: McpServer): void {
             ? (JSON.parse(installAttributesMDM) as Record<string, unknown>)
             : undefined,
         };
+        const startedAt = Date.now();
+        const heldBefore = await heldBeforeUpload(rest);
         const result = await uploadApplication(filePath, uploadParams);
         const text = [
           result.created ? '✅ Application uploaded successfully.' : '✅ Application updated (existing version replaced).',
@@ -377,6 +523,7 @@ export function registerApplicationTools(server: McpServer): void {
           result.name ? `Name: ${result.name}` : '',
           result.buildVersion ? `Build Version: ${result.buildVersion}` : '',
           result.releaseVersion ? `Release Version: ${result.releaseVersion}` : '',
+          await keptOptionsNote(result.id, rest, startedAt, heldBefore),
         ]
           .filter(Boolean)
           .join('\n');
@@ -393,8 +540,8 @@ export function registerApplicationTools(server: McpServer): void {
     {
       url: z.string().describe('Direct, stable artifact URL reachable by the Digital.ai platform server. Must not redirect or require authentication.'),
       uniqueName: z.string().optional().describe('A short unique alias for this app.'),
-      camera: z.boolean().optional().describe('Enable camera support.'),
-      touchId: z.boolean().optional().describe('Enable Touch ID support (iOS).'),
+      camera: z.boolean().optional().describe('Camera support: inject_camera_image needs it.'),
+      touchId: z.boolean().optional().describe('Biometric mocking (Touch ID / Face ID on iOS, fingerprint on Android): mock_authentication needs it.'),
       project: z.string().optional().describe('Project name to assign the app to. Cloud Admin only — project keys upload to their assigned project; this param is ignored.'),
       uuid: z.string().optional().describe('iOS provisioning profile UUID.'),
       fixKeychainAccess: z.boolean().optional().describe('Fix keychain access (iOS).'),
@@ -406,12 +553,15 @@ export function registerApplicationTools(server: McpServer): void {
     },
     async ({ url, ...rest }) => {
       try {
+        const startedAt = Date.now();
+        const heldBefore = await heldBeforeUpload(rest);
         const result = await uploadApplicationFromUrl(url, rest);
         const text = [
           result.created ? '✅ Application fetched and uploaded.' : '✅ Application updated from URL.',
           `App ID: ${result.id}`,
           result.name ? `Name: ${result.name}` : '',
           result.buildVersion ? `Build: ${result.buildVersion}` : '',
+          await keptOptionsNote(result.id, rest, startedAt, heldBefore),
         ]
           .filter(Boolean)
           .join('\n');
@@ -458,8 +608,8 @@ export function registerApplicationTools(server: McpServer): void {
       project: z.string().optional().describe(
         'Project name to assign the app to. Cloud Admin only — project keys upload to their assigned project; this param is ignored.'
       ),
-      camera: z.boolean().optional().describe('Enable camera support instrumentation.'),
-      touchId: z.boolean().optional().describe('Enable Touch ID support (iOS).'),
+      camera: z.boolean().optional().describe('Camera support: inject_camera_image needs it.'),
+      touchId: z.boolean().optional().describe('Biometric mocking (Touch ID / Face ID on iOS, fingerprint on Android): mock_authentication needs it.'),
       uuid: z.string().optional().describe('iOS provisioning profile UUID for signing.'),
       fixKeychainAccess: z.boolean().optional().describe('Fix keychain access for iOS.'),
       allowResign: z.boolean().optional().describe('Allow app re-signing for iOS.'),
@@ -637,7 +787,8 @@ export function registerApplicationTools(server: McpServer): void {
     'while a device is reserved via an rdb tunnel. ' +
     'PREREQUISITE: The app must be assigned to a project that contains the target device. ' +
     'If you get a 400 error, call assign_app_to_project(projectId, applicationId) first, then retry. ' +
-    'For Android, use keepData: true to upgrade the app without losing existing app data.',
+    'For Android, use keepData: true to upgrade the app without losing existing app data. ' +
+    'A long install answers "still running" after about 50 s: call again with the same arguments to get the result (no second install is started).',
     {
       applicationId: z.number().describe('The numeric application ID.'),
       deviceId: z.string().optional().describe('Single device to install on — numeric platform ID, serial number/UDID, or unambiguous device name. Serials are resolved to the numeric ID automatically.'),
@@ -675,37 +826,62 @@ export function registerApplicationTools(server: McpServer): void {
           const resolved = await resolveDevice(deviceId);
           resolvedDeviceId = resolved.id;
         }
-        const result = await installApplication(applicationId, {
-          deviceId: resolvedDeviceId,
-          devicesList,
-          allDevices,
-          instrument,
-          keepData,
-        });
-        const lines = Object.entries(result).map(([device, status]) => `  • Device ${device}: ${status}`);
-        const sdk = Object.values(result).map((st) => olderSdk(String(st))).find(Boolean);
+        // A build an earlier install showed to need a newer Android: the same failed install is not paid for again.
+        const learned = resolvedDeviceId && !devicesList && !allDevices ? learnedMinSdk(getActiveUrl(), applicationId) : undefined;
+        if (learned) {
+          // A device whose record or version cannot be read is not refused: the platform decides.
+          const device = await getAllDevices().then((l) => l.find((d) => String(d.id) === String(resolvedDeviceId).trim())).catch(() => undefined);
+          if (device && /android/i.test(device.deviceOs ?? '') && androidBelowSdk(device.osVersion, learned.sdk)) {
+            const major = queryVersionOfSdk(learned.sdk)?.major;
+            const note = learnedMinSdkNote(learned);
+            return {
+              content: [{
+                type: 'text',
+                text: `Not installed: ${note}; ${device.deviceName} has Android ${device.osVersion}. ` +
+                  `Pick a newer device (find_available_device with applicationId ${applicationId}${major ? ` or osVersion "${major}"` : ''}), ` +
+                  'or install an older build of the app that supports this device.',
+              }],
+              isError: true,
+            };
+          }
+        }
+        // The same install still running, or settled and not collected yet, is joined: a repeat call never starts a second one.
+        const now = Date.now();
+        for (const [k, j] of installJobs) if (j.settledAt && now - j.settledAt > INSTALL_RESULT_KEEP_MS) installJobs.delete(k);
+        const options = { deviceId: resolvedDeviceId, devicesList, allDevices, instrument, keepData };
+        const key = installJobKey(applicationId, options);
+        let job = installJobs.get(key);
+        const joined = !!job;
+        if (!job) {
+          const started: InstallJob = { answer: runInstall(applicationId, options), startedAt: now };
+          void started.answer.then(() => { started.settledAt = Date.now(); });
+          installJobs.set(key, started);
+          job = started;
+        }
+        let timer: NodeJS.Timeout | undefined;
+        const waited = new Promise<null>((r) => { timer = setTimeout(() => r(null), installAnswerAfterMs()); });
+        const answer = await Promise.race([job.answer, waited]);
+        clearTimeout(timer);
+        if (answer) {
+          // Handed over once: the next same call is a new install.
+          if (installJobs.get(key) === job) installJobs.delete(key);
+          if (!joined) return answer;
+          // A result an earlier call started: said, so a call meant as a NEW install (the result was never collected)
+          // is not read as one that just ran.
+          const ago = Math.max(1, Math.round((Date.now() - job.startedAt) / 1000));
+          const note = `This is the result of the install an earlier call started ${ago} s ago; nothing was installed by this call. The same call again starts a new install.`;
+          return { ...answer, content: [...answer.content, { type: 'text' as const, text: note }] };
+        }
+        const where = deviceId ? `device ${deviceId}` : devicesList ? `devices ${devicesList}` : 'all matching devices';
         return {
-          content: [
-            {
-              type: 'text',
-              text: `✅ Install results for app ${applicationId}:\n${lines.join('\n')}${sdk ? `\n${olderSdkAdvice(sdk)}` : ''}`,
-            },
-          ],
+          content: [{
+            type: 'text',
+            text: `⏳ The install of app ${applicationId} is still running on ${where}. Call install_application again with the same ` +
+              'arguments in about 30 s to get the result. Do not start it on another device meanwhile.',
+          }],
         };
       } catch (e) {
-        const msg = (e as Error).message ?? String(e);
-        let hint = '';
-        if (msg.includes("long parameter 'deviceId' is invalid")) {
-          hint = ' — deviceId must be the numeric platform ID (e.g. 12345), not the device serial number. ' +
-            'Pass the serial as deviceId and this tool will resolve it, or use list_devices(@serialNumber=\'...\') to look up the ID.';
-        } else if (olderSdk(msg)) {
-          // installApplication already added what to do; the generic 400 advice (assign, retry) would contradict it.
-        } else if (msg.includes('400')) {
-          hint = ' — 400 errors on install usually mean the app is not assigned to the target device\'s project ' +
-            '(call assign_app_to_project(projectId, applicationId) and retry), or the device is currently reserved ' +
-            '(e.g. by an rdb tunnel or an inspection session — release it first).';
-        }
-        return { content: [{ type: 'text', text: `Error: ${msg}${hint}` }], isError: true };
+        return installErrorAnswer((e as Error).message ?? String(e));
       }
     }
   );

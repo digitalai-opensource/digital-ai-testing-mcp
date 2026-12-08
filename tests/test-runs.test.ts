@@ -198,6 +198,18 @@ describe('get_test_run_command', () => {
     assert.deepEqual(hits, [], 'a command generator never calls the API');
   });
 
+  // -Form exists from PowerShell 6.1; Windows PowerShell 5.1 rejects the command, and the answer did not say so.
+  it('the PowerShell command says which PowerShell it needs', async () => {
+    const args = { executionType: 'MAESTRO', cloudAppId: 27982153, testsPath: 'C:\\work\\flows.zip', deviceQueries: [Q] };
+    const win = JSON.parse((await call('get_test_run_command', { ...args, localPlatform: 'windows', outputFormat: 'json' })).text);
+    assert.match(win.psCommand, /-Form \$form/);
+    assert.match(win.psNote, /PowerShell 6\.1 or later.*5\.1 rejects it.*curlCommand/);
+    const linux = JSON.parse((await call('get_test_run_command', { ...args, localPlatform: 'linux', outputFormat: 'json' })).text);
+    assert.equal(linux.psNote, undefined, 'no PowerShell command, no note');
+    const human = (await call('get_test_run_command', { ...args, localPlatform: 'windows', outputFormat: 'human' })).text;
+    assert.match(human, /PowerShell 6\.1 or later/);
+  });
+
   it('Espresso: sends the androidTest APK as testApp and passes useUIAutomator through', async () => {
     const { res, text } = await call('get_test_run_command', {
       executionType: 'ESPRESSO', appPath: 'C:\\work\\app-debug.apk', testsPath: 'C:\\work\\app-debug-androidTest.apk',

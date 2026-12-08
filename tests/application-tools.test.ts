@@ -7,7 +7,7 @@
  */
 import { describe, it, beforeAll, afterAll } from 'vitest';
 import assert from 'node:assert/strict';
-import { registerApplicationTools } from '../src/tools/application-tools.js';
+import { registerApplicationTools, installAnswerAfterMs, clearInstallJobsForTests } from '../src/tools/application-tools.js';
 import { startStubApi, connectTools, reply, type StubApi, type ToolClient } from './helpers/offline.js';
 import { setAccessLevelOverrideForTests } from '../src/utils/access-level.js';
 import { missingBuildText } from '../src/utils/missing-build.js';
@@ -38,17 +38,42 @@ let account: unknown; // my-account-info answer; unset = the platform did not an
 
 let api: StubApi;
 let tools: ToolClient;
+/** Records the stub's application list holds besides APPS: builds the repository held before an upload. */
+let heldByRepository: number[] = [];
 
 beforeAll(async () => {
   api = await startStubApi((req) => {
     if (req.path === '/api/v1/users/my-account-info') return account ? { status: 'SUCCESS', data: account } : undefined;
+    // A slow install: the platform answers only when the install is done (30, 32: success; 31: the device was taken).
+    const install = /^\/api\/v1\/applications\/(\d+)\/install$/.exec(req.path);
+    if (install) {
+      return new Promise((r) => setTimeout(() => r(install[1] === '31'
+        ? reply(400, { status: 'ERROR', code: 'BAD_REQUEST', message: 'Device is not available' })
+        : { status: 'SUCCESS', code: 'OK', data: { [req.query.get('deviceId') ?? 'all']: 'Installed successfully' } }), 400));
+    }
+    // Uninstall reads its parameters from the query string, as the platform does: a JSON body alone is refused.
+    if (/\/uninstall(-by-packageName(-devices)?)?$/.test(req.path)) {
+      return req.query.get('deviceId') || req.query.get('devicesList')
+        ? { status: 'SUCCESS', code: 'OK', data: { [req.query.get('deviceId') ?? 'all']: 'Uninstalled' } }
+        : reply(400, { status: 'ERROR', code: 'BAD_REQUEST', message: "Invalid value for parameter 'deviceId'" });
+    }
+    // An upload answers with the id of the record the repository holds for the build: 40 new without camera support,
+    // 41 a record the repository already held, 42 new with camera support, 43 new although its creation time looks an
+    // hour old (this machine's clock runs ahead), 44 already held although its creation time looks new (clock behind).
+    // The platform says `created: true` for a reused record too, so the flag tells nothing.
+    if (req.path === '/api/v1/applications/new-from-url') return { status: 'SUCCESS', code: 'OK', data: { id: /(\d+)\.apk$/.exec(String(req.json.url))?.[1], created: true } };
+    const uploaded = /^\/api\/v1\/applications\/(4[0-4])$/.exec(req.path);
+    if (uploaded) {
+      return { ...app(Number(uploaded[1]), 'Scan', 'scan', 'ANDROID', { packageName: 'com.example.scan' }), cameraSupport: uploaded[1] !== '40', createdAt: uploaded[1] === '41' || uploaded[1] === '43' ? Date.now() - 3_600_000 : Date.now() };
+    }
     const one = /^\/api\/v1\/applications\/(\d+)$/.exec(req.path);
     // An id the key cannot read: the platform answers 403 "does not exist" (deleted, or another project's build).
     if (one) return APPS.find((a) => a.id === Number(one[1])) ?? reply(403, { message: 'The application does not exist' });
     if (req.path !== '/api/v1/applications') return undefined;
     const os = req.query.get('osType')?.toUpperCase();
     const pkg = req.query.get('packageName');
-    return APPS.filter((a) => (!os || a.osType === os) && (!pkg || a.packageName === pkg)); // the real endpoint returns the array directly, no envelope
+    const list = APPS.filter((a) => (!os || a.osType === os) && (!pkg || a.packageName === pkg)); // the real endpoint returns the array directly, no envelope
+    return heldByRepository.length ? [...list, ...heldByRepository.map((id) => app(id, 'Scan', 'scan', 'ANDROID', { packageName: 'com.example.scan' }))] : list;
   });
   tools = await connectTools(registerApplicationTools);
 });
@@ -73,6 +98,19 @@ describe('list_applications nameContains', () => {
     assert.notEqual(res.isError, true, text);
     assert.match(text, /Found 4 application/); // 1, 3 and the two DAI Bank 2.0 copies (no project known: unscoped)
     assert.match(text, /SeeTestDemoApp \(ID 1\).*com\.experitest\.ExperiBank/);
+  });
+
+  it('no match: both the JSON and the text answer carry the store-install steps (they are no longer in the server instructions)', async () => {
+    const j = await tools.callJson('list_applications', { packageName: 'com.nobody.here' });
+    const g = j._storeInstallGuidance as { appNotInRepository: boolean; androidFlow: string };
+    assert.equal(g.appNotInRepository, true);
+    assert.match(g.androidFlow, /market:\/\/details/);
+    const { text } = await tools.call('list_applications', { packageName: 'com.nobody.here', outputFormat: 'human' });
+    assert.match(text, /APP NOT IN REPOSITORY: .*ASK how to proceed/);
+    assert.match(text, /Android: start_inspection_session\(no appId\)/);
+    assert.match(text, /iOS: start_inspection_session\(no appId\) → launch_app\(packageName:"com\.apple\.AppStore"\)/);
+    const found = await tools.call('list_applications', { nameContains: 'bank', outputFormat: 'human' });
+    assert.doesNotMatch(found.text, /APP NOT IN REPOSITORY/);
   });
 });
 
@@ -153,6 +191,19 @@ describe('a project role sees builds without their project list', () => {
     assert.match(String(latest.projectsNote), /Mobile-Grid-Team/);
   }));
 
+  it('allProjects under a project role says the key sees one project; a Cloud Admin gets no such note', () => asUser(async () => {
+    // It answered with the one project's builds (or none) and no word why.
+    try {
+      setAccessLevelOverrideForTests('project-user');
+      const j = await tools.callJson('list_applications', { packageName: 'com.none.here', allProjects: true });
+      assert.deepEqual(j.applications, []);
+      assert.equal(j.allProjectsNote, 'This key sees one project ("Mobile-Grid-Team"): allProjects lists only its builds.');
+      assert.equal((await tools.callJson('list_applications', { packageName: 'com.grid.wallet' })).allProjectsNote, undefined, 'only with allProjects');
+      setAccessLevelOverrideForTests('cloud-admin');
+      assert.equal((await tools.callJson('list_applications', { packageName: 'com.none.here', allProjects: true })).allProjectsNote, undefined);
+    } finally { setAccessLevelOverrideForTests(null); }
+  }));
+
   it('a Cloud Admin still sees an empty list as it is', async () => {
     account = { role: 'Admin', project: { id: 1, name: 'Default' } };
     try {
@@ -160,6 +211,107 @@ describe('a project role sees builds without their project list', () => {
       assert.deepEqual((j.applications as Array<Record<string, unknown>>)[0].projects, []);
       assert.equal(j.projectsNote, undefined);
     } finally { account = undefined; }
+  });
+});
+
+describe('install_application answers early and a repeat call collects the result', () => {
+  // An install can outlast the time an MCP client waits for a tool call: the client never saw the result and started
+  // the install again while it was running. The stub installs in 400 ms; the tool answers after 250 ms here.
+  beforeAll(() => { process.env.INSTALL_ANSWER_AFTER_MS = '250'; });
+  afterAll(() => { delete process.env.INSTALL_ANSWER_AFTER_MS; clearInstallJobsForTests(); });
+  const installs = (id: number) => api.requests.filter((q) => q.path === `/api/v1/applications/${id}/install`).length;
+
+  it('the wait is 50 s unless INSTALL_ANSWER_AFTER_MS says otherwise', () => {
+    assert.equal(installAnswerAfterMs({}), 50_000);
+    assert.equal(installAnswerAfterMs({ INSTALL_ANSWER_AFTER_MS: '900' }), 900);
+    assert.equal(installAnswerAfterMs({ INSTALL_ANSWER_AFTER_MS: 'soon' }), 50_000);
+  });
+
+  it('a slow install answers "still running"; the same call joins it and returns the result, once', async () => {
+    const args = { applicationId: 30, deviceId: '101' };
+    const first = await tools.call('install_application', args);
+    assert.notEqual(first.res.isError, true);
+    assert.match(first.text, /install of app 30 is still running on device 101\. Call install_application again with the same arguments in about 30 s/);
+    assert.match(first.text, /Do not start it on another device meanwhile/);
+    const second = await tools.call('install_application', args);
+    assert.match(second.text, /Device 101: Installed successfully/);
+    // A collected result says it is an earlier call's: a call meant as a new install must not read it as one that just ran.
+    assert.match(second.text, /result of the install an earlier call started \d+ s ago; nothing was installed by this call/);
+    assert.equal(installs(30), 1, 'the repeat call started no second install');
+    // The result was handed over: the same call now is a new install.
+    assert.match((await tools.call('install_application', args)).text, /still running/);
+    assert.equal(installs(30), 2);
+  });
+
+  it('a failure collected by the repeat call carries its advice', async () => {
+    const args = { applicationId: 31, deviceId: '101' };
+    assert.match((await tools.call('install_application', args)).text, /still running/);
+    const second = await tools.call('install_application', args);
+    assert.equal(second.res.isError, true);
+    assert.match(second.text, /Device is not available/);
+    assert.match(second.text, /state changed since it was listed/);
+    assert.doesNotMatch(second.text, /assign_app_to_project/);
+    assert.equal(installs(31), 1);
+  });
+
+  it('other devices or options are another install', async () => {
+    const answers = await Promise.all([
+      tools.call('install_application', { applicationId: 32, deviceId: '101' }),
+      tools.call('install_application', { applicationId: 32, deviceId: '102' }),
+      tools.call('install_application', { applicationId: 32, deviceId: '101', instrument: true }),
+      tools.call('install_application', { applicationId: 32, deviceId: ' 101 ' }),
+    ]);
+    assert.ok(answers.every((a) => /still running/.test(a.text)));
+    assert.equal(installs(32), 3, 'the fourth call names the first one\'s device and joined it');
+  });
+});
+
+describe('uninstall sends the device where the platform reads it', () => {
+  // Sent as a JSON body, every uninstall was refused with a 400 naming the deviceId parameter.
+  it('by application id, by package on one device, and by package on several', async () => {
+    let r = await tools.call('uninstall_application', { applicationId: 30, deviceId: '7', confirmDeletion: true });
+    assert.notEqual(r.res.isError, true, r.text);
+    r = await tools.call('uninstall_application_by_package', { deviceId: '7', packageName: 'com.example.scan', confirmDeletion: true });
+    assert.notEqual(r.res.isError, true, r.text);
+    r = await tools.call('uninstall_application_by_package_from_devices', { devicesList: '7,8', packageName: 'com.example.scan', confirmDeletion: true });
+    assert.notEqual(r.res.isError, true, r.text);
+    const sent = api.requests.filter((q) => /uninstall/.test(q.path));
+    assert.equal(sent.length, 3);
+    assert.deepEqual(sent.map((q) => q.query.get('deviceId') ?? q.query.get('devicesList')), ['7', '7', '7,8']);
+    assert.equal(sent[1].query.get('packageName'), 'com.example.scan');
+  });
+});
+
+describe('an upload of a build the repository already holds keeps the earlier options', () => {
+  beforeAll(() => { heldByRepository = [41, 44]; });
+  afterAll(() => { heldByRepository = []; });
+
+  const upload = (id: number, options: Record<string, unknown>) => tools.call('upload_application_from_url', { url: `https://files.example/${id}.apk`, ...options });
+  const lookups = (id: number) => api.requests.filter((q) => q.path === `/api/v1/applications/${id}`).length;
+
+  it('camera: true answered with a record without camera support says the option did not apply', async () => {
+    const r = await upload(40, { camera: true, uniqueName: 'scan' });
+    assert.notEqual(r.res.isError, true);
+    assert.match(r.text, /App ID: 40/);
+    assert.match(r.text, /already held this build and kept its earlier options \(camera support is off\): camera from this upload does not apply/);
+    assert.match(r.text, /Upload it under a new uniqueName, or delete this record first/);
+  });
+
+  it('an earlier record says so for touchId too, which no record field shows', async () => {
+    const r = await upload(41, { touchId: true, networkCaptureSupport: true });
+    assert.match(r.text, /kept its earlier options: touchId, networkCaptureSupport from this upload do not apply/);
+  });
+
+  it('a reused record is told from a new one by what the repository held before, not by the clock', async () => {
+    assert.doesNotMatch((await upload(43, { touchId: true })).text, /earlier options/, 'new record, creation time an hour old');
+    assert.match((await upload(44, { touchId: true })).text, /kept its earlier options: touchId from this upload does not apply/, 'held before, creation time new');
+  });
+
+  it('a new record with the option applied gets no note, and without those options the record is not read', async () => {
+    assert.doesNotMatch((await upload(42, { camera: true })).text, /earlier options/);
+    const before = lookups(40);
+    assert.doesNotMatch((await upload(40, { uniqueName: 'scan' })).text, /earlier options/);
+    assert.equal(lookups(40), before);
   });
 });
 

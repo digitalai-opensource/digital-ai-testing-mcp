@@ -1,13 +1,16 @@
 import { deviceNameHint } from './device-name-hint.js';
-import { olderSdk, olderSdkAdvice } from '../utils/older-sdk.js';
+import { olderSdk, olderSdkAdvice, iosTooOld, iosTooOldAdvice } from '../utils/older-sdk.js';
+import { anyLearnedFor, learnedMinSdk, learnedMinSdkNote, minVersionClause, rememberMinSdk } from '../utils/app-min-sdk.js';
+import { buildInstalledBy, buildsForRef, parseCloudAppRef, pinByVersion } from './app-builds.js';
 import axios, { AxiosInstance } from 'axios';
-import type { InspectionSession } from '../types/digital-ai.js';
+import type { Application, InspectionSession } from '../types/digital-ai.js';
 import { deleteTests, listTests } from './reporting.js';
 import { getMyAccountInfo } from './users.js';
 import { getActiveUrl, getActiveAccessKey } from './client.js';
 import { checkDeleteAllowed } from './access-level.js';
 import { isEmulatorQuery } from '../utils/device-query.js';
 import { androidIdLocator, installedVersion } from '../utils/app-exploration.js';
+import { androidNodesByBounds, sourceNodeFor, type SourceNode, type TellingAttribute } from '../utils/source-attributes.js';
 import { stopBrowserEventCapture, hasBrowserEventCapture, bidiScreenshot } from './browser-events.js';
 
 // In-process session registry — cleared on MCP server restart
@@ -137,6 +140,15 @@ export function newSessionWaitSeconds(clientTimeoutMs: number): number {
   return Math.max(10, Math.floor(clientTimeoutMs / 1000) - 15);
 }
 
+/**
+ * The lowest iOS a default-query start may pick, per cloud and project, learned from a refused start in THIS server
+ * run. Not kept on disk: the need comes from the cloud's Appium version, which changes with platform upgrades.
+ */
+const iosMinByProject = new Map<string, string>();
+const iosMinKey = (projectName: string | undefined) => `${getActiveUrl()}|${projectName ?? ''}`;
+/** Tests only. */
+export function clearIosMinForTests(): void { iosMinByProject.clear(); }
+
 export async function createInspectionSession(
   opts: InspectionSessionOptions
 ): Promise<InspectionSession> {
@@ -160,13 +172,69 @@ export async function createInspectionSession(
   // Capture the active profile's project — the session's report is created in
   // this project's reporter instance and any later delete must scope to it.
   let projectName: string | undefined;
+  let projectId: number | undefined;
   let appiumServerProject: boolean | undefined;
   try {
     const project = (await getMyAccountInfo()).project;
     projectName = project?.name;
+    projectId = project?.id;
     appiumServerProject = project?.isAppiumOss;
   } catch {
     // Non-fatal — deletes fall back to the default reporter scope
+  }
+
+  // Which repository build this start installs, in the two cases where that must be known first.
+  const startNotes: string[] = [];
+  let app = opts.app;
+  let appPackage = opts.appPackage;
+  let appActivity = opts.appActivity;
+  let pinRelease = opts.appReleaseVersion;
+  let pinBuild = opts.appBuildVersion;
+  const ref = parseCloudAppRef(opts.app);
+  const pinned = !!(ref && (pinRelease || pinBuild));
+  // A build whose minimum Android a failed install taught narrows the DEFAULT query only (the caller's own query or
+  // pinned device stays the caller's choice). The repository is read only when something is known for this app.
+  const mayNarrow = !!ref && platform === 'android' && !opts.deviceQuery &&
+    anyLearnedFor(getActiveUrl(), ref.kind === 'uniqueName' ? { uniqueName: ref.uniqueName } : { packageName: ref.id });
+  let installs: Application | undefined;
+  let buildsRead: Application[] | undefined;
+  // An Appium Grid start with a version whose build could not be looked up: the Grid then installs the newest upload.
+  let gridPinUnread = false;
+  if (ref && ((pinned && appiumServerProject === false) || mayNarrow)) {
+    buildsRead = await buildsForRef(platform, ref, projectId);
+    if (pinned) {
+      const pin = pinByVersion(ref, buildsRead, { releaseVersion: pinRelease, buildVersion: pinBuild });
+      // The Appium Grid ignores the version capabilities: a release version no build has still started a session
+      // there, with the newest upload, and nothing said so. The build is named by its unique name instead.
+      if (appiumServerProject === false) {
+        if (pin.status === 'no-match' || pin.status === 'no-unique-name') throw new Error(pin.message);
+        if (pin.status === 'by-name') {
+          app = pin.appRef;
+          appPackage ??= ref.id;
+          appActivity ??= ref.activity;
+          pinRelease = pinBuild = undefined;
+          startNotes.push(`An Appium Grid project does not select a build by version, so the build was named by its unique name (${pin.appRef}).`);
+        }
+        gridPinUnread = pin.status === 'unreadable';
+      }
+      if (pin.status === 'newest' || pin.status === 'by-name') installs = pin.build;
+      // A build named by its unique name is that build, with or without a version beside it.
+      else if (pin.status === 'no-pin') installs = buildInstalledBy(ref, buildsRead);
+    } else {
+      installs = buildInstalledBy(ref, buildsRead);
+    }
+  }
+  const learned = mayNarrow && installs ? learnedMinSdk(getActiveUrl(), installs.id) : undefined;
+  const learnedClause = learned ? minVersionClause(learned.sdk) : undefined;
+  if (learned && learnedClause && !deviceQueryLengthError(`${query} and ${learnedClause}`)) {
+    query = `${query} and ${learnedClause}`;
+    startNotes.push(`The default device query asks for ${learnedClause}: ${learnedMinSdkNote(learned)}. Pass deviceQuery to choose the device yourself.`);
+  }
+  // An iPhone below the iOS this cloud's Appium needs was refused earlier in this server run: the default query skips them.
+  const iosMin = platform === 'ios' && !opts.deviceQuery ? iosMinByProject.get(iosMinKey(projectName)) : undefined;
+  if (iosMin && !deviceQueryLengthError(`${query} and @version>='${iosMin}'`)) {
+    query = `${query} and @version>='${iosMin}'`;
+    startNotes.push(`The default device query asks for @version>='${iosMin}': an earlier start in this server run was refused on an older iPhone (the Appium version of these sessions needs iOS ${iosMin} or newer). Pass deviceQuery to choose the device yourself.`);
   }
 
   const desiredCapabilities: Record<string, unknown> = {
@@ -178,16 +246,16 @@ export async function createInspectionSession(
   };
   // iOS identifies the app by bundleId (XCUITest capability reference); appPackage/appActivity are Android-only.
   const appIdCap = platform === 'ios' ? 'bundleId' : 'appPackage';
-  if (opts.app) {
-    desiredCapabilities['app'] = opts.app;
-    if (opts.appPackage) desiredCapabilities[appIdCap] = opts.appPackage;
-    if (opts.appActivity && platform !== 'ios') desiredCapabilities['appActivity'] = opts.appActivity;
-  } else if (opts.appPackage) {
-    desiredCapabilities[appIdCap] = opts.appPackage;
-    if (opts.appActivity && platform !== 'ios') desiredCapabilities['appActivity'] = opts.appActivity;
+  if (app) {
+    desiredCapabilities['app'] = app;
+    if (appPackage) desiredCapabilities[appIdCap] = appPackage;
+    if (appActivity && platform !== 'ios') desiredCapabilities['appActivity'] = appActivity;
+  } else if (appPackage) {
+    desiredCapabilities[appIdCap] = appPackage;
+    if (appActivity && platform !== 'ios') desiredCapabilities['appActivity'] = appActivity;
   }
-  if (opts.app && opts.appReleaseVersion) desiredCapabilities['digitalai:appReleaseVersion'] = opts.appReleaseVersion;
-  if (opts.app && opts.appBuildVersion) desiredCapabilities['digitalai:appBuildVersion'] = opts.appBuildVersion;
+  if (app && pinRelease) desiredCapabilities['digitalai:appReleaseVersion'] = pinRelease;
+  if (app && pinBuild) desiredCapabilities['digitalai:appBuildVersion'] = pinBuild;
   if (opts.automotiveProjection) desiredCapabilities['digitalai:automotiveProjection'] = opts.automotiveProjection;
   if (opts.instrumentCluster) desiredCapabilities['digitalai:instrumentCluster'] = opts.instrumentCluster;
   const timeout = sessionCreateTimeoutMs(query, !!opts.automotiveProjection);
@@ -232,6 +300,9 @@ export async function createInspectionSession(
     }, { timeout });
   } catch (e) {
     const detail = describeWdError(e);
+    // What the server itself changed in the request: a start that fails must say so, or "no available device" reads
+    // as the caller's own query and the way out (deviceQuery) stays unknown.
+    const changed = startNotes.length ? ` Note: ${startNotes.join(' ')}` : '';
     // Our own client gave up, but the platform did not: it may still be booting an emulator/simulator and will create
     // the session (and its report) seconds or minutes later, unknown to this process. Nothing exists to clean up yet,
     // so the start is remembered and cleanup_inspection_sessions sweeps whatever it left (sweepTimedOutStarts).
@@ -252,7 +323,8 @@ export async function createInspectionSession(
         `To wait longer instead, set INSPECTION_SESSION_TIMEOUT_MS (ms) in the MCP server's environment. ` +
         `The platform may still finish this start: the session would then hold the device unattended until its idle ` +
         `timeout (${idleLimit} s) and leave a report "${testName}" (its status and cause show the platform's final outcome — ` +
-        `find_latest_test_for_name) — run cleanup_inspection_sessions afterwards to delete it.`
+        `find_latest_test_for_name) — run cleanup_inspection_sessions afterwards to delete it.` +
+        changed
       );
     }
     // A start that fails after a device was allocated still leaves an "Error" report.
@@ -261,7 +333,38 @@ export async function createInspectionSession(
     // The platform already said what is wrong: the build needs a newer Android. The generic advice below (busy pool,
     // retry shortly) sent agents to retry on the same device.
     const sdk = olderSdk(detail);
-    if (sdk) throw new Error(`Session creation failed: ${detail}. ${olderSdkAdvice(sdk, opts.appReleaseVersion || opts.appBuildVersion ? undefined : opts.app)}${leftover}`);
+    if (sdk) {
+      // Remember what this build needs, so the next default query (in any server run) asks for it. Best effort.
+      if (ref) {
+        try {
+          buildsRead ??= await buildsForRef(platform, ref, projectId);
+          let build = installs;
+          if (!build) {
+            // The build the platform installed. The version capabilities select it on Appium Server only: the Grid
+            // (its reference not renamed above) installed the newest upload whatever version was passed, and with the
+            // project's mode unknown only a version that IS the newest upload is certain.
+            const pin = pinned ? pinByVersion(ref, buildsRead, { releaseVersion: opts.appReleaseVersion, buildVersion: opts.appBuildVersion }) : undefined;
+            const byVersion = pin && (pin.status === 'newest' || pin.status === 'by-name') ? pin.build : undefined;
+            if (!pin || pin.status === 'no-pin' || appiumServerProject === false) build = buildInstalledBy(ref, buildsRead);
+            else if (appiumServerProject === true) build = byVersion;
+            else build = pin.status === 'newest' ? byVersion : undefined;
+          }
+          if (build) rememberMinSdk(getActiveUrl(), build.id, sdk.needs, { packageName: build.packageName ?? undefined, uniqueName: build.uniqueName?.trim() || undefined });
+        } catch { /* the advice below does not depend on it */ }
+      }
+      // A version was passed, the project is on the Appium Grid and the repository could not be read: the version
+      // changed nothing, and the caller must hear that instead of the same advice again. A version that names the
+      // newest upload was read and honoured: the bare reference installed the build asked for.
+      const versionIgnored = gridPinUnread;
+      throw new Error(`Session creation failed: ${detail}. ${olderSdkAdvice(sdk, pinned && !versionIgnored ? undefined : opts.app, { afterSessionStart: true, versionIgnored })}${leftover}`);
+    }
+    // An iPhone below the iOS the session's Appium version supports: the generic advice ("retry shortly") picked the
+    // same kind of phone again.
+    const ios = iosTooOld(detail);
+    if (ios) {
+      if (!opts.deviceQuery) iosMinByProject.set(iosMinKey(projectName), ios.needs);
+      throw new Error(`Session creation failed: ${detail}. ${iosTooOldAdvice(ios)}${leftover}`);
+    }
     const automotive = automotiveSessionHint(detail);
     if (automotive) throw new Error(`Session creation failed: ${detail}. ${automotive}${leftover}`);
     // An emulator/simulator query is not helped by the real-device advice below: idle templates are not devices, so
@@ -294,6 +397,7 @@ export async function createInspectionSession(
       `(2) if launching an app, verify it is assigned to your ACTIVE project (get_application_info → projectsInfo) — a successful install does NOT imply the session can use the app; ` +
       `(3) specific-device queries (@name/@serialNumber) can time out — prefer a generic @os/@category query with the region param. ` +
       `A bare 500 is usually temporary: retry shortly.` +
+      changed +
       leftover
     );
   }
@@ -352,6 +456,7 @@ export async function createInspectionSession(
     platform,
     projectName,
     ...(opts.automotiveProjection ? { automotiveMode: 'capability' as const, automotiveRunning: true } : {}),
+    ...(startNotes.length ? { startNotes } : {}),
   };
 
   // The device record names the phone the cloud lists; the session capabilities have named another model (a
@@ -627,16 +732,18 @@ export interface FindElementsOptions {
 }
 
 /**
- * Attribute budget of a find on an Appium Grid session. The Grid answers each attribute read slowly (7 reads per Android
- * element; 7–12 s for one find of a few matches, on a real Grid) and runs one session's commands one after another,
- * so a find that spent 35 s on attributes held up the agent's next finds: three parallel finds on one Grid session all hit
- * the 20 s find timeout, a find of an absent element too. Partial results (the rest as element ids) come back instead.
+ * Attribute budget of a find on an Appium Grid session. The Grid answers every command slowly (about a second each) and
+ * runs one session's commands one after another, so a find that spent 35 s on attributes held up the agent's next
+ * finds: three parallel finds on one Grid session all hit the 20 s find timeout, a find of an absent element too.
+ * Partial results (the rest as element ids) come back instead. Seven attribute reads per Android element did not fit
+ * this budget for even one match, so an Android find there takes the attributes from one page-source read (see
+ * findElementsNow), and the first match is always read to the end.
  */
 export const GRID_FIND_BUDGET_MS = 12_000;
 
 /** How long a find may spend reading attributes: the caller's budget, else 12 s on the Appium Grid and 35 s elsewhere. */
 export function findAttributeBudgetMs(sessionFormat: InspectionSession['sessionFormat'], budgetMs?: number): number {
-  return budgetMs ?? (sessionFormat === 'jwp' ? GRID_FIND_BUDGET_MS : 35_000);
+  return budgetMs ?? (sessionFormat === 'jwp' ? findTimeouts.gridBudget : 35_000);
 }
 
 /**
@@ -644,10 +751,10 @@ export function findAttributeBudgetMs(sessionFormat: InspectionSession['sessionF
  * and no retry: it runs one command at a time, so a retry only queued behind the find it abandoned (a find of 123
  * matches answered after 51 s that way, with no time left for any detail).
  */
-const FIND_TIMEOUTS = { first: 20_000, retry: 25_000, grid: 45_000 };
+const FIND_TIMEOUTS = { first: 20_000, retry: 25_000, grid: 45_000, gridBudget: GRID_FIND_BUDGET_MS };
 const findTimeouts = { ...FIND_TIMEOUTS };
-/** Test seam: shorter find timeouts so a timed-out find can be tested quickly. */
-export function setFindTimeoutsForTests(t: { first: number; retry: number; grid?: number } | null): void {
+/** Test seam: shorter find timeouts (and Grid attribute budget) so a timed-out find can be tested quickly. */
+export function setFindTimeoutsForTests(t: { first?: number; retry?: number; grid?: number; gridBudget?: number } | null): void {
   Object.assign(findTimeouts, FIND_TIMEOUTS, t ?? {});
 }
 
@@ -689,17 +796,41 @@ const rectToBounds = (r: unknown): string | null => {
 const asBool = (v: unknown): boolean | null => (v === true || v === 'true' ? true : v === false || v === 'false' ? false : null);
 const asStr = (v: unknown): string | null => (v == null ? null : String(v));
 
+/** The last find of each Appium Grid session still running or waiting, by handle; an entry goes when its queue is empty. */
+const gridFindQueue = new Map<string, Promise<void>>();
+/** Test seam: how many Appium Grid sessions have finds running or waiting. */
+export const gridFindQueueSizeForTests = (): number => gridFindQueue.size;
+
 /**
  * Attribute enrichment costs 7–9 requests per element. Done one element at a time with no cap, 48 iOS home-screen
  * icons could take minutes, past the ~60 s MCP client timeout. So: a cap, a time budget, and
  * bounded parallelism (iOS kept low to keep WebDriverAgent responsive). Elements beyond the cap
  * or budget are still returned, with `enriched: false` and null attributes.
+ *
+ * Appium Grid (JWP) sessions: the Grid answers one command of a session at a time, so finds sent together shared one
+ * attribute budget (three finds at once each came back with attributes for 0 of 1 match: their reads queued behind
+ * each other). There the finds of a session run one after the other, each with its own budget from the start of its turn.
  */
 export async function findElements(
   handle: string,
   using: string,
   value: string,
   opts: FindElementsOptions = {}
+): Promise<WdElement[]> {
+  if (requireSession(handle).sessionFormat !== 'jwp') return findElementsNow(handle, using, value, opts);
+  const run = (gridFindQueue.get(handle) ?? Promise.resolve()).then(() => findElementsNow(handle, using, value, opts));
+  // A failed find must not hold up the finds behind it.
+  const tail = run.then(() => undefined, () => undefined);
+  gridFindQueue.set(handle, tail);
+  void tail.then(() => { if (gridFindQueue.get(handle) === tail) gridFindQueue.delete(handle); });
+  return run;
+}
+
+async function findElementsNow(
+  handle: string,
+  using: string,
+  value: string,
+  opts: FindElementsOptions
 ): Promise<WdElement[]> {
   const session = requireSession(handle);
   const client = makeClient();
@@ -753,19 +884,29 @@ export async function findElements(
   // Attribute reads of one element. W3C: together. JWP (Appium Grid): the Grid answers one command at a time, so reads
   // sent together only queue up and the budget was overrun by a whole batch (123 matches: 4 detailed in 53 s); there
   // they go one by one, and an element the deadline cuts short comes back null (listed by id, not half-filled).
-  const readAll = async (reads: Array<() => Promise<unknown>>): Promise<unknown[] | null> => {
+  // The FIRST match is always read to the end there (`must`, up to the hard stop): a find whose first element used up
+  // the budget came back with no attributes at all, alone on the session too.
+  const readAll = async (reads: Array<() => Promise<unknown>>, must = false): Promise<unknown[] | null> => {
     if (session.sessionFormat !== 'jwp') {
       return Promise.allSettled(reads.map((f) => f())).then((rs) => rs.map((r) => (r.status === 'fulfilled' ? r.value : null)));
     }
     const out: unknown[] = [];
     for (const f of reads) {
-      if (Date.now() >= deadline) return null;
+      if (Date.now() >= (must ? hardStop : deadline)) return null;
       out.push(await f().catch(() => null));
     }
     return out;
   };
 
-  const enrich = async (elementId: string): Promise<WdElement> => {
+  // Appium Grid, Android: the page source of the screen, read once per find, gives every attribute of a match whose
+  // bounds are known (utils/source-attributes.ts): one command per match, a few when nodes share its bounds, in place of seven. null = the source
+  // could not be read; the attributes are then read one by one, as before.
+  let fromSource: Promise<Map<string, SourceNode[]> | null> | undefined;
+  const sourceNodes = () => (fromSource ??= client.get(`/session/${sid}/source`, { timeout: 15_000 })
+    .then((r) => (typeof r.data?.value === 'string' ? androidNodesByBounds(r.data.value as string) : null))
+    .catch(() => null));
+
+  const enrich = async (elementId: string, must = false): Promise<WdElement> => {
     const raw = rawById.get(elementId) ?? {};
     if (inWebview) {
       // Web element inside a WEBVIEW context: tag, text, id/class attributes and geometry (W3C routes).
@@ -825,13 +966,13 @@ export async function findElements(
       // names (class, text, bounds) outright; the Grid exposes `class` instead
       // of `type` — fetch both and take whichever resolves.
       const read = await readAll(['name', 'label', 'value', 'type', 'class', 'enabled', 'visible', 'hittable']
-        .map((a) => () => getAttr(client, sid, elementId, a)));
+        .map((a) => () => getAttr(client, sid, elementId, a)), must);
       if (!read) return bare(elementId);
       const [name, label, val, type, cls, enabled, visible, hittable] = read as Array<string | null>;
 
       let bounds: string | null = null;
       // On the Grid the geometry is one or two more commands: skipped once the budget is spent.
-      if (session.sessionFormat !== 'jwp' || Date.now() < deadline) {
+      if (session.sessionFormat !== 'jwp' || Date.now() < (must ? hardStop : deadline)) {
         try {
           const { x, y, width, height } = await elementRect(client, session, elementId);
           bounds = `[${x},${y}][${x + width},${y + height}]`;
@@ -857,9 +998,30 @@ export async function findElements(
       };
     }
 
+    if (session.sessionFormat === 'jwp') {
+      const nodes = await sourceNodes();
+      if (nodes?.size && Date.now() < (must ? hardStop : deadline)) {
+        const at = await getAttr(client, sid, elementId, 'bounds');
+        // Nested containers often share their bounds: the class, the id or the text then settles which node it is,
+        // one read each, and only as many as it takes.
+        const known: Partial<Record<TellingAttribute, string | null>> = {};
+        let node = sourceNodeFor(nodes, at, known);
+        while (node && 'read' in node && Date.now() < (must ? hardStop : deadline)) {
+          known[node.read] = await getAttr(client, sid, elementId, node.read);
+          node = sourceNodeFor(nodes, at, known);
+        }
+        if (node && !('read' in node)) {
+          return {
+            elementId, className: node.className, resourceId: node.resourceId, contentDesc: node.contentDesc, text: node.text,
+            bounds: node.bounds, clickable: node.clickable, enabled: node.enabled, name: null, label: null, value: null, enriched: true,
+          };
+        }
+      }
+    }
+
     // Android: Appium 1.x JWP uses XML-matching hyphenated attribute names
     const read = await readAll(['class', 'resource-id', 'content-desc', 'text', 'bounds', 'clickable', 'enabled']
-      .map((a) => () => getAttr(client, sid, elementId, a)));
+      .map((a) => () => getAttr(client, sid, elementId, a)), must);
     if (!read) return bare(elementId);
     const [className, resourceId, contentDesc, text, bounds, clickable, enabled] = read as Array<string | null>;
 
@@ -884,14 +1046,17 @@ export async function findElements(
   const budget = findAttributeBudgetMs(session.sessionFormat, opts.budgetMs);
   // The same 50 s cap on the Grid, whose single find may take most of its 45 s.
   const deadline = retried || session.sessionFormat === 'jwp' ? Math.min(Date.now() + budget, started + 50_000) : Date.now() + budget;
+  // The Grid's first match is read past the budget, but never past this: the call must answer before the client gives up.
+  const hardStop = started + 55_000;
+  const firstAlways = session.sessionFormat === 'jwp' && !inWebview;
   // JWP: one element at a time (see readAll).
   const concurrency = session.sessionFormat === 'jwp' ? 1 : session.platform === 'ios' ? 2 : 4;
   const elements = ids.map(bare);
   let next = 0;
   const worker = async () => {
-    while (next < Math.min(ids.length, maxEnriched) && Date.now() < deadline) {
+    while (next < Math.min(ids.length, maxEnriched) && ((firstAlways && next === 0) || Date.now() < deadline)) {
       const i = next++;
-      elements[i] = await enrich(ids[i]);
+      elements[i] = await enrich(ids[i], firstAlways && i === 0);
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, ids.length) }, worker));
@@ -1869,6 +2034,24 @@ export async function tapAt(handle: string, x: number, y: number): Promise<void>
  * revokes. Only permissions the app declares can change (granting an undeclared CAMERA was a silent no-op), and
  * REVOKING kills the app process — Android does that to any app whose permission is revoked.
  */
+/**
+ * Why a session cannot list or change permissions, or null when it can. One message used to cover both cases, so an
+ * Android session on the Appium Grid was told what to do on iOS.
+ */
+export function permissionsRefusal(session: Pick<InspectionSession, 'platform' | 'sessionFormat'>): string | null {
+  if (session.platform === 'android') {
+    return session.sessionFormat === 'w3c' ? null
+      : 'This session is on an Appium Grid project; permissions need an Appium Server project. A permission dialog on screen is a normal element: find and tap it.';
+  }
+  if (session.platform === 'ios') {
+    // The Appium Grid has no alert routes: there the dialog's buttons are tapped like any element.
+    return session.sessionFormat === 'w3c'
+      ? 'On iOS the system permission dialog is an alert: use device_control accept_alert / dismiss_alert.'
+      : 'On iOS the system permission dialog is on screen: find its button and tap it.';
+  }
+  return 'Permissions need an Android app session on an Appium Server project.';
+}
+
 export async function appPermissions(
   handle: string,
   action: 'list' | 'grant' | 'revoke',
@@ -1876,9 +2059,8 @@ export async function appPermissions(
   permissions: string[] = []
 ): Promise<{ requested: string[]; granted: string[]; denied: string[] }> {
   const session = requireSession(handle);
-  if (session.platform !== 'android' || session.sessionFormat !== 'w3c') {
-    throw new Error('Permissions are an Android Appium Server feature (mobile: getPermissions / changePermissions). On iOS the system dialog is a normal alert — use device_control accept_alert / dismiss_alert.');
-  }
+  const refused = permissionsRefusal(session);
+  if (refused) throw new Error(refused);
   const client = makeClient();
   if (action !== 'list') {
     await execScript(client, session, 'mobile: changePermissions', [{ permissions, appPackage, action }], 30_000);
@@ -2749,10 +2931,13 @@ export async function mockAuthentication(
     throw new Error(detail);
   }
 
-  const label = reply === 'clear' ? 'cleared (no mock active)' : `staged as "${reply}"`;
+  if (reply === 'clear') return 'Authentication response cleared (no mock active). The next biometric prompt in the app behaves normally.';
+  // The platform accepts the reply for a build uploaded without the biometric option too, and the real system prompt
+  // then appears; the application record has no field for that option, so the answer can only say what to check.
   return (
-    `Authentication response ${label}. ` +
-    `The next biometric prompt in the instrumented app will respond automatically.`
+    `Authentication response staged as "${reply}". ` +
+    `The next biometric prompt in the instrumented app will respond automatically. ` +
+    `If the system prompt still appears, the build was uploaded without touchId: upload it again with touchId: true under a new unique name and install it with instrument: true.`
   );
 }
 

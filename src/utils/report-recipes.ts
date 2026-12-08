@@ -163,18 +163,34 @@ export interface TestSummaryInput {
   days: number;
   projectName?: string;
   passRateGoal?: number;
+  /** The scan of the runs stopped at its record limit inside the window. */
   capped?: boolean;
+  /** The runs were read newest first (the default): everything newer than the oldest run read was read. */
+  newestFirst?: boolean;
+  /** The scan of the failures (with their causes) stopped at its own record limit. */
+  failuresCapped?: boolean;
+  /** A comparison was asked for, but the scan stopped inside the window and never reached the previous period. */
+  noComparison?: boolean;
   /** The window is complete, but the scan reached its limit inside the previous period, so nothing is compared. */
   comparisonCut?: boolean;
 }
+
+const clock = (t: number) => { const d = new Date(t); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
 
 export function buildTestSummary(i: TestSummaryInput): RecipeResult {
   // A scan that stopped at its record limit covers only the newest runs. Said only at the bottom, a report headed
   // "Last 90 days" can hold only the last few days of a busy project: say it first. The charts then cover only the
   // days read, in days or weeks chosen from THAT span: weeks nobody read are not "weeks with no runs".
+  // A scan read newest first also stops INSIDE a day: that day (the first one charted) holds only its newest runs. With
+  // every day of the range present the report still looked complete: a three-day report cut on its first day showed
+  // that day as the quietest, counted it in the daily average, and gave no warning above the footer.
   const oldest = i.runs.reduce((t, r) => Math.min(t, Date.parse(r.start_time) || t), Infinity);
-  const coverage = i.capped && Number.isFinite(oldest) && dayStart(oldest) > dayStart(i.from)
-    ? { from: oldest, days: Math.max(1, Math.round((dayStart(i.to) - dayStart(oldest)) / DAY) + 1) } : null;
+  const newestFirst = i.newestFirst !== false;
+  const fewerDays = Number.isFinite(oldest) && dayStart(oldest) > dayStart(i.from);
+  const coverage = i.capped && Number.isFinite(oldest) && (fewerDays || newestFirst)
+    ? { from: oldest, days: Math.max(1, Math.round((dayStart(i.to) - dayStart(oldest)) / DAY) + 1), fewerDays } : null;
+  /** The day of the oldest run read was read only from that run on. */
+  const firstDayCut = !!coverage && newestFirst;
   const chartFrom = coverage ? dayStart(coverage.from) : i.from;
   const by: 'day' | 'week' = (coverage?.days ?? i.days) <= 31 ? 'day' : 'week';
   const c = tallyStatuses(i.runs);
@@ -205,7 +221,7 @@ export function buildTestSummary(i: TestSummaryInput): RecipeResult {
   // Volume per bucket, stacked by outcome.
   const keys = buckets(chartFrom, i.to, by);
   // A first week that begins before the oldest run read holds unread days: not judged as a week.
-  const firstPartial = !!coverage && by === 'week' && keys.length > 1 && keys[0] < dayStart(chartFrom);
+  const firstPartial = !!coverage && keys.length > 1 && (firstDayCut || (by === 'week' && keys[0] < dayStart(chartFrom)));
   const idx = new Map(keys.map((k, n) => [k, n]));
   const passed = keys.map(() => 0), failed = keys.map(() => 0), other = keys.map(() => 0);
   for (const r of i.runs) {
@@ -215,17 +231,22 @@ export function buildTestSummary(i: TestSummaryInput): RecipeResult {
     (o === 'pass' ? passed : o === 'fail' ? failed : other)[n]++;
   }
   const totals = keys.map((_, n) => passed[n] + failed[n] + other[n]);
-  const busiest = totals.reduce((b, v, n) => (v > totals[b] ? n : b), 0);
-  const idle = totals.filter((v, n) => v === 0 && !(firstPartial && n === 0)).length;
-  const avg = c.total / Math.max(1, keys.length);
-  const half = Math.floor(keys.length / 2);
-  const firstHalf = totals.slice(0, half).reduce((s, v) => s + v, 0), secondHalf = totals.slice(keys.length - half).reduce((s, v) => s + v, 0);
-  const volumeTrend = keys.length >= 6 && firstHalf > 0 ? (secondHalf - firstHalf) / firstHalf : 0;
+  // A first bucket read only in part is drawn, but not judged: no part in the average, the busiest or the trend.
+  const whole = keys.map((_, n) => n).filter((n) => !(firstPartial && n === 0));
+  const wholeTotals = whole.map((n) => totals[n]);
+  const busiest = whole.reduce((b, n) => (totals[n] > totals[b] ? n : b), whole[0]);
+  const idle = wholeTotals.filter((v) => v === 0).length;
+  const avg = wholeTotals.reduce((t, v) => t + v, 0) / Math.max(1, whole.length);
+  const half = Math.floor(whole.length / 2);
+  const firstHalf = wholeTotals.slice(0, half).reduce((s, v) => s + v, 0), secondHalf = wholeTotals.slice(whole.length - half).reduce((s, v) => s + v, 0);
+  const volumeTrend = whole.length >= 6 && firstHalf > 0 ? (secondHalf - firstHalf) / firstHalf : 0;
   const cats = keys.map((k) => shortDay(k));
   const unit = by === 'day' ? 'day' : 'week';
   // One bucket has no average and no busiest: "about 534 runs per day; the busiest day was 11/24 with 534".
-  const volumeMeans = (keys.length === 1 ? `${plural(c.total, 'run')} on ${cats[0]}.`
+  const volumeMeans = (whole.length === 1 ? `${plural(totals[whole[0]], 'run')} on ${cats[whole[0]]}.`
     : `About ${Math.round(avg).toLocaleString('en-US')} runs per ${unit}; the busiest ${unit} was ${cats[busiest]} with ${totals[busiest].toLocaleString('en-US')}.`) +
+    (firstPartial ? ` ${cats[0]} was read only in part (${plural(totals[0], 'run')}) and is left out of these figures.`
+      : firstDayCut ? ' Earlier runs of that day were not read.' : '') +
     (idle ? ` ${plural(idle, unit)} had no runs at all.` : '') +
     (Math.abs(volumeTrend) >= 0.2 ? ` Volume in the second half of the range is ${Math.abs(Math.round(volumeTrend * 100))}% ${volumeTrend > 0 ? 'higher' : 'lower'} than in the first half.` : '');
 
@@ -271,26 +292,35 @@ export function buildTestSummary(i: TestSummaryInput): RecipeResult {
     `${plural(byTest.length, 'test')} failed at least once (names that differ only in ids, dates or run numbers count as one).${topFive} "${top[0][0]}" failed ${plural(top[0][1], 'time')} in ${plural(runsOf.get(top[0][0]) ?? 0, 'run')}.`;
   if (failures && top[0]) highlights.push(`Most frequent failure: "${top[0][0]}" (${plural(top[0][1], 'failure')}).`);
 
-  // Causes (from the detailed failure scan).
-  const det = i.failures;
+  // Causes (from the detailed failure scan). That scan covers the whole range on its own limit: when the runs were cut
+  // short, only the failures of the part that was read are counted, so this chart and the failure count agree.
+  const det = firstDayCut ? i.failures.filter((r) => !(Date.parse(r.start_time) < coverage!.from)) : i.failures;
   const cats2 = countBy(det, (r) => catLabel(r.errorCategory));
   const infra = det.filter((r) => INFRA_CATEGORIES.has((r.errorCategory ?? '').toLowerCase())).length;
   const classified = det.filter((r) => r.errorCategory && r.errorCategory.toLowerCase() !== 'unclassified').length;
   const detCause = countBy(det, (r) => (r.cause ?? '').replace(/\s+/g, ' ').trim().slice(0, 140))[0];
   const detTop = detCause && detCause[0] ? { n: detCause[1], classified: !!det.find((r) => (r.cause ?? '').replace(/\s+/g, ' ').trim().slice(0, 140) === detCause[0] && r.errorCategory && r.errorCategory.toLowerCase() !== 'unclassified') } : undefined;
-  const causeMeans = !det.length ? 'Nothing to classify.' : classificationMeans(det.length, classified, infra, cats2, detTop);
+  const causeMeans = (!det.length ? 'Nothing to classify.' : classificationMeans(det.length, classified, infra, cats2, detTop)) +
+    (i.failuresCapped ? ' Only the newest failures were read for this chart: the scan of the failures reached its record limit.' : '');
   // No lab-or-test headline from a minority of the failures (see classificationMeans).
   if (det.length && classified / det.length <= 0.5) highlights.push(`${Math.round((1 - classified / det.length) * 100)}% of failures are unclassified.`);
   else if (classified) highlights.push(`${Math.round((infra / classified) * 100)}% of classified failures point at the lab (device, environment, network, framework).`);
 
   if (coverage) {
-    highlights.unshift(`Only the newest ${plural(c.total, 'run')} were read: the report covers ${longDate(coverage.from)} to ${longDate(i.to)} ` +
-      `(${plural(coverage.days, 'day')}), not the ${i.days} days asked for.`);
+    highlights.unshift(coverage.fewerDays
+      ? `Only the newest ${plural(c.total, 'run')} were read: the report covers ${longDate(coverage.from)} to ${longDate(i.to)} ` +
+        `(${plural(coverage.days, 'day')}), not the ${i.days} days asked for.`
+      : `Only the newest ${plural(c.total, 'run')} were read: ${longDate(coverage.from)} is covered only from ${clock(coverage.from)} on.`);
   }
+  const coverTitle = !coverage ? '' : coverage.fewerDays ? `This report covers ${plural(coverage.days, 'day')}, not ${i.days}`
+    : i.days === 1 ? 'This report does not cover the whole day' : `The first of the ${i.days} days is covered only in part`;
   const overview: Section[] = [
-    ...(coverage ? [{ title: 'Coverage', blocks: [{ type: 'callout' as const, tone: 'warning' as const, title: `This report covers ${plural(coverage.days, 'day')}, not ${i.days}`,
-      text: `The scan stopped at its limit of ${plural(c.total, 'run')}, which reach back to ${longDate(coverage.from)}. Runs from ${longDate(i.from)} ` +
-        `to that day are not in any figure below. Ask for a shorter window or a higher limit (maxRecords, up to 25,000); for exact runs and pass rate ` +
+    ...(coverage ? [{ title: 'Coverage', blocks: [{ type: 'callout' as const, tone: 'warning' as const, title: coverTitle,
+      text: `The scan stopped at its limit of ${plural(c.total, 'run')}, which reach back to ${longDate(coverage.from)}${firstDayCut ? ` at ${clock(coverage.from)}` : ''}. ` +
+        (coverage.fewerDays ? `Runs from ${longDate(i.from)} to that day are not in any figure below` : 'Earlier runs of that day are not in any figure below') +
+        (firstPartial ? `; the first ${unit} charted, read only in part, is left out of the average per ${unit}, the busiest ${unit} and the lowest pass rate` : '') + '. ' +
+        (i.noComparison ? 'Nothing is compared with the previous period: the scan did not reach it. ' : '') +
+        `Ask for a shorter window or a higher limit (maxRecords, up to 25,000); for exact runs and pass rate ` +
         `over the whole range, the test trend report (create_test_trend_report) counts every run.` }] }] : []),
     { title: 'At a Glance', blocks: [kpis] },
     { title: `Runs per ${by === 'day' ? 'Day' : 'Week'}`, blocks: [{ type: 'bar', stacked: true, categories: cats, orientation: 'vertical',
@@ -318,7 +348,8 @@ export function buildTestSummary(i: TestSummaryInput): RecipeResult {
     highlights,
     spec: {
       title: 'Test Execution Summary',
-      subtitle: coverage ? `Newest ${plural(c.total, 'run')}: ${plural(coverage.days, 'day')} of the last ${i.days}`
+      subtitle: coverage ? (coverage.fewerDays ? `Newest ${plural(c.total, 'run')}: ${plural(coverage.days, 'day')} of the last ${i.days}`
+        : i.days === 1 ? `Newest ${plural(c.total, 'run')}: part of the day` : `Newest ${plural(c.total, 'run')}: the first of the last ${i.days} days only in part`)
         : `Last ${plural(i.days, 'day')}${i.previous ? `, compared with the ${i.days === 1 ? 'day' : `${i.days} days`} before` : ''}`,
       // The range shown is the range the figures cover.
       meta: rangeMeta(coverage?.from ?? i.from, i.to, i.projectName),
@@ -326,8 +357,10 @@ export function buildTestSummary(i: TestSummaryInput): RecipeResult {
       tabs: [{ label: 'Overview', sections: overview }, { label: 'Failures', sections: failuresTab }],
       source: `Source: Digital.ai Testing reporter, ${plural(c.total, 'run')} from ${longDate(coverage?.from ?? i.from)} to ${longDate(i.to)}. ` +
         'Pass rate = (Passed + Healed) / (Passed + Healed + Failed + Error); incomplete and skipped runs are excluded.' +
-        (coverage ? ` **The scan hit its record limit: the ${i.days} days asked for begin ${longDate(i.from)}, and the runs before ${longDate(coverage.from)} were not read.**`
-          : i.capped ? ' **The scan hit its record limit, so the oldest part of the range is incomplete.**' : '') +
+        (coverage?.fewerDays ? ` **The scan hit its record limit: the ${i.days} days asked for begin ${longDate(i.from)}, and the runs before ${longDate(coverage.from)} were not read.**`
+          : coverage ? ` **The scan hit its record limit: the runs before ${clock(coverage.from)} on ${longDate(coverage.from)} were not read.**`
+            : i.capped ? ' **The scan hit its record limit, so the oldest part of the range is incomplete.**' : '') +
+        (i.failuresCapped ? ' **The scan of the failures hit its record limit: causes and classification cover only the newest failures.**' : '') +
         (i.comparisonCut ? ' The previous period is not compared: the scan reached its record limit before all of it was read.' : ''),
     },
   };

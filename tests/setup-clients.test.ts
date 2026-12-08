@@ -5,7 +5,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import {
   buildLaunchEntry,
   claudeCodeCommand,
@@ -19,6 +19,8 @@ import {
   setupCommand,
   warmStart,
   writeClientEntry,
+  claudeCodeTarget,
+  inheritedXcodeConfigDir,
   type ClientContext,
   type ClientTarget,
 } from '../src/cli/clients.js';
@@ -713,6 +715,85 @@ describe('setup clients commands', () => {
     });
   });
 
+  describe('macOS: the claude that Claude Desktop or Xcode bundles, and Xcode\'s Claude Agent', () => {
+    const touch = (p: string) => {
+      mkdirSync(dirname(p), { recursive: true });
+      writeFileSync(p, '');
+      return p;
+    };
+    const mac = () => ({ ...ctx, platform: 'darwin' as const, env: { PATH: join(home, 'nothing') } });
+    const norm = (p?: string) => (p ? resolve(p) : p);
+
+    it('findClaudeCli: no claude on PATH → Claude Desktop\'s newest bundled copy, else Xcode\'s newest', () => {
+      expect(findClaudeCli(mac())).toBeUndefined();
+      const xcodeOld = touch(join(home, 'Library', 'Developer', 'Xcode', 'CodingAssistant', 'Agents', 'XcodeVersions', '27.1', 'claude', 'claude'));
+      const xcodeNew = touch(join(home, 'Library', 'Developer', 'Xcode', 'CodingAssistant', 'Agents', 'XcodeVersions', '27.2', 'claude', 'claude'));
+      expect(norm(findClaudeCli(mac())?.path)).toBe(norm(xcodeNew));
+      expect(xcodeOld).not.toBe(xcodeNew);
+      const cc = join(home, 'Library', 'Application Support', 'Claude', 'claude-code');
+      touch(join(cc, '2.1.9', 'bin', 'claude.app', 'Contents', 'MacOS', 'claude'));
+      const newest = touch(join(cc, '2.1.10', 'x', 'claude.app', 'Contents', 'MacOS', 'claude'));
+      expect(norm(findClaudeCli(mac())?.path)).toBe(norm(newest)); // 2.1.10 is newer than 2.1.9 (numeric, not text, order)
+      const onPath = touch(join(home, 'bin', 'claude'));
+      expect(norm(findClaudeCli({ ...mac(), env: { PATH: join(home, 'bin') } })?.path)).toBe(norm(onPath)); // PATH first
+    });
+
+    it('add / remove xcode writes ClaudeAgentConfig/.claude.json through the claude command; never on other systems', async () => {
+      const dir = join(home, 'Library', 'Developer', 'Xcode', 'CodingAssistant', 'ClaudeAgentConfig');
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, '.claude.json');
+      const calls: string[][] = [];
+      const cli = {
+        path: join(home, 'Library', 'Developer', 'Xcode', 'CodingAssistant', 'Agents', 'XcodeVersions', '27.2', 'claude', 'claude'),
+        run: (args: string[]) => {
+          calls.push(args);
+          const data = existsSync(file) ? json(file) : {};
+          data.mcpServers ??= {};
+          if (args[1] === 'remove') delete data.mcpServers[args[2]];
+          else data.mcpServers[args[4]] = JSON.parse(args[5]);
+          writeFileSync(file, JSON.stringify(data));
+          return { ok: true, output: 'ok' };
+        },
+      };
+      ctx = { ...mac(), claudeCli: () => undefined, xcodeCli: () => cli };
+      const list = io();
+      expect(await runSetupCli(['clients'], list.s)).toBe(0);
+      expect(list.all()).toMatch(/xcode\s+Xcode \(Claude Agent\): installed, not set up/);
+      const t = io();
+      expect(await runSetupCli(['clients', 'add', 'xcode', '--yes'], t.s)).toBe(0);
+      expect(calls[0].slice(0, 5)).toEqual(['mcp', 'add-json', '--scope', 'user', 'digital-ai-testing']);
+      expect(json(file).mcpServers['digital-ai-testing'].type).toBe('stdio');
+      expect(t.all()).toContain('Xcode: added for Xcode\'s Claude Agent');
+      const again = io();
+      expect(await runSetupCli(['clients', 'add', 'xcode'], again.s)).toBe(0);
+      expect(again.all()).toContain('Xcode: already set up');
+      expect(await runSetupCli(['clients', 'remove', 'xcode', '--yes'], io().s)).toBe(0);
+      expect(json(file).mcpServers['digital-ai-testing']).toBeUndefined();
+
+      ctx = { ...ctx, platform: 'win32' };
+      const notMac = io();
+      expect(await runSetupCli(['clients', 'add', 'xcode'], notMac.s)).toBe(2);
+      expect(notMac.all()).toContain('macOS only');
+    });
+
+    it('setup run from an Xcode agent\'s terminal: Xcode\'s CLAUDE_CONFIG_DIR is ignored for Claude Code, another one is kept', async () => {
+      const xdir = join(home, 'Library', 'Developer', 'Xcode', 'CodingAssistant', 'ClaudeAgentConfig');
+      const inXcode = { ...mac(), env: { PATH: join(home, 'nothing'), CLAUDE_CONFIG_DIR: `${xdir}/` } };
+      expect(inheritedXcodeConfigDir(inXcode)).toBe(true);
+      expect(norm(claudeCodeTarget(inXcode).file)).toBe(norm(join(home, '.claude.json')));
+      const own = { ...mac(), env: { PATH: join(home, 'nothing'), CLAUDE_CONFIG_DIR: join(home, 'cc') } };
+      expect(inheritedXcodeConfigDir(own)).toBe(false);
+      expect(norm(claudeCodeTarget(own).file)).toBe(norm(join(home, 'cc', '.claude.json')));
+      expect(inheritedXcodeConfigDir({ ...inXcode, platform: 'linux' })).toBe(false);
+
+      const xcodeClaude = touch(join(home, 'Library', 'Developer', 'Xcode', 'CodingAssistant', 'Agents', 'XcodeVersions', '27.2', 'claude', 'claude'));
+      ctx = { ...inXcode, claudeCli: () => ({ path: xcodeClaude, run: () => ({ ok: true, output: '' }) }), xcodeCli: () => undefined };
+      const list = io();
+      expect(await runSetupCli(['clients'], list.s)).toBe(0);
+      expect(list.all()).toMatch(/claude-code .*using the copy Xcode bundles.*Xcode's and is ignored for Claude Code/);
+    });
+  });
+
   it.runIf(process.platform === 'win32')('findClaudeCli: npm\'s claude.cmd wrapper → its claude.exe, run without a shell', () => {
     const bin = join(home, 'bin');
     const exe = join(bin, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
@@ -821,6 +902,13 @@ describe('the local copy when setup runs as another version', async () => {
     await runSetupCli(['clients', 'add', '--pin', '--yes'], pinned.s);
     expect(readPointer(root)).toMatchObject({ version: '3.0.0', policy: { channel: 'pinned', version: '3.0.0' } });
     expect(pinned.all()).toContain('Updates: changed from follows releases (latest) to stays on 3.0.0 (--pin).');
+    // --pin alone, outside a terminal (an agent's shell), moves a pin to another version: --pin is the answer.
+    writePointer(root, { version: '3.0.0', policy: { channel: 'pinned', version: '3.0.0' }, policySource: 'command' });
+    const repin = withCopy('3.0.1');
+    await runSetupCli(['clients', 'add', '--pin'], repin.s);
+    expect(readPointer(root)).toMatchObject({ version: '3.0.1', policy: { channel: 'pinned', version: '3.0.1' } });
+    expect(repin.all()).toContain('Updates: changed from stays on 3.0.0 to stays on 3.0.1 (--pin).');
+    expect(repin.all()).not.toContain('Updates: kept');
     fake('3.0.2');
     writePointer(root, { version: '3.0.1', policy: { channel: 'latest' }, policySource: 'command' });
     await runSetupCli(['clients', 'add'], withCopy('3.0.2').s);

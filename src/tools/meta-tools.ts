@@ -175,9 +175,12 @@ const DOMAINS: Array<[module: string, label: string, note: string]> = [
   ['transactions', 'Transactions', 'list, detail, performance summary, trend (all roles)'],
   ['performance', 'Performance Comparison', 'compare, confounds, outliers, transaction control (all roles)'],
   ['usage-reports', 'Usage Reports', 'summarize, download, download command (Cloud Admin)'],
+  ['report', 'Reports', 'ready-made HTML reports (tests, failures, devices, usage, performance) and a report of any data'],
   ['boilerplate', 'Boilerplate', 'Appium/Selenium test projects, Test Orchestrator agent, validate_test_script'],
   ['test-runs', 'Test Runs', 'Espresso/XCUITest/Maestro runs, status, cancel, command, Maestro flow generation'],
   ['inspection', 'Mobile Inspection', 'live sessions: element tree, find, tap, type, gestures, keys, app/device control, webview contexts, device log, HAR/log capture, network, camera injection, Android Auto / CarPlay, audio'],
+  // Both were printed as raw module names ("exploration", "report") among the titled rows.
+  ['exploration', 'App Exploration', 'map an app: explore, status, flows to test, compare two maps'],
   ['web-inspection', 'Browser Inspection', 'live browser sessions: DOM, find, navigate, actions, console and network log'],
   ['debug', 'Remote Debug', 'get_remote_debug_command'],
   ['workflows', 'Workflows', 'project setup / teardown (Cloud Admin)'],
@@ -224,7 +227,27 @@ export function connectivityExamples(role: string | undefined): string[] {
 /** Tests only. */
 export function resetConnectivityExamplesForTests(): void {
   examplesShown = false;
+  mapsShown = undefined;
+  mapsShownAt = 0;
 }
+/** Tests only: makes the last full get_server_info answer `ms` older. */
+export function ageServerInfoForTests(ms: number): void {
+  mapsShownAt -= ms;
+}
+
+/**
+ * The capability table and the analytics map of get_server_info (about 5.5k of its 8k characters) are shown on the
+ * first call of a server run, and again when they changed (a toolset loaded), when detail is "full", or when the last
+ * full answer is more than half an hour old. Other calls carry one line: agents call get_server_info many times a
+ * session (25 calls in one) and the maps never change between them.
+ *
+ * WHY the half hour: a client can keep one server process for every conversation, and the server cannot tell a new
+ * conversation from the next call of the same one. A new conversation that got only the short answer had never been
+ * given the table. Time since the last full answer is the stand-in for "new conversation".
+ */
+let mapsShown: string | undefined;
+let mapsShownAt = 0;
+export const FULL_INFO_AGAIN_MS = 30 * 60_000;
 
 export function registerMetaTools(server: McpServer): void {
   // ─── get_server_info ───────────────────────────────────────────────────────
@@ -232,8 +255,10 @@ export function registerMetaTools(server: McpServer): void {
   server.tool(
     'get_server_info',
     'Returns the running server version (and, when a newer release exists, how to update to it), target API URL, registered tool count, and capability domains. Call this first to verify the running build matches the expected version — if tools are missing, update it: ' + staleBuildRemedy(),
-    {},
-    async () => {
+    {
+      detail: z.enum(['full']).optional().describe('"full": repeat the capability table and the analytics map. Without it they come in the first answer of a server run and again after 30 minutes; answers in between carry one line instead.'),
+    },
+    async ({ detail }) => {
       const name = process.env['MCP_SERVER_NAME'] ?? 'digital-ai-testing-mcp';
       const version = getServerVersion();
       const activeProfile = getActiveProfileName();
@@ -260,7 +285,7 @@ export function registerMetaTools(server: McpServer): void {
         : active.source === 'store'
           ? ` · from the credential store (key in ${active.keyStore === 'os' ? 'the OS keychain' : 'the profiles file'})`
           : ' · from environment variables';
-      const loneKey = loneAccessKeyNote();
+      const loneKey = loneAccessKeyNote(true);
       const envLine0 = envCount > 1
         ? `Active profile:   "${activeProfile}" — ${keyLabel}${from} (${envCount} profiles — use list_environments / switch_environment)`
         : `Active profile:   "${activeProfile}" — ${keyLabel}${from}`;
@@ -277,9 +302,28 @@ export function registerMetaTools(server: McpServer): void {
         `Upload timeout:   ${uploadTimeout}ms`,
         '',
         `Registered tools: ${registeredToolCount()} tools + 2 resources + 7 prompts`,
+      ];
+      const capabilities = capabilityLines();
+      const sinceFull = Date.now() - mapsShownAt;
+      const repeat = detail === 'full' || mapsShown !== capabilities.join('\n') || sinceFull > FULL_INFO_AGAIN_MS;
+      mapsShown = capabilities.join('\n');
+      if (repeat) mapsShownAt = Date.now();
+      if (!repeat) {
+        const minutes = Math.round(sinceFull / 60_000);
+        const ago = minutes < 1 ? 'less than a minute ago' : `${minutes} minute${minutes === 1 ? '' : 's'} ago`;
+        lines.push(
+          '',
+          `The capability table and the analytics map were in the get_server_info answer ${ago} (unchanged since); detail: "full" repeats them.`,
+          '',
+          'If a tool you expect is missing, the running build is stale.',
+          staleBuildRemedy(),
+        );
+        return { content: [{ type: 'text', text: lines.join('\n') }] };
+      }
+      lines.push(
         '',
         'Capability domains:',
-        ...capabilityLines(),
+        ...capabilities,
         '',
         '── High-value analytics (one or two calls each) ──',
         '  Functional quality:',
@@ -318,7 +362,7 @@ export function registerMetaTools(server: McpServer): void {
         'If a tool you expect is missing, the running build is stale.',
         staleBuildRemedy(),
         'Then call check_connectivity to verify the backend is reachable.',
-      ];
+      );
 
       return { content: [{ type: 'text', text: lines.join('\n') }] };
     }

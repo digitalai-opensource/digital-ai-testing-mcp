@@ -76,6 +76,40 @@ describe('analyzeDeviceHealth', () => {
     }
   });
 
+  it('a high fail ratio made of app or test failures does not flag the device', () => {
+    const refused = 'Failed to install application: INSTALL_FAILED_OLDER_SDK: Requires newer sdk version #35 (current version is #33)';
+    const out = analyzeDeviceHealth([
+      // APP: 10 of 12 failed, every failure the app's (a build the phone's Android cannot take).
+      ...Array.from({ length: 10 }, (_, i) => run('APP', `install ${i}`, 'Failed', i + 1, { cause: refused, errorCategory: 'application' })),
+      run('APP', 'other a', 'Passed', 20), run('APP', 'other b', 'Passed', 21),
+      // MIXED: same ratio, but 2 of 10 failures are the device's: a material share, still flagged.
+      ...Array.from({ length: 8 }, (_, i) => run('MIXED', `check ${i}`, 'Failed', i + 1, { cause: 'expected 1 but was 2', errorCategory: 'assertion' })),
+      ...Array.from({ length: 2 }, (_, i) => run('MIXED', `lost ${i}`, 'Error', i + 1, { cause: 'device disconnected', errorCategory: 'device' })),
+      run('MIXED', 'other a', 'Passed', 20), run('MIXED', 'other b', 'Passed', 21),
+      // ONE: over the threshold with a single run, and no test of it passed elsewhere.
+      run('ONE', 'solo', 'Failed', 1, { errorCategory: 'device' }),
+    ], { minRuns: 3, failRatioThreshold: 0.5 }).devices;
+    const app = out.find((d) => d.serial === 'APP')!;
+    assert.equal(app.flagged, false);
+    assert.deepEqual(app.reasons, []);
+    assert.equal(app.infraShare, 0);
+    assert.match(app.notFlaggedBecause!, /fail ratio 83% is over the threshold, but 10 of 10 failures are classified application . assertion . script/);
+    assert.match(app.topCauses[0].cause, /current version is #33/, 'a real sample of the cause, not the group key');
+    const mixed = out.find((d) => d.serial === 'MIXED')!;
+    assert.equal(mixed.flagged, true);
+    assert.match(mixed.reasons.join(' '), /fail ratio 83%/);
+    assert.match(out.find((d) => d.serial === 'ONE')!.notFlaggedBecause!, /only 1 run\(s\): the fail ratio counts from 3 runs/);
+  });
+
+  it('quotes each top cause short', () => {
+    const long = `Cannot start the application. Original error: ${'the element was not found on the screen '.repeat(12)}`;
+    const d = analyzeDeviceHealth([run('L', 'a', 'Failed', 1, { cause: long }), run('L', 'b', 'Failed', 2, { cause: long }), run('L', 'c', 'Failed', 3, { cause: long })],
+      { minRuns: 3, failRatioThreshold: 0.5 }).devices[0];
+    assert.equal(d.topCauses[0].count, 3);
+    assert.ok(d.topCauses[0].cause.length <= 121, `${d.topCauses[0].cause.length} characters`);
+    assert.match(d.topCauses[0].cause, /^the element was not found.*…$/);
+  });
+
   it('skips runs without a device and reports the baseline over device runs', () => {
     assert.equal(runsWithoutDevice, 1);
     assert.equal(baselineFailRatio, 0.625); // 5 of the 8 device runs
@@ -116,6 +150,18 @@ describe('find_unhealthy_devices handler', () => {
     assert.deepEqual(d.failsOnlyHere, ['login']);
     const listCall = api.requests.find((r) => r.path === '/reporter/api/tests/list')!.json;
     assert.deepEqual(listCall.keys, ['device.serialNumber', 'device.name', 'device.os', 'cause', 'errorCategory']);
+  });
+
+  it('says how many devices there are and whether the list was cut', async () => {
+    const all = await tools.callJson('find_unhealthy_devices', {});
+    assert.equal(all.devicesTotal, 2);
+    assert.equal(all.truncated, false);
+    const cut = await tools.callJson('find_unhealthy_devices', { maxResults: 1 });
+    assert.equal((cut.devices as unknown[]).length, 1);
+    assert.equal(cut.devicesTotal, 2);
+    assert.equal(cut.truncated, true);
+    const text = await tools.call('find_unhealthy_devices', { maxResults: 1, outputFormat: 'human' });
+    assert.match(text.text, /1 of 2 devices shown \(maxResults\)/);
   });
 
   it('tag alone previews and changes nothing', async () => {

@@ -4,7 +4,7 @@
  * prerequisite; the agent never accepts on the user's behalf).
  */
 import type { Manifest } from '../api/app-crawl.js';
-import type { Locator } from './app-exploration.js';
+import { holdsEmail, maskEmails, maskEmailsDeep, type Locator } from './app-exploration.js';
 import type { CodegenFlow, CodegenLogin } from './flow-codegen.js';
 
 export type FlowKind = 'login' | 'navigate' | 'form' | 'destructive';
@@ -31,9 +31,9 @@ export interface ProposedFlow {
 
 const SHOWS_VALUE = /[$€£¥]\s?\d|\(\s*[$€£¥]?\d[\d.,]*\s*\)/;
 // A text that changes with the user or the run is never a check (a greeting with the user's name fails for another
-// test login): greetings followed by a name, amounts, dates and times.
+// test login): greetings followed by a name, amounts, dates and times, and an e-mail address (the signed-in account's).
 const VARIES = /^(welcome|hello|hi|hey|good (morning|afternoon|evening))\b\W+\S|\d{1,2}[:/.]\d{2}|\b(19|20)\d{2}\b/i;
-export const stableCheckText = (label: string): boolean => !VARIES.test(label) && !SHOWS_VALUE.test(label);
+export const stableCheckText = (label: string): boolean => !VARIES.test(label) && !SHOWS_VALUE.test(label) && !holdsEmail(label);
 const slug =(t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'screen';
 
 // A label that submits or moves a form on: the verb begins the label, alone or with a short object ("Review", "Pay now",
@@ -69,6 +69,13 @@ export function proposeFlows(m: Manifest): ProposedFlow[] {
   const flows: ProposedFlow[] = [];
   const used = new Set<string>();
   const id = (base: string) => { let k = base; for (let n = 2; used.has(k); n++) k = `${base}-${n}`; used.add(k); return k; };
+  // A flow id never spells out an e-mail address the app showed (a screen titled with the signed-in account's address):
+  // the id is made from the masked text. An id the user accepted before is kept, so the acceptance still matches.
+  const acceptedIds = new Set((m.acceptedFlows ?? []).map((a) => a.id));
+  const named = (prefix: string, text: string) => {
+    const plain = `${prefix}-${slug(text)}`;
+    return id(holdsEmail(text) && !acceptedIds.has(plain) ? `${prefix}-${slug(maskEmails(text))}` : plain);
+  };
   // What proves a flow reached its screen: the screen's own title text, else an element the screen before it does not
   // have; never a framework container (android:id/content is on every screen).
   const check = (s: Manifest['screens'][number]) => {
@@ -93,7 +100,7 @@ export function proposeFlows(m: Manifest): ProposedFlow[] {
     // could not get there.
     if (s.login || s.noRoute) continue;
     if (s.path.length) {
-      flows.push({ id: id(`open-${slug(s.title)}`), kind: 'navigate', title: `Open ${s.title}`, screen: s.title, steps: s.path, ...(check(s) ? { check: check(s) } : {}) });
+      flows.push({ id: named('open', s.title), kind: 'navigate', title: `Open ${s.title}`, screen: s.title, steps: s.path, ...(check(s) ? { check: check(s) } : {}) });
     }
     // A field that already shows a value ("Checking ($1,000.00)") is a selection, not an entry field: the test keeps it.
     // (Explorations before drop-downs were recognised recorded them as text fields: the value test still applies there.)
@@ -105,7 +112,7 @@ export function proposeFlows(m: Manifest): ProposedFlow[] {
     if (fields.length || choices.length) {
       const submit = submitControl(m, s);
       flows.push({
-        id: id(`submit-${slug(s.title)}`), kind: 'form', title: submit ? `Fill and submit ${s.title}` : `Fill in ${s.title}`, screen: s.title, steps: s.path,
+        id: named('submit', s.title), kind: 'form', title: submit ? `Fill and submit ${s.title}` : `Fill in ${s.title}`, screen: s.title, steps: s.path,
         ...(fields.length ? { needsData: fields } : {}), ...(choices.length ? { choices } : {}), ...(submit ? { action: submit } : {}),
         caution: submit
           ? 'Submitting may change data in the app (the crawl never submitted it): use test data and a test account.'
@@ -114,7 +121,7 @@ export function proposeFlows(m: Manifest): ProposedFlow[] {
     }
     for (const d of s.notVisited.filter((n) => n.kind === 'destructive')) {
       flows.push({
-        id: id(`confirm-${slug(d.label)}`), kind: 'destructive', title: `${d.label} (on ${s.title})`, screen: s.title, steps: s.path, action: d.label,
+        id: named('confirm', d.label), kind: 'destructive', title: `${d.label} (on ${s.title})`, screen: s.title, steps: s.path, action: d.label,
         caution: 'Destructive: it may delete data or end the session. Accept only if a test should do this; the crawl never tapped it.',
       });
     }
@@ -133,6 +140,20 @@ export function codegenInput(m: Manifest, ids: string[]): { flows: CodegenFlow[]
   const login = loginScreen?.loginLocators;
   const flows: CodegenFlow[] = [];
   const skipped: string[] = [];
+  // A generated test never holds an e-mail address the app showed (the signed-in account's): a control found by one
+  // only exists for that account, so a flow that needs such a locator is not written, and every text that goes into
+  // the test (titles, labels, comments) is masked.
+  const byAddress = (v: unknown): boolean => {
+    if (Array.isArray(v)) return v.some(byAddress);
+    if (!v || typeof v !== 'object') return false;
+    const o = v as { using?: unknown; value?: unknown };
+    return typeof o.using === 'string' && typeof o.value === 'string' ? holdsEmail(o.value) : Object.values(v).some(byAddress);
+  };
+  const done = () => {
+    const kept = flows.filter((f) => !byAddress(f));
+    for (const f of flows) if (!kept.includes(f)) skipped.push(`${f.id} (a step is found by an e-mail address the app showed, which exists only for that account)`);
+    return { flows: maskEmailsDeep(kept), ...(login ? { login } : {}), skipped };
+  };
   // Every flow starts behind the login: without its locators (an exploration from before they were kept) no test could
   // get past it, so none is written.
   if (m.screens.some((s) => s.login === 'done') && !login) {
@@ -183,5 +204,5 @@ export function codegenInput(m: Manifest, ids: string[]): { flows: CodegenFlow[]
     }
     flows.push({ id: f.id, title: f.title, kind: 'navigate', steps: f.steps, ...extra, ...(f.check ? { check: f.check } : {}) });
   }
-  return { flows, ...(login ? { login } : {}), skipped };
+  return done();
 }

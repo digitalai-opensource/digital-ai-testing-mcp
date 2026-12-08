@@ -120,5 +120,7 @@ describe('get_project_settings — unwraps string-valued getters', () => {
     assert.equal(j.maxQueuedTests, 50);
     assert.equal(j.maxConcurrentBrowserSessions, -1);
     assert.equal(j.maxAutomationMemoryMB, 512);
+    // A bare -1 was read as "probably unlimited".
+    assert.equal(j.limitsNote, '-1 = no limit');
   });
 });

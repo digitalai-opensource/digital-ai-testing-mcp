@@ -72,7 +72,9 @@ import { secondsSinceReleased,
   installedAppVersion,
 } from '../api/webdriver.js';
 import type { InspectionSession } from '../types/digital-ai.js';
-import { openInspectionMap, setInspectionApp, beforeInspectionTap, recordAfterAction, inspectionMapIdle, closeInspectionMap, noteInspectionTyping, goToMappedScreen, compareWithMapScreen, inspectionMapId } from '../api/inspection-map.js';
+import { openInspectionMap, setInspectionApp, beforeInspectionTap, recordAfterAction, inspectionMapIdle, closeInspectionMap, noteInspectionTyping, goToMappedScreen, compareWithMapScreen, inspectionMapId, inspectionMapFor } from '../api/inspection-map.js';
+import { parseCloudAppRef, buildsForRef } from '../api/app-builds.js';
+import { getApplicationInfo } from '../api/applications.js';
 import { nearestElements } from '../utils/locator-candidates.js';
 import { parseScreen, decodeXmlValue } from '../utils/app-exploration.js';
 import { unsafePath, screenAtPath } from '../api/app-crawl.js';
@@ -373,8 +375,23 @@ export function noResetFor(args: { app?: string; noReset?: boolean }): boolean {
   return args.noReset ?? !/^cloud:/i.test(args.app?.trim() ?? '');
 }
 
-/** Activities of the phone's home screen (launchers of several makers): the app under test is not in front. */
-const LAUNCHER_ACTIVITY_RE = /launcher|NexusLauncher|TouchWiz|HomeActivity|\.home\./i;
+/**
+ * Activities of the phone's home screen (launchers of several makers): the app under test is not in front. Only names a
+ * launcher uses: apps often call their own activities LauncherActivity, HomeActivity or put them in a ".home." package,
+ * and those must not read as the phone's home screen.
+ */
+const LAUNCHER_ACTIVITY_RE = /(^|\.)(launcher3?|nexuslauncher|quickstep|unihome)(\.|$)|miui\.home\.|NexusLauncherActivity|QuickstepLauncher|TouchWiz|^\.activities\.LauncherActivity$/i;
+/** A launcher activity, and not one of the app's own (an absolute name in the app's package is the app). */
+const isLauncherActivity = (activity: string, appPackage?: string) =>
+  LAUNCHER_ACTIVITY_RE.test(activity) && !(appPackage && activity.startsWith(`${appPackage}.`));
+
+/**
+ * The `app` argument each session was started with, by handle. A session that continues a map (mapFrom) records into
+ * that map, whose app record can name another build than the one this session installed.
+ */
+const startedFromApp = new Map<string, string>();
+/** Whether the repository build a session started from has camera support, by handle (null = it cannot be tied to a record). */
+const cameraSupportBySession = new Map<string, boolean | null>();
 
 export function registerInspectionTools(server: McpServer): void {
   // ── start_inspection_session ──────────────────────────────────────────────
@@ -482,7 +499,7 @@ export function registerInspectionTools(server: McpServer): void {
         .describe('iOS CarPlay only, with automotiveProjection: content for the instrument cluster display.'),
       mapFrom: z.string().regex(/^(?:explore|map)-[a-z0-9]+$/).optional()
         .describe('Continue this map (an exploration\'s or an earlier guided session\'s jobId): its screens are known and go_to_screen replays their routes. What the session sees is saved as a NEW map that names this one (this one is never changed by a session); a session with fewer than two element taps saves no map. Offered at the end of an exploration; ask the user first.'),
-      appReleaseVersion: z.string().optional().describe('With app: the build to install, when the repository holds several builds of the app (its release version, as the failing run used).'),
+      appReleaseVersion: z.string().optional().describe('With app: the build to install, when the repository holds several builds of the app (its release version, as the failing run used). On an Appium Grid project the server finds the build with this version and names it by its unique name; a version no build has is refused.'),
       appBuildVersion: z.string().optional().describe('With app: the build version of that build.'),
       idleTimeoutSeconds: z
         .number()
@@ -578,6 +595,7 @@ export function registerInspectionTools(server: McpServer): void {
           ...(args.appReleaseVersion ? { appReleaseVersion: args.appReleaseVersion } : {}),
           ...(args.appBuildVersion ? { appBuildVersion: args.appBuildVersion } : {}),
         });
+        if (args.app) startedFromApp.set(session.handle, args.app);
         // The session records a map of the screens the user goes through: saved when the session stops.
         openInspectionMap(session.handle, {
           platform: args.platform ?? 'android',
@@ -624,7 +642,7 @@ export function registerInspectionTools(server: McpServer): void {
             screenNote =
               `The app is NOT in the foreground: ${foregroundPackage} is (activity "${currentActivity ?? 'unknown'}"). ` +
               `Call launch_app(packageName: "${wantedPackage}"${args.appActivity ? `, activity: "${args.appActivity}"` : ''}) before acting on the app.`;
-          } else if (!foregroundPackage && currentActivity && LAUNCHER_ACTIVITY_RE.test(currentActivity)) {
+          } else if (!foregroundPackage && currentActivity && isLauncherActivity(currentActivity, wantedPackage)) {
             // No package to compare (the Appium Grid has no shell), but the activity is the phone's home screen.
             screenNote =
               `The app is NOT in the foreground: the phone's home screen is (activity "${currentActivity}"). ` +
@@ -664,6 +682,7 @@ export function registerInspectionTools(server: McpServer): void {
           platform: session.platform,
           ...(currentActivity !== null ? { currentActivity } : {}),
           ...(screenNote ? { screenNote } : {}),
+          ...(session.startNotes?.length ? { startNotes: session.startNotes } : {}),
           ...(orientationNote ? { orientationNote } : {}),
           ...(orientation ? { orientation } : {}),
           device: {
@@ -778,6 +797,8 @@ export function registerInspectionTools(server: McpServer): void {
         // The map of the screens the user went through: saved like an exploration's, so the flows and test generation
         // tools (and a later session) can use it.
         const map = closeInspectionMap(args.handle);
+        startedFromApp.delete(args.handle);
+        cameraSupportBySession.delete(args.handle);
         if (map && 'notSaved' in map) {
           text += `\n\n🗺️ No map saved: ${map.notSaved}.`;
         } else if (map) {
@@ -991,6 +1012,8 @@ export function registerInspectionTools(server: McpServer): void {
     '"css selector" (ONLY inside a WEBVIEW context — see webview_context). ' +
     'Prefer them in that order and copy the strategy you used into the generated test. Attributes are fetched for the first ' +
     'maxResults matches (default 20); the rest are listed by elementId — narrow the selector rather than raising it. ' +
+    'On an Appium Grid session every command takes about a second and finds run one after the other: a long list is ' +
+    'detailed only as far as the time budget reaches (the first match always), so narrow the selector there. ' +
     'Android TOASTS: find xpath //android.widget.Toast[contains(@text,\'<part of the message>\')] straight after the action ' +
     'that shows it — the text check must be IN the locator: the toast element goes stale at once (reading its text ' +
     'afterwards fails) and the toast is gone within a few seconds.',
@@ -1083,8 +1106,11 @@ export function registerInspectionTools(server: McpServer): void {
         }
 
         if (idsOnly > 0) {
+          // On the Appium Grid the time budget, not the cap, is what cuts a list short: say why, and what helps.
+          const onGrid = requireSession(args.handle).sessionFormat === 'jwp' && detailed.length < Math.min(elements.length, args.maxResults ?? 20);
           lines.push(
             `Attributes shown for ${detailed.length} of ${elements.length} (cap ${args.maxResults ?? 20} or the time budget). ` +
+              (onGrid ? 'On the Appium Grid every command takes about a second, so the time budget ends before a long list is read: a narrower selector gets every match detailed. ' : '') +
               `Remaining elementIds, in order (still usable with tap_element etc.):`,
             ...elements.slice(detailed.length).map((e, i) => `  ${detailed.length + i + 1}. ${e.elementId}`),
             '',
@@ -1502,9 +1528,12 @@ export function registerInspectionTools(server: McpServer): void {
           // Still refused: a route that changed data, and destructive, store and form-commit steps (unsafePath with writes
           // allowed keeps those).
           unsafePath: (m, x) => {
-            const changed = x.path.map((st, k) => ({ st, from: screenAtPath(m, x.path.slice(0, k)) }))
-              .find(({ st, from }) => from?.navigation.some((n) => n.label === st.label && (n.changedData || n.userWrite)));
-            return changed ? `reached only through "${changed.st.label}", which changed data when it was followed` : unsafePath(m, x, true);
+            const steps = x.path.map((st, k) => ({ st, from: screenAtPath(m, x.path.slice(0, k)) }));
+            const changed = steps.find(({ st, from }) => from?.navigation.some((n) => n.label === st.label && (n.changedData || n.userWrite)));
+            if (changed) return `reached only through "${changed.st.label}", which changed data when it was followed`;
+            // A row of a list of options an exploration with write paths followed: replaying it chooses that option again.
+            const chooses = steps.find(({ st, from }) => from?.navigation.some((n) => n.label === st.label && n.selects));
+            return chooses ? `reached only through "${chooses.st.label}", which selects an option in a list of options (a setting changes)` : unsafePath(m, x, true);
           },
           ...(login ? { login } : {}),
         });
@@ -2010,7 +2039,7 @@ export function registerInspectionTools(server: McpServer): void {
           }
           case 'get_alert': {
             const a = await getAlertInfo(args.handle);
-            return { content: [{ type: 'text' as const, text: `Alert text: ${JSON.stringify(a.text)}${a.buttons ? `\nButtons: ${a.buttons.map((b) => `"${b}"`).join(', ')} — press one with accept_alert + buttonLabel` : ''}` }] };
+            return { content: [{ type: 'text' as const, text: `Alert text: ${JSON.stringify(a.text)}${a.buttons ? `\nButtons: ${a.buttons.map((b) => `"${b}"`).join(', ')} — press one with accept_alert or dismiss_alert + buttonLabel` : ''}` }] };
           }
           case 'accept_alert':
           case 'dismiss_alert': {
@@ -2276,6 +2305,37 @@ export function registerInspectionTools(server: McpServer): void {
   );
 
   // ── inject_camera_image ────────────────────────────────────────────────────
+  // Whether the repository build a session started from has camera support: looked up once per session. A repository
+  // that could not be read is not remembered (the next call asks again).
+  const sessionBuildCameraSupport = async (handle: string): Promise<boolean | undefined> => {
+    if (!cameraSupportBySession.has(handle)) {
+      let known: boolean | null = null;
+      let read = true;
+      try {
+        // The session's own `app` argument first: with mapFrom the map's app record is the earlier map's build, which
+        // can be another one (the same app uploaded again with camera: true under a new unique name).
+        const own = startedFromApp.get(handle);
+        const mapped = inspectionMapFor(handle)?.app;
+        const app = own ? { appRef: own, repositoryId: undefined } : mapped;
+        const platform = requireSession(handle).platform;
+        const ref = parseCloudAppRef(app?.appRef);
+        if (ref && platform !== 'web') {
+          // A package reference can install any of its uploads (newest, or one picked by version): the answer is known
+          // only when every upload of it says the same.
+          const builds = await buildsForRef(platform, ref, undefined);
+          if (!builds) read = false;
+          const values = new Set((builds ?? []).map((b) => b.cameraSupport));
+          if (values.size === 1) { const [only] = values; if (typeof only === 'boolean') known = only; }
+        } else if (!app?.appRef && app?.repositoryId) {
+          const record = await getApplicationInfo(app.repositoryId);
+          if (typeof record.cameraSupport === 'boolean') known = record.cameraSupport;
+        }
+      } catch { read = false; /* not known: the answer says what to check */ }
+      if (!read) return undefined;
+      cameraSupportBySession.set(handle, known);
+    }
+    return cameraSupportBySession.get(handle) ?? undefined;
+  };
   server.tool(
     'inject_camera_image',
     'Camera image injection: the next camera capture in the app under test returns the given image instead of the sensor ' +
@@ -2291,7 +2351,15 @@ export function registerInspectionTools(server: McpServer): void {
       const mobileErr = requireMobileSession(args.handle, 'inject_camera_image');
       if (mobileErr) return mobileErr;
       try {
-        return { content: [{ type: 'text' as const, text: `✅ ${await injectCameraImage(args.handle, args.source)}` }] };
+        const armed = await injectCameraImage(args.handle, args.source);
+        // The platform answers "armed" for a build uploaded without the camera option too, and the capture is then the real camera.
+        const camera = await sessionBuildCameraSupport(args.handle);
+        if (camera === false) {
+          return { content: [{ type: 'text' as const, text:
+            `⚠️ The image was sent, but the build this session started from was uploaded without the camera option (its record says cameraSupport false): ` +
+            'the capture will be the real camera, not this image. Upload the build again with camera: true under a new unique name, then install it and start again.' }] };
+        }
+        return { content: [{ type: 'text' as const, text: `✅ ${armed}${camera === undefined ? ' If the capture is the real camera, the build was uploaded without camera: true (get_application_info shows cameraSupport).' : ''}` }] };
       } catch (e) {
         return { content: [{ type: 'text' as const, text: `Error (inject_camera_image): ${(e as Error).message}` }], isError: true };
       }

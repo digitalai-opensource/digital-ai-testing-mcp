@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startStubApi, connectTools, accountInfo, reply, type StubApi, type ToolClient } from './helpers/offline.js';
 import assert from 'node:assert/strict';
-import { progressMilestone, waitForMilestone, bestMaps, registerExplorationTools, type MapEntry } from '../src/tools/exploration-tools.js';
+import { progressMilestone, waitForMilestone, bestMaps, notTappedWords, untapped, compactManifest, registerExplorationTools, type MapEntry } from '../src/tools/exploration-tools.js';
 
 describe('app_map_status waitSeconds', () => {
   it('the milestone is the screen count during the crawl, the whole line before it', () => {
@@ -55,13 +55,30 @@ describe('app_map_status: which map to use', () => {
     source: 'exploration', date, screens, accepted, routesLeft: 0, status: 'done',
   });
 
-  it('each repository copy of one version gets its own pick', () => {
-    const best = bestMaps([
+  it('one app gets ONE pick: of two repository copies, the one the active project holds', () => {
+    const maps = [
       map('grid-copy', 200, 20, 0, '2026-12-04T00:35'),
       map('default-copy', 100, 40, 3, '2026-12-03T23:20'),
       map('default-older', 100, 39, 2, '2026-12-03T23:00'),
-    ]);
-    assert.deepEqual([...best.keys()].sort(), ['default-copy', 'grid-copy']);
+    ];
+    // Which copy the project holds is not known: the map with the accepted flows.
+    assert.deepEqual([...bestMaps(maps).keys()], ['default-copy']);
+    // Known: another project's copy is never the one to use, whatever it holds.
+    const held = new Map([['grid-copy', true], ['default-copy', false], ['default-older', false]]);
+    assert.deepEqual([...bestMaps(maps, held).keys()], ['grid-copy']);
+  });
+
+  it('a map whose build is not known is never "of this build", and never wins over a map of a known build', () => {
+    const guided: MapEntry = { ...map('guided-big', undefined, 60, 0, '2026-12-05'), build: 'unknown', source: 'inspection' };
+    const best = bestMaps([guided, map('known-flows', 100, 15, 3, '2026-12-03'), map('known-other', 100, 30, 0, '2026-12-04')]);
+    assert.deepEqual([...best.keys()], ['known-flows']);
+    // Without accepted flows a known build still comes first, with more screens or not.
+    assert.deepEqual([...bestMaps([guided, map('known-small', 100, 4, 0, '2026-12-01')]).keys()], ['known-small']);
+    // Only maps of an unknown build: one is picked, and its reason does not claim a build.
+    const alone = bestMaps([guided, { ...guided, jobId: 'guided-small', screens: 5, date: '2026-12-06' }]);
+    assert.deepEqual([...alone.keys()], ['guided-big']);
+    assert.match(alone.get('guided-big')!, /of this app \(its build is not known\)/);
+    assert.doesNotMatch(alone.get('guided-big')!, /of this build/);
   });
 
   it('maps of one repository build still share one pick', () => {
@@ -85,8 +102,9 @@ describe('app_map_status: which repository copy the active project holds', () =>
   let appsAnswer: unknown = [];
   const dir = mkdtempSync(join(tmpdir(), 'dai-status-'));
   const saved = process.env.MCP_EXPLORATION_DIR;
-  const manifest = (repositoryId: number, accepted: number, finishedAt: string) => ({
-    app: { platform: 'android', appId: 'com.bank.app', version: '2.0.4', repositoryId }, device: { name: 'Pixel', os: 'Android', version: '14' },
+  const manifest = (repositoryId: number | undefined, accepted: number, finishedAt: string, appId = 'com.bank.app') => ({
+    ...(repositoryId ? {} : { source: 'inspection' }),
+    app: { platform: 'android', appId, ...(repositoryId ? { version: '2.0.4', repositoryId } : {}) }, device: { name: 'Pixel', os: 'Android', version: '14' },
     startedAt: finishedAt, finishedAt, stoppedBecause: 'finished', taps: 3, notes: [],
     acceptedFlows: Array.from({ length: accepted }, (_, i) => ({ id: `open-${i}` })),
     screens: [{ signature: 'a', title: 'Home', foreground: null, path: [], elements: 5, assertable: [], navigation: [], notVisited: [] }],
@@ -96,32 +114,99 @@ describe('app_map_status: which repository copy the active project holds', () =>
     // The default project's copy (100) holds the accepted flows; the Grid project's copy (200) has none.
     writeFileSync(join(dir, 'explore-default1.json'), JSON.stringify(manifest(100, 3, '2026-12-03T23:20:00Z')));
     writeFileSync(join(dir, 'explore-grid1.json'), JSON.stringify(manifest(200, 0, '2026-12-04T00:35:00Z')));
-    stub = await startStubApi((req) => (req.path === '/api/v1/applications' ? appsAnswer : req.path === '/api/v1/users/my-account-info' ? accountInfo('User', 'Grid Project') : undefined));
+    // One app with many maps: 2 of the build this project holds (300), 12 of another project's (400), 5 guided sessions.
+    writeFileSync(join(dir, 'explore-held1.json'), JSON.stringify(manifest(300, 2, '2026-12-01T10:00:00Z', 'com.many.maps')));
+    writeFileSync(join(dir, 'explore-held2.json'), JSON.stringify(manifest(300, 0, '2026-12-02T10:00:00Z', 'com.many.maps')));
+    for (let i = 0; i < 12; i++) writeFileSync(join(dir, `explore-else${i}.json`), JSON.stringify(manifest(400, i === 0 ? 4 : 0, `2026-12-03T${10 + i}:00:00Z`, 'com.many.maps')));
+    for (let i = 0; i < 5; i++) writeFileSync(join(dir, `map-guided${i}.json`), JSON.stringify(manifest(undefined, 0, `2026-12-04T1${i}:00:00Z`, 'com.many.maps')));
+    stub = await startStubApi((req) => (req.path === '/api/v1/applications/4040' ? reply(403, { message: 'The application does not exist.' })
+      : req.path === '/api/v1/applications' ? (req.query.get('packageName') === 'com.many.maps' ? [{ id: 300, packageName: 'com.many.maps', osType: 'ANDROID' }] : appsAnswer)
+      : req.path === '/api/v1/users/my-account-info' ? accountInfo('User', 'Grid Project') : undefined));
     t = await connectTools(registerExplorationTools);
   });
   afterAll(async () => { await t.close(); await stub.close(); if (saved === undefined) delete process.env.MCP_EXPLORATION_DIR; else process.env.MCP_EXPLORATION_DIR = saved; rmSync(dir, { recursive: true, force: true }); });
 
   it("marks the held copy, and only its map keeps \"use this\"", async () => {
     appsAnswer = [{ id: 200, packageName: 'com.bank.app', osType: 'ANDROID', releaseVersion: '2.0.4' }];
-    const r = await t.call('app_map_status', { outputFormat: 'json' });
-    const maps = JSON.parse(r.text).maps as Array<{ jobId: string; useThis: boolean; inThisProject?: boolean; notUsedBecause?: string }>;
+    const r = await t.call('app_map_status', { app: 'com.bank.app', detail: 'full', outputFormat: 'json' });
+    const maps = JSON.parse(r.text).maps as Array<{ jobId: string; useThis: boolean; inThisProject?: boolean }>;
     const grid = maps.find((m) => m.jobId === 'explore-grid1')!;
     const other = maps.find((m) => m.jobId === 'explore-default1')!;
     assert.equal(grid.inThisProject, true);
     assert.equal(grid.useThis, true);
     assert.equal(other.inThisProject, false);
     assert.equal(other.useThis, false, "another project's copy is never the one to use");
-    assert.match(other.notUsedBecause!, /another project's build/);
-    const human = await t.call('app_map_status', { outputFormat: 'human' });
+    const human = await t.call('app_map_status', { app: 'com.bank.app', detail: 'full', outputFormat: 'human' });
     assert.match(human.text, /explore-grid1 \[use this one[^\n]*\(repository id 200, in this project\)/);
     assert.match(human.text, /explore-default1: [^\n]*\(repository id 100, NOT in this project\)/);
     assert.match(human.text, /this project holds repository id 200; use a map of it/);
   });
 
-  it('a failed lookup leaves the list as it was (each copy its own pick, no marks)', async () => {
+  it('lists the maps of the build this project holds, counts the others, and marks exactly one map to use', async () => {
+    const r = await t.call('app_map_status', { app: 'com.many.maps' });
+    const j = JSON.parse(r.text) as { maps: Array<{ jobId: string; useThis: boolean; useThisBecause?: string }>; notListed: Array<{ of: string; maps: number }>; listAll: string; notes: string[] };
+    assert.deepEqual(j.maps.map((m) => m.jobId).sort(), ['explore-held1', 'explore-held2']);
+    // The map of another project's build holds more accepted flows, and the guided maps are newer: neither is the pick.
+    assert.deepEqual(j.maps.filter((m) => m.useThis).map((m) => m.jobId), ['explore-held1']);
+    assert.match(j.maps.find((m) => m.useThis)!.useThisBecause!, /accepted flow/);
+    assert.deepEqual(j.notListed.map((n) => [n.of, n.maps]), [['build unknown', 5], ["repository id 400 (another project's build)", 12]]);
+    assert.match(j.listAll, /detail: "full"/);
+    // The sentence that names the build this project holds is in the JSON answer too, not only in the text form.
+    assert.match(j.notes.join(' '), /this project holds repository id 300; use a map of it/);
+    assert.ok(r.text.length < 1_800, `the short list was ${r.text.length} characters`);
+    const human = await t.call('app_map_status', { app: 'com.many.maps', outputFormat: 'human' });
+    assert.match(human.text, /Not listed: 5 map\(s\) of build unknown, 12 map\(s\) of repository id 400 \(another project's build\)\. app_map_status app: "com\.many\.maps" detail: "full" lists them all\./);
+    assert.doesNotMatch(human.text, /explore-else3/);
+    const full = JSON.parse((await t.call('app_map_status', { app: 'com.many.maps', detail: 'full' })).text) as { maps: Array<{ useThis: boolean }>; notListed?: unknown };
+    assert.equal(full.maps.length, 19);
+    assert.equal(full.maps.filter((m) => m.useThis).length, 1, 'still one map to use when every map is listed');
+    assert.equal(full.notListed, undefined);
+  });
+
+  it('a failed lookup marks no copy as this project\'s: both are listed, one pick, and the answer says to check the repository id', async () => {
     appsAnswer = reply(400, { message: 'boom' });
-    const r = await t.call('app_map_status', { outputFormat: 'json' });
-    const maps = JSON.parse(r.text).maps as Array<{ jobId: string; useThis: boolean; inThisProject?: boolean }>;
-    assert.deepEqual(maps.map((m) => [m.jobId, m.useThis, m.inThisProject]).sort(), [['explore-default1', true, undefined], ['explore-grid1', true, undefined]]);
+    const r = await t.call('app_map_status', { app: 'com.bank.app', outputFormat: 'json' });
+    const j = JSON.parse(r.text) as { maps: Array<{ jobId: string; useThis: boolean; inThisProject?: boolean }>; notes: string[] };
+    assert.deepEqual(j.maps.map((m) => [m.jobId, m.useThis, m.inThisProject]).sort(), [['explore-default1', true, undefined], ['explore-grid1', false, undefined]]);
+    assert.match(j.notes.join(' '), /use one whose repository id this project holds/);
+  });
+
+  it('start_app_exploration: a build the project cannot read is one statement, without the failed call\'s name or the platform\'s "does not exist"', async () => {
+    const r = await t.call('start_app_exploration', { platform: 'android', appId: 4040 });
+    assert.equal(r.res.isError, true);
+    assert.match(r.text, /^Error: Application 4040 was not found in this project \(it may be deleted or assigned to another project\)/);
+    assert.match(r.text, /ASK THE USER[\s\S]*Ask the user which app to explore; no other app is used in its place\./);
+    assert.doesNotMatch(r.text, /getApplicationInfo failed|does not exist|API Error|was not found:/);
+  });
+});
+
+describe('app_map_status: why a control was not tapped', () => {
+  const nv = (label: string, kind: string, reason: string, locator?: { using: string; value: string }) => ({ label, kind, reason, ...(locator ? { locator } : {}) }) as never;
+
+  it('gives the map\'s own reason, and "may change data" only for a read-only run that said so', () => {
+    const link = nv('Partner Site', 'action', '"Partner Site" is an advertisement or a link to another web site, outside the app: not mapped');
+    assert.equal(notTappedWords(link, true), 'an advertisement or a link to another web site, outside the app: not mapped');
+    assert.equal(notTappedWords(link, false), 'an advertisement or a link to another web site, outside the app: not mapped');
+    assert.equal(notTappedWords(nv('Remember me', 'action', 'a switch or check box changes a setting'), true), 'a switch or check box changes a setting');
+    const write = nv('Pay', 'action', '"Pay" may change data (write paths not allowed for this session)');
+    assert.equal(notTappedWords(write, false), 'may change data: not tapped');
+    assert.doesNotMatch(notTappedWords(write, true), /may change data/);
+    // An older map without reasons: the kind, but never "may change data" where write paths were allowed.
+    assert.doesNotMatch(notTappedWords(nv('Save', 'action', ''), true), /may change data/);
+    assert.equal(notTappedWords(nv('Amount', 'input', 'a text field'), true), 'text field');
+  });
+
+  it('the login\'s own submit control is not listed as untapped on the login screen', () => {
+    const submit = { using: 'id', value: 'com.bank.app:id/sign_in' };
+    const login = { signature: 'l', title: 'Sign in', foreground: null, path: [], elements: 6, assertable: [], navigation: [], login: 'done',
+      loginLocators: { user: { using: 'id', value: 'u' }, password: { using: 'id', value: 'p' }, submit },
+      notVisited: [nv('Sign In', 'unknown', '"Sign In": a button whose effect is not known; recorded, not tapped (write paths not allowed for this session)', submit), nv('Forgot password', 'unknown', '', { using: 'id', value: 'forgot' })] };
+    assert.deepEqual(untapped(login as never).map((n) => n.label), ['Forgot password']);
+    // The login held the button by its text, the untapped entry holds it by id: still the same control.
+    const byText = { ...login, loginLocators: { ...login.loginLocators, submit: { using: 'xpath', value: "//*[@text='Sign In']" } } };
+    assert.deepEqual(untapped(byText as never).map((n) => n.label), ['Forgot password']);
+    const m = { app: { platform: 'android', appId: 'com.bank.app' }, device: { name: 'Pixel', os: 'Android', version: '14' }, startedAt: '', stoppedBecause: 'finished', taps: 1, notes: [], screens: [login] };
+    const shown = compactManifest(m as never) as { screens: Array<{ notVisited: string[] }> };
+    assert.deepEqual(shown.screens[0].notVisited, ['Forgot password (effect not known: not tapped)']);
   });
 });

@@ -31,6 +31,7 @@ import { resolveDevice, formatResolvedDevice } from '../utils/device-resolver.js
 import { outputFormatParam, respond } from '../utils/output-format.js';
 import { commandPayload } from '../utils/command-payload.js';
 import { getActiveUrl } from '../api/client.js';
+import { learnedMinSdk, androidBelowSdk, learnedMinSdkNote } from '../utils/app-min-sdk.js';
 import { getRunningTestRequests, type RunningTestRequest } from '../api/test-requests.js';
 import { getCurrentAndFutureReservations } from '../api/reservations.js';
 import { getActiveSessions } from '../api/sessions.js';
@@ -785,13 +786,17 @@ export function registerDeviceTools(server: McpServer): void {
         .boolean()
         .optional()
         .describe('Only devices with a configured audio line (device bluetooth state PAIRED) — required for audio_control play/record; other devices fail with "Audio line is not configured". For two-phone call / SMS tests, start from https://github.com/dai-continuous-testing/UseCase-SIM-Card-Tests.'),
+      applicationId: z
+        .number()
+        .optional()
+        .describe('The build you will install: when an earlier failed install showed which Android it needs, older devices are left out.'),
       includeDoNotUse: z
         .boolean()
         .optional()
         .describe('Devices whose tags or name mark them do-not-use ("DoNotTake", "DONTTAKE", "Do Not Use", "Reserved"…) are skipped by default — another team has set them aside. They are returned only when no other device matches (with a warning), or always when this is true.'),
       outputFormat: outputFormatParam,
     },
-    async ({ os, osVersion, manufacturer, model, tags, category, preferRegions, requireAudioLine, includeDoNotUse, outputFormat }) => {
+    async ({ os, osVersion, manufacturer, model, tags, category, preferRegions, requireAudioLine, includeDoNotUse, applicationId, outputFormat }) => {
       try {
         // No explicit preference → derive from the active cloud URL. An explicit [] opts out.
         const effectiveRegions = preferRegions ?? defaultPreferRegions();
@@ -805,9 +810,16 @@ export function registerDeviceTools(server: McpServer): void {
         const query = clauses.join(' and ');
         const devices = query ? await getDevicesByQuery(query) : await getAllDevices();
 
+        // What a failed install of this build showed: a device below it would only fail the same way again.
+        // The requirement is an Android build's: it applies with os "Android" and with no os given (the advice after a
+        // failed install names applicationId alone), where everything that is not Android is left out too.
+        const learned = applicationId != null && os !== 'iOS' ? learnedMinSdk(getActiveUrl(), applicationId) : undefined;
+        const minOsNote = learned ? `Older devices were left out${os ? '' : ' (and devices that are not Android)'}: ${learnedMinSdkNote(learned)}.` : undefined;
+
         // Apply all remaining filters client-side (manufacturer, tags, model, osVersion).
         const filtered = devices.filter((d) => {
           if (os && d.deviceOs !== os) return false;
+          if (learned && (!/android/i.test(d.deviceOs ?? '') || androidBelowSdk(d.osVersion, learned.sdk))) return false;
           if (osVersion && parseFloat(d.osVersion) < parseFloat(osVersion)) return false;
           if (manufacturer && d.manufacturer.toLowerCase() !== manufacturer.toLowerCase()) return false;
           if (tags && !tags.every(t => d.tags.map(dt => dt.toLowerCase()).includes(t.toLowerCase()))) return false;
@@ -818,7 +830,7 @@ export function registerDeviceTools(server: McpServer): void {
         });
 
         if (filtered.length === 0) {
-          return respond(outputFormat, { found: false, matchingCount: 0, ...(requireAudioLine ? { telephonyReference: TELEPHONY_REFERENCE } : {}) }, 'No devices match the specified criteria.' + (requireAudioLine ? `\n${TELEPHONY_REFERENCE}` : ''));
+          return respond(outputFormat, { found: false, matchingCount: 0, ...(minOsNote ? { minOsNote } : {}), ...(requireAudioLine ? { telephonyReference: TELEPHONY_REFERENCE } : {}) }, 'No devices match the specified criteria.' + (minOsNote ? ` ${minOsNote}` : '') + (requireAudioLine ? `\n${TELEPHONY_REFERENCE}` : ''));
         }
 
         const allAvailable = filtered.filter(
@@ -847,12 +859,16 @@ export function registerDeviceTools(server: McpServer): void {
             }
           }
 
+          // iPhones carry their serial in iosUdid (udid can be empty there), as debug-tools and the health tools read it.
+          const serial = /ios/i.test(d.deviceOs ?? '') ? (d.iosUdid || d.udid) : d.udid;
           const structured = {
             found: true,
             device: {
               id: d.id,
               // The serial (UDID): a crawl or session pins this phone with "@serialnumber='<serialNumber>'" (not its id).
-              serialNumber: d.udid,
+              serialNumber: serial,
+              // The human text says how to pin the phone; the JSON answer gave the serial only.
+              ...(serial ? { pinQuery: `@serialnumber='${serial}'` } : {}),
               name: d.deviceName,
               osType: d.deviceOs,
               osVersion: d.osVersion,
@@ -864,6 +880,7 @@ export function registerDeviceTools(server: McpServer): void {
               audioLine: d.bluetooth?.state === 'PAIRED' ? d.bluetooth.adapterName : null,
             },
             alternativesAvailable: available.length - 1,
+            ...(minOsNote ? { minOsNote } : {}),
             ...(skippedDoNotUse > 0 && !onlyDoNotUseLeft ? { skippedDoNotUse } : {}),
             ...(onlyDoNotUseLeft ? { doNotUseWarning: 'Only devices marked do-not-use (tag or name) are free — this one was set aside by another team. Confirm with its owner before using it.' } : {}),
             regionPreferenceApplied,
@@ -878,7 +895,7 @@ export function registerDeviceTools(server: McpServer): void {
           const humanText = [
             `✅ Available device found:`,
             `  Name:         ${d.deviceName} (ID: ${d.id})`,
-            `  Serial:       ${d.udid} (pin it with deviceQuery "@serialnumber='${d.udid}'")`,
+            ...(serial ? [`  Serial:       ${serial} (pin it with deviceQuery "@serialnumber='${serial}'")`] : []),
             `  OS:           ${d.deviceOs} ${d.osVersion}`,
             `  Model:        ${d.model}${d.modelName ? ` (${d.modelName})` : ''}`,
             `  Manufacturer: ${d.manufacturer}`,
@@ -888,6 +905,7 @@ export function registerDeviceTools(server: McpServer): void {
             `  Audio line:   ${d.bluetooth?.state === 'PAIRED' ? `${d.bluetooth.adapterName} (audio_control ready)` : 'none'}`,
             available.length > 1 ? `\n${available.length - 1} other matching device(s) also available.` : '',
             requireAudioLine ? `\n${TELEPHONY_REFERENCE}` : '',
+            minOsNote ?? '',
             skippedDoNotUse > 0 && !onlyDoNotUseLeft ? `${skippedDoNotUse} available device(s) marked do-not-use (tag or name) were skipped — pass includeDoNotUse: true to consider them.` : '',
             onlyDoNotUseLeft ? '⚠️  Only devices marked do-not-use (tag or name) are free — this one was set aside by another team. Confirm with its owner before using it.' : '',
             regionNote,
@@ -906,8 +924,8 @@ export function registerDeviceTools(server: McpServer): void {
           .join('\n');
         return respond(
           outputFormat,
-          { found: false, matchingCount: filtered.length, statusBreakdown: statusCounts, ...(requireAudioLine ? { telephonyReference: TELEPHONY_REFERENCE } : {}) },
-          `No available devices match the criteria. ${filtered.length} matching device(s) found:\n${breakdown}` + (requireAudioLine ? `\n${TELEPHONY_REFERENCE}` : '')
+          { found: false, matchingCount: filtered.length, statusBreakdown: statusCounts, ...(minOsNote ? { minOsNote } : {}), ...(requireAudioLine ? { telephonyReference: TELEPHONY_REFERENCE } : {}) },
+          `No available devices match the criteria. ${filtered.length} matching device(s) found:\n${breakdown}` + (minOsNote ? `\n${minOsNote}` : '') + (requireAudioLine ? `\n${TELEPHONY_REFERENCE}` : '')
         );
       } catch (e) {
         return { content: [{ type: 'text', text: `Error: ${(e as Error).message}` }], isError: true };

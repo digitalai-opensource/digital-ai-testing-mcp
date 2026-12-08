@@ -138,11 +138,15 @@ export function loneAccessKeyInEnv(): boolean {
   return !process.env.DIGITAL_AI_BASE_URL?.trim() && !!process.env.DIGITAL_AI_ACCESS_KEY?.trim();
 }
 
-/** The note shown (get_server_info, doctor) when a lone DIGITAL_AI_ACCESS_KEY was left out. Never carries a value. */
-export function loneAccessKeyNote(): string | undefined {
+/**
+ * The note shown (get_server_info, doctor) when a lone DIGITAL_AI_ACCESS_KEY was left out. Never carries a value.
+ * `running`: said by the running server about its own start. In the present tense, under an "Active profile" line that
+ * named another profile after a switch, it read as two active profiles.
+ */
+export function loneAccessKeyNote(running = false): string | undefined {
   const start = loneAccessKeyInEnv() ? storeStartingName() : undefined;
   return start
-    ? `DIGITAL_AI_ACCESS_KEY is set in this environment without DIGITAL_AI_BASE_URL (generated tests read it), so the server ignores it and starts on the saved profile "${start}".`
+    ? `DIGITAL_AI_ACCESS_KEY is set in this environment without DIGITAL_AI_BASE_URL (generated tests read it), so the server ${running ? 'ignored it and STARTED' : 'ignores it and starts'} on the saved profile "${start}".`
     : undefined;
 }
 

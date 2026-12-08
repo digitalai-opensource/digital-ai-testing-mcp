@@ -855,6 +855,8 @@ export interface InspectionSession {
   // Project the session was created under — report deletes must scope to this
   // project's reporter instance (test_ids are only unique per instance).
   projectName?: string;
+  /** What the server changed in the request before the start (device query narrowed, build named): shown once in the start answer. */
+  startNotes?: string[];
   // Android Auto / CarPlay projection. 'capability' = requested at session start (digitalai:automotiveProjection) —
   // projection is on for the whole session and start/stop are refused by the platform. 'command' = toggled with
   // automotive_control start/stop. Undefined = never requested.

@@ -1,5 +1,6 @@
 import { describe, it, assert } from 'vitest';
 import { loginParts, parseScreen, screenSignature, classifyTap, isLoading, hasWords, candidateTaps, locatorFor, startShownById } from '../src/utils/app-exploration.js';
+import type { ScreenElement } from '../src/utils/app-exploration.js';
 
 // Page sources shaped like three different customer apps (none is the sample app): rules that fit one app only fail here.
 
@@ -682,6 +683,29 @@ describe('sameKindOfScreen: detail screens of one template, judged by structure'
     const d = (left: string[]) => ({ foreground: '.Main', elements: 18, navigation: [{ label: 'Back', locator: { value: 'back' } }], notVisited: left.map((label) => ({ label, kind: 'unknown' as const })) });
     assert.equal(sameKindOfScreen(d(['Pending', 'Questions about this transaction?']), d(['Questions about this transaction?'])), true, 'the same controls left untapped');
     assert.equal(sameKindOfScreen(d(['Notifications']), d(['Dark mode'])), false, 'a menu of plain pages holds different controls');
+    // Only a way back and nothing untapped (a statement, a receipt): the titles without dates and numbers decide.
+    const page = (title: string) => ({ title, foreground: '.Main', elements: 62, navigation: [{ label: 'Back', locator: { value: 'app:id/topBar.back' } }], notVisited: [] });
+    assert.equal(sameKindOfScreen(page('November 2026 statement'), page('October 2026 statement')), true);
+    assert.equal(sameKindOfScreen(page('Receipt #10442 – Dec 3'), page('Receipt #9981 – Nov 28')), true);
+    assert.equal(sameKindOfScreen(page('Privacy policy'), page('Terms of use')), false, 'a menu of plain pages');
+    assert.equal(sameKindOfScreen(page('2026'), page('2025')), false, 'nothing left of the titles says what they are');
+    assert.equal(sameKindOfScreen(page('Menu1'), page('Menu2')), false, 'a number joined to a word is part of the name');
+  });
+});
+
+describe('classifyTap: a control that switches how the screen is shown is not a route', () => {
+  const ctl = (text: string): ScreenElement => ({ type: 'android.view.View', text, clickable: true, enabled: true, bounds: [0, 0, 100, 50] } as ScreenElement);
+  for (const label of ['Switch to text input mode', 'Switch to calendar input mode', 'December 2026 Switch to selecting a year', 'Swipe to select a year or tap to switch back to selecting a day', 'Grid view']) {
+    it(label, () => {
+      const r = classifyTap(ctl(label), true);
+      assert.equal(r.kind, 'action');
+      assert.match(r.reason, /changes how this screen is shown/);
+    });
+  }
+  it('ordinary routes are unchanged', () => {
+    for (const label of ['Statements', 'Switch account', 'Switch to the new app', 'View details']) {
+      assert.notMatch(classifyTap(ctl(label), true).reason, /changes how this screen is shown/, label);
+    }
   });
 });
 
@@ -1025,6 +1049,27 @@ describe('the same title, activity and tab bar is the same screen read with a ro
   });
 });
 
+describe('a row that asks a question is a help entry, not an action', () => {
+  const row = (text: string, id: string | null = null, extra: Record<string, unknown> = {}) => ({ type: 'android.widget.TextView', id, text, description: null, innerText: null, innerParts: [], clickable: true, enabled: true, inList: true, inNavigation: null, ...extra }) as never;
+
+  it('a question that begins with a question word opens its answer, read-only too', () => {
+    for (const label of ['Can I cancel a payment?', 'How do I delete my account?', 'What happens when I log out?', 'How do I send money abroad?', 'Can I add a second card?']) {
+      assert.equal(classifyTap(row(label)).kind, 'navigation', label);
+    }
+    // A question title with its own answer line as a child text: still one help entry.
+    assert.equal(classifyTap(row('Can I cancel a payment?', null, { innerParts: ['Can I cancel a payment?', 'Scheduled payments can be stopped'] })).kind, 'navigation');
+  });
+
+  it('the cases the safety words were written for stay refused', () => {
+    assert.equal(classifyTap(row('Cancel payment', null, { inList: false })).kind, 'destructive');
+    assert.equal(classifyTap(row('Delete account?', null, { inList: false })).kind, 'destructive', 'a prompt to act, not a question word');
+    assert.equal(classifyTap(row('Cancel this payment?', null, { inList: false })).kind, 'destructive');
+    assert.equal(classifyTap(row('Can I cancel a payment?', 'com.acme.bank:id/btn_delete')).kind, 'destructive', 'the id is still read');
+    // A row whose own subtitle acts is judged by that subtitle.
+    assert.equal(classifyTap(row('Can I stop it?', null, { innerParts: ['Can I stop it?', 'Cancel this payment now'] })).kind, 'destructive');
+  });
+});
+
 describe('controls the crawl never follows: drag handles, punctuation, trip starts', () => {
   const btn = (text: string | null, id: string | null = null, extra: Record<string, unknown> = {}) => ({ type: 'android.widget.Button', id, text, description: null, innerText: null, innerParts: [], clickable: true, enabled: true, inList: false, inNavigation: null, ...extra }) as never;
 
@@ -1106,6 +1151,69 @@ describe('advertisements and links to other web sites', () => {
     }
   });
 
+  // A sponsored card taller than a page: page 1 shows its mark and its carousel, page 2 only the carousel's second tile
+  // and an ordinary result. On page 2 nothing marks the card any more; its words do.
+  const A = (inner: string) => `<hierarchy><android.widget.FrameLayout class="android.widget.FrameLayout" package="com.maps" bounds="[0,0][1080,2340]" clickable="false" enabled="true"><androidx.recyclerview.widget.RecyclerView class="androidx.recyclerview.widget.RecyclerView" package="com.maps" bounds="[0,300][1080,2300]" clickable="false" enabled="true">${inner}</androidx.recyclerview.widget.RecyclerView></android.widget.FrameLayout></hierarchy>`;
+  const G = (desc: string, b: string, inner = '') => `<android.view.ViewGroup class="android.view.ViewGroup" package="com.maps"${desc ? ` content-desc="${desc}"` : ''} bounds="${b}" clickable="true" enabled="true">${inner}</android.view.ViewGroup>`;
+  const tileOne = 'Offers and leaflets, A wide choice in our market halls, , ';
+  const tileTwo = 'Example Market Northtown, Discover local specialities in your market hall., , ';
+  const pageOne = A(
+    G('', '[0,300][1080,1500]',
+      `<android.view.ViewGroup class="android.view.ViewGroup" package="com.maps" content-desc="Sponsored" bounds="[56,320][224,365]" clickable="false" enabled="true"/>` +
+      G('About this ad', '[235,317][286,368]') +
+      G('', '[0,900][1080,1400]', G(tileOne, '[56,920][700,1380]') + G(tileTwo, '[720,920][1364,1380]'))) +
+    G('Corner Grocery, 4.4 stars', '[0,1520][1080,1900]'));
+  const pageTwo = A(G(tileTwo, '[56,320][700,780]') + G('Second Grocery, 4.1 stars', '[0,900][1080,1300]'));
+  const said = (e: { text: string | null; description: string | null; innerText: string | null }) => e.text ?? e.description ?? e.innerText ?? '';
+
+  it('a tile of a sponsored card is still part of the advertisement on the page where the card’s mark has scrolled away', () => {
+    for (const writes of [false, true]) {
+      const first = candidateTaps(parseScreen(pageOne, 'android'), writes);
+      assert.ok(first.ads.some((a) => a.includes('Example Market Northtown')), first.ads.join(' | '));
+      // Without what the earlier page said, the tile reads as a row of the list (the gap this closes).
+      assert.ok(candidateTaps(parseScreen(pageTwo, 'android'), writes).taps.flatMap((t) => [t.element, ...(t.siblings ?? [])]).some((e) => said(e) === tileTwo), `writes ${writes}`);
+      const second = candidateTaps(parseScreen(pageTwo, 'android'), writes, first.ads);
+      assert.ok(!second.taps.flatMap((t) => [t.element, ...(t.siblings ?? [])]).some((e) => /Example Market/.test(said(e))), second.taps.map((t) => said(t.element)).join(' | '));
+      assert.match(second.unvisited.find((u) => said(u.element) === tileTwo)!.reason, /part of an advertisement/);
+      // An ordinary result of the same list is still a route (it shares the tile's row template).
+      assert.ok(second.taps.flatMap((t) => [t.element, ...(t.siblings ?? [])]).some((e) => /Second Grocery/.test(said(e))), `writes ${writes}`);
+      assert.ok(second.ads.some((a) => a.includes('Example Market Northtown')));
+    }
+  });
+
+  it('a short label an advertisement also uses ("Directions") is not tied to it by its words alone', () => {
+    const ads = ['Sponsored About this ad Directions Call Website'];
+    const page = A(G('Directions', '[56,400][389,513]') + G('Opening hours today', '[56,600][1000,713]'));
+    const found = candidateTaps(parseScreen(page, 'android'), true, ads);
+    const routes = found.taps.flatMap((t) => [t.element, ...(t.siblings ?? [])]).map(said);
+    assert.ok(routes.includes('Directions'), routes.join(' | '));
+    assert.ok(routes.includes('Opening hours today'), routes.join(' | '));
+  });
+
+  // The strip of buttons under a result of a list: Directions and Services beside Call and Share.
+  const strip = A(
+    G('Corner Grocery, 4.4 stars', '[0,400][1080,800]') +
+    G('', '[0,820][1080,940]', G('Directions', '[40,830][300,930]') + G('Services', '[320,830][560,930]') + G('Call', '[580,830][780,930]') + G('Share', '[800,830][1040,930]')));
+
+  it('read-only, a button in a strip of action buttons under a list entry is a button, not a row: recorded, not tapped', () => {
+    const readOnly = candidateTaps(parseScreen(strip, 'android'), false);
+    assert.ok(readOnly.taps.some((t) => /Corner Grocery/.test(said(t.element))));
+    assert.ok(!readOnly.taps.some((t) => /^(Directions|Services)$/.test(said(t.element))), readOnly.taps.map((t) => said(t.element)).join(' | '));
+    const why = readOnly.unvisited.find((u) => said(u.element) === 'Directions')!;
+    assert.equal(why.kind, 'unknown');
+    assert.match(why.reason, /effect is not known; recorded, not tapped/);
+    // With write paths the same buttons are followed, as any button whose effect is not known is.
+    const writes = candidateTaps(parseScreen(strip, 'android'), true);
+    assert.ok(writes.taps.some((t) => said(t.element) === 'Directions'));
+  });
+
+  it('a row of a list beside nothing that writes stays a row', () => {
+    const plain = A(G('', '[0,820][1080,940]', G('Statements', '[40,830][500,930]') + G('Account details', '[520,830][1040,930]')));
+    const found = candidateTaps(parseScreen(plain, 'android'), false);
+    const routes = found.taps.flatMap((t) => [t.element, ...(t.siblings ?? [])]).map(said);
+    assert.ok(routes.includes('Statements') && routes.includes('Account details'), routes.join(' | '));
+  });
+
   it('links to other web sites are never tapped, however they are worded', async () => {
     const { unsafeStoredRoute } = await import('../src/utils/app-exploration.js');
     const btn = (text: string) => ({ type: 'android.widget.Button', text, id: null, clickable: true, enabled: true }) as Parameters<typeof classifyTap>[0];
@@ -1114,5 +1222,158 @@ describe('advertisements and links to other web sites', () => {
       assert.ok(unsafeStoredRoute(label), label);
     }
     for (const label of ['Version 2.0.4', 'Account details', 'Statements', 'Adjust settings']) assert.notEqual(classifyTap(btn(label), true).kind, 'action', label);
+  });
+
+  it('an e-mail address in a label (an account row) is not a link to another web site', async () => {
+    const { unsafeStoredRoute } = await import('../src/utils/app-exploration.js');
+    const row = { type: 'android.widget.TextView', text: 'jane.doe@example.com', id: null, clickable: true, enabled: true, inList: true } as unknown as Parameters<typeof classifyTap>[0];
+    assert.equal(classifyTap(row, false).kind, 'navigation');
+    assert.equal(unsafeStoredRoute('Signed in as jane.doe@example.com', undefined, true), undefined);
+  });
+});
+
+describe('keypad keys are typing: never tapped, write paths or not', async () => {
+  const { isKeypadKeyLabel, keypadKeys, unsafeStoredRoute, typedInto } = await import('../src/utils/app-exploration.js');
+  const A = (inner: string) => `<hierarchy><android.widget.FrameLayout class="android.widget.FrameLayout" bounds="[0,0][1080,2340]" clickable="false" enabled="true">${inner}</android.widget.FrameLayout></hierarchy>`;
+  const btn = (text: string, i: number, id = '') => `<android.widget.Button class="android.widget.Button" text="${text}"${id ? ` resource-id="${id}"` : ''} bounds="[${40 + (i % 3) * 300},${900 + Math.floor(i / 3) * 200}][${300 + (i % 3) * 300},${1080 + Math.floor(i / 3) * 200}]" clickable="true" enabled="true"/>`;
+  const field = (text: string) => `<android.widget.EditText class="android.widget.EditText" resource-id="com.acme.pay:id/amount" text="${text}" bounds="[40,300][1040,420]" clickable="true" enabled="true"/>`;
+
+  it('a decimal-point or backspace key is not a route, with a reason that says it types; a stored one is not replayed', () => {
+    for (const label of ['Decimal point .', 'Decimal point', 'Decimal separator ,', 'Backspace', 'Delete digit']) assert.ok(isKeypadKeyLabel(label), label);
+    for (const label of ['Point of sale', 'Decimal places', 'Back', 'Delete', '5 items']) assert.ok(!isKeypadKeyLabel(label), label);
+    const els = parseScreen(A(`${field('')}${btn('Decimal point .', 0, 'com.acme.pay:id/amount_decimal')}${btn('History', 1)}`), 'android');
+    const found = candidateTaps(els, true);
+    assert.deepEqual(found.taps.map((t) => t.element.text), ['History']);
+    const key = found.unvisited.find((u) => u.element.text === 'Decimal point .')!;
+    assert.equal(key.kind, 'action');
+    assert.match(key.reason, /keypad.*never types/);
+    assert.match(unsafeStoredRoute('Decimal point .', undefined, true) ?? '', /keypad/);
+  });
+
+  it('the digits of a keypad are its keys; a calendar and a pager are no keypad', () => {
+    const pad = parseScreen(A(['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', 'Help'].map((t, i) => btn(t, i)).join('')), 'android');
+    assert.deepEqual([...keypadKeys(pad)].sort(), ['.', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9']);
+    const found = candidateTaps(pad, true);
+    assert.deepEqual(found.taps.map((t) => t.element.text), ['Help']);
+    assert.ok(found.unvisited.filter((u) => /keypad/.test(u.reason)).length >= 10);
+    const calendar = parseScreen(A(Array.from({ length: 31 }, (_, i) => btn(String(i + 1), i)).join('')), 'android');
+    assert.equal(keypadKeys(calendar).size, 0);
+    const pager = parseScreen(A(['1', '2', '3', '4', '5'].map((t, i) => btn(t, i)).join('')), 'android');
+    assert.equal(keypadKeys(pager).size, 0);
+  });
+
+  it('a tap that only changed what a text field holds typed into it; another screen, or no change, did not', () => {
+    const form = (amount: string, extra = '') => parseScreen(A(`<android.widget.TextView class="android.widget.TextView" text="Send money" bounds="[40,100][600,180]" clickable="false" enabled="true"/>${field(amount)}${btn('Max', 0)}${btn('History', 1)}${extra}`), 'android');
+    assert.deepEqual(typedInto(form(''), form('250.00')), { field: 'amount', shows: '250.00' });
+    assert.equal(typedInto(form(''), form('')), null);
+    const other = parseScreen(A(`<android.widget.TextView class="android.widget.TextView" text="Request money" bounds="[40,100][600,180]" clickable="false" enabled="true"/>${field('12')}${btn('Contacts', 0)}${btn('Scan', 1)}${btn('Split', 2)}`), 'android');
+    assert.equal(typedInto(form(''), other), null);
+    // A password field's content is never quoted.
+    const pw = (text: string) => parseScreen(A(`<android.widget.EditText class="android.widget.EditText" resource-id="com.acme.pay:id/pin" password="true" text="${text}" bounds="[40,300][1040,420]" clickable="true" enabled="true"/>${btn('Show', 0)}`), 'android');
+    assert.deepEqual(typedInto(pw(''), pw('••')), { field: 'pin', shows: null });
+  });
+});
+
+describe('ids generated per item: words for the label and the locator', async () => {
+  const { looksGeneratedId } = await import('../src/utils/app-exploration.js');
+  const A = (inner: string) => `<hierarchy><android.widget.FrameLayout class="android.widget.FrameLayout" bounds="[0,0][1080,2340]" clickable="false" enabled="true">${inner}</android.widget.FrameLayout></hierarchy>`;
+  const row = (y: number, id: string, texts: string[]) => `<android.view.View class="android.view.View" resource-id="${id}" bounds="[0,${y}][1080,${y + 180}]" clickable="true" enabled="true">${texts.map((t, i) => `<android.widget.TextView class="android.widget.TextView" text="${t}" bounds="[${40 + i * 300},${y + 20}][${300 + i * 300},${y + 100}]" clickable="false" enabled="true"/>`).join('')}</android.view.View>`;
+
+  it('a uuid, a long hex run and a long digit run look generated; names, versions and short numbers do not', () => {
+    for (const id of ['order.3f2b8c1e-9a4d-4c7b-8e21-5d6f7a8b9c0d', 'item_9f86d081884c7d65', 'com.acme.shop:id/row_1733500000', 'msg-00a1b2c3']) assert.ok(looksGeneratedId(id), id);
+    for (const id of ['com.acme.shop:id/product_row', 'row_12', 'statement.2026-11', 'feedback', 'account.details', 'deadbeef']) assert.ok(!looksGeneratedId(id), id);
+  });
+
+  it('a row with a generated id is located by its words inside the id’s fixed part, with as many as single it out', () => {
+    const els = parseScreen(A([
+      row(300, 'order.3f2b8c1e-9a4d-4c7b-8e21-5d6f7a8b9c0d', ['Corner Cafe', 'May 2', '4.50']),
+      row(500, 'order.7d1e2f3a-4b5c-4d6e-8f70-a1b2c3d4e5f6', ['Book Barn', 'May 2', '18.00']),
+      row(700, 'order.0a9b8c7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d', ['Corner Cafe', 'May 1', '3.75']),
+      row(900, 'order.5c4d3e2f-1a0b-4c9d-8e7f-6a5b4c3d2e1f', []),
+    ].join('')), 'android');
+    const rows = els.filter((e) => e.id?.startsWith('order.'));
+    assert.equal(locatorFor(rows[1], 'android', els)?.value, "//*[starts-with(@resource-id,'order.')][.//*[@text='Book Barn' or @content-desc='Book Barn']]");
+    // Two rows start with the same words: the next text tells them apart.
+    assert.equal(locatorFor(rows[0], 'android', els)?.value, "//*[starts-with(@resource-id,'order.')][.//*[@text='Corner Cafe' or @content-desc='Corner Cafe']][.//*[@text='May 2' or @content-desc='May 2']]");
+    // A row that shows no words (cut by the fold) has only its id.
+    assert.equal(locatorFor(rows[3], 'android', els)?.value, "//*[@resource-id='order.5c4d3e2f-1a0b-4c9d-8e7f-6a5b4c3d2e1f']");
+    // An id that is not generated is still the locator.
+    const named = parseScreen(A(row(300, 'account.details', ['Details'])), 'android');
+    assert.equal(locatorFor(named.find((e) => e.id === 'account.details')!, 'android', named)?.value, "//*[@resource-id='account.details']");
+  });
+});
+
+describe('one screen across a toggle that hides its values; one kind of detail screen with a control more', async () => {
+  const { similarScreen, sameKindOfScreen, displayLabel } = await import('../src/utils/app-exploration.js');
+
+  it('a start screen whose amounts are masked after "Hide amounts" is the same screen, not a second one', () => {
+    assert.equal(displayLabel('Current ••1234 Available $2,500.00'), displayLabel('Current ••1234 Available $••••••'));
+    const tabs = ['Home', 'Pay', 'More'];
+    const shown = { title: 'Welcome', fg: '.Main', tabs, labels: ['Hide amounts', 'Current ••1234 Available $2,500.00', 'Reserve ••9876 Available $80.10', 'Card ••5555 Balance $12.00', 'Move', 'Scan', 'Bills', 'Coffee Pending · May 2 -$4.50', ...tabs] };
+    const hidden = { title: 'Welcome', fg: '.Main', tabs, labels: ['Show amounts', 'Current ••1234 Available $••••••', 'Reserve ••9876 Available $••••••', 'Card ••5555 Balance $••••••', 'Move', 'Scan', 'Bills', 'Coffee', ...tabs] };
+    assert.ok(similarScreen(shown, hidden));
+    // Another tab's page with the same title and tab bar but its own routes stays another screen.
+    const other = { title: 'Welcome', fg: '.Main', tabs, labels: ['Offers', 'Rewards', 'Invite', 'Limits', ...tabs] };
+    assert.ok(!similarScreen(shown, other));
+  });
+
+  it('a control that cannot be tapped on one detail screen does not make it another kind; a switch does', () => {
+    const nav = [{ label: 'Ask about this order', locator: { using: 'xpath', value: "//*[@resource-id='detail.help']" } }, { label: 'Back', locator: { using: 'xpath', value: "//*[@resource-id='bar.back']" } }];
+    const first = { foreground: '.Main', elements: 38, navigation: nav, notVisited: [{ kind: 'unknown' as const, label: 'Pending' }] };
+    const second = { foreground: '.Main', elements: 35, navigation: nav, notVisited: [] };
+    assert.ok(sameKindOfScreen(first, second));
+    assert.ok(!sameKindOfScreen({ ...first, notVisited: [{ kind: 'action' as const, label: 'Notify me' }] }, second));
+  });
+});
+
+describe('a list of options with one selected: choosing a row is a write', async () => {
+  const { choiceRows, dataChange } = await import('../src/utils/app-exploration.js');
+  const names = ['By car', 'On foot', 'By bus', 'By bike'];
+  // Cells that share one id; the chosen one has value "checked" and a check-mark image inside.
+  const iosOptions = (chosen: string) => `<?xml version="1.0"?><AppiumAUT><XCUIElementTypeApplication type="XCUIElementTypeApplication" name="Trips" label="Trips" enabled="true" visible="true" x="0" y="0" width="390" height="844">
+<XCUIElementTypeStaticText type="XCUIElementTypeStaticText" name="Preferences" label="Preferences" enabled="true" visible="true" x="20" y="60" width="200" height="40"/>
+<XCUIElementTypeTable type="XCUIElementTypeTable" enabled="true" visible="true" x="0" y="120" width="390" height="600">${names.map((t, i) => `<XCUIElementTypeCell type="XCUIElementTypeCell" name="optionCell" label="${t}"${t === chosen ? ' value="checked"' : ''} enabled="true" visible="true" x="0" y="${120 + i * 50}" width="390" height="50">${t === chosen ? `<XCUIElementTypeImage type="XCUIElementTypeImage" name="checkmark" label="selected" value="checked" enabled="true" visible="true" x="340" y="${130 + i * 50}" width="24" height="24"/>` : ''}</XCUIElementTypeCell>`).join('')}</XCUIElementTypeTable>
+</XCUIElementTypeApplication></AppiumAUT>`;
+  const A = (inner: string) => `<hierarchy><android.widget.FrameLayout class="android.widget.FrameLayout" bounds="[0,0][1080,2340]" clickable="false" enabled="true">${inner}</android.widget.FrameLayout></hierarchy>`;
+  const androidRow = (t: string, x: number, y: number, attrs: string, inner = '') => `<android.widget.LinearLayout class="android.widget.LinearLayout" resource-id="com.acme.trips:id/option" bounds="[${x},${y}][${x + 250},${y + 150}]" clickable="true" enabled="true" ${attrs}><android.widget.TextView class="android.widget.TextView" text="${t}" bounds="[${x + 20},${y + 20}][${x + 200},${y + 100}]" clickable="false" enabled="true"/>${inner}</android.widget.LinearLayout>`;
+  const androidList = (rows: string) => A(`<androidx.recyclerview.widget.RecyclerView class="androidx.recyclerview.widget.RecyclerView" bounds="[0,300][1080,1500]" clickable="false" enabled="true">${rows}</androidx.recyclerview.widget.RecyclerView>`);
+
+  it('read-only: no row of the list is a route, each is listed with the reason; with write paths the list is a route', () => {
+    const els = parseScreen(iosOptions('On foot'), 'ios');
+    assert.deepEqual(els.filter((e) => e.selected).map((e) => e.text), ['On foot']);
+    assert.equal(choiceRows(els).size, 4);
+    const readOnly = candidateTaps(els, false);
+    assert.equal(readOnly.taps.length, 0);
+    const listed = readOnly.unvisited.filter((u) => /selects an option.*write paths not allowed/.test(u.reason));
+    assert.deepEqual(listed.map((u) => u.element.text), names);
+    assert.ok(listed.every((u) => u.kind === 'action'));
+    const writes = candidateTaps(els, true);
+    assert.equal(writes.taps.length, 1);
+    assert.equal(writes.taps[0].collapsed, 3);
+  });
+
+  it('Android: selected="true" on a row, a checked radio button or a check-mark image inside it marks the chosen row', () => {
+    const marks = ['selected="true"', '', ''];
+    const inner = ['', '<android.widget.RadioButton class="android.widget.RadioButton" checked="true" checkable="false" bounds="[200,320][240,360]" clickable="false" enabled="true"/>', '<android.widget.ImageView class="android.widget.ImageView" content-desc="Selected" bounds="[200,320][240,360]" clickable="false" enabled="true"/>'];
+    for (const k of [0, 1, 2]) {
+      const els = parseScreen(androidList(names.map((t, i) => androidRow(t, 0, 300 + i * 160, i === 1 ? marks[k] : '', i === 1 ? inner[k] : '')).join('')), 'android');
+      assert.equal(choiceRows(els).size, 4, `mark ${k}`);
+      assert.equal(candidateTaps(els, false).taps.length, 0, `mark ${k}`);
+    }
+  });
+
+  it('not a list of options: rows that are all marked, rows side by side, and a list with no mark', () => {
+    const allMarked = parseScreen(androidList(names.map((t, i) => androidRow(t, 0, 300 + i * 160, 'selected="true"')).join('')), 'android');
+    assert.equal(choiceRows(allMarked).size, 0);
+    const strip = parseScreen(androidList(names.map((t, i) => androidRow(t, i * 260, 300, i === 0 ? 'selected="true"' : '')).join('')), 'android');
+    assert.equal(choiceRows(strip).size, 0);
+    const plain = parseScreen(androidList(names.map((t, i) => androidRow(t, 0, 300 + i * 160, '')).join('')), 'android');
+    assert.equal(choiceRows(plain).size, 0);
+    assert.equal(candidateTaps(plain, false).taps.length, 1);
+  });
+
+  it('the change guard: a selected mark that moved to another row is a data change; the same choice read twice is not', () => {
+    assert.equal(dataChange(parseScreen(iosOptions('On foot'), 'ios'), parseScreen(iosOptions('By bus'), 'ios')), 'the selection moved from "On foot" to "By bus"');
+    assert.equal(dataChange(parseScreen(iosOptions('On foot'), 'ios'), parseScreen(iosOptions('On foot'), 'ios')), null);
   });
 });

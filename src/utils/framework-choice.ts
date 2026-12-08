@@ -14,7 +14,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { storeDir } from './credential-store.js';
+import { isStoreEnabled, storeDir } from './credential-store.js';
 import { dataDir } from './data-dir.js';
 
 export type FrameworkKind = 'mobile' | 'web';
@@ -223,6 +223,69 @@ export function projectKey(analysis: ProjectAnalysis, cloudProject?: string): st
   return `cloud:${cloudProject ?? 'unknown'}`;
 }
 
+// ── Clients that left the choice form unanswered ─────────────────────────────────
+
+/** A client is not shown the form again for this long after it left one unanswered; then it is tried once more. */
+export const FORM_SKIP_MS = 7 * 24 * 3600_000;
+type FormMemoryFile = { version: 1; clients: Record<string, { at: string }> };
+const formMemory: FormMemoryFile = { version: 1, clients: {} };
+
+/**
+ * framework-form.json, in the folder the saved choices use (MCP_FRAMEWORK_CHOICE_DIR, else MCP_DATA_DIR, else beside
+ * the saved profiles), or undefined when none of them may be written: the memory then lasts for this server run.
+ * It holds client names, versions and dates only.
+ */
+export function formMemoryPath(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const dir = env.MCP_FRAMEWORK_CHOICE_DIR?.trim() || dataDir(env) || (isStoreEnabled(env) ? storeDir(env) : undefined);
+  return dir ? join(dir, 'framework-form.json') : undefined;
+}
+
+function readFormMemory(env: NodeJS.ProcessEnv): FormMemoryFile {
+  const path = formMemoryPath(env);
+  if (!path) return formMemory;
+  try {
+    const j = JSON.parse(readFileSync(path, 'utf-8')) as FormMemoryFile;
+    if (j && j.version === 1 && j.clients && typeof j.clients === 'object') return j;
+  } catch { /* none yet, or unreadable: start empty */ }
+  return { version: 1, clients: {} };
+}
+
+/** Never throws: a file that cannot be written only costs the memory (the form is shown again). */
+function writeFormMemory(file: FormMemoryFile, now: number, env: NodeJS.ProcessEnv): void {
+  try {
+    for (const [k, v] of Object.entries(file.clients)) { if (!(now - Date.parse(v.at) < FORM_SKIP_MS)) delete file.clients[k]; }
+    const path = formMemoryPath(env);
+    if (!path) return;
+    mkdirSync(dirname(path), { recursive: true });
+    const tmp = `${path}.tmp`;
+    writeFileSync(tmp, JSON.stringify(file, null, 2), { mode: 0o600 });
+    renameSync(tmp, path);
+  } catch { /* the next unanswered form is remembered instead */ }
+}
+
+/** When this client left the form unanswered (ISO time), if that is less than a week ago. */
+export function formUnansweredSince(client: string, now = Date.now(), env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const at = readFormMemory(env).clients[client]?.at;
+  const age = at ? now - Date.parse(at) : NaN;
+  return at && age < FORM_SKIP_MS ? at : undefined;
+}
+
+export function rememberFormUnanswered(client: string, now = Date.now(), env: NodeJS.ProcessEnv = process.env): void {
+  const file = readFormMemory(env);
+  file.clients[client] = { at: new Date(now).toISOString() };
+  writeFormMemory(file, now, env);
+}
+
+export function clearFormUnanswered(client: string, now = Date.now(), env: NodeJS.ProcessEnv = process.env): void {
+  const file = readFormMemory(env);
+  if (!file.clients[client]) return;
+  delete file.clients[client];
+  writeFormMemory(file, now, env);
+}
+
+/** Tests only: forget what this server run holds in memory. */
+export function clearFormMemoryForTests(): void { formMemory.clients = {}; }
+
 // ── The decision ─────────────────────────────────────────────────────────────────
 
 export interface FrameworkContext {
@@ -230,8 +293,15 @@ export interface FrameworkContext {
   roots: () => Promise<string[]>;
   /** Whether the client lets the server ask the user directly (MCP elicitation). */
   canAsk: () => boolean;
-  /** Ask the user; resolves with the chosen language, 'declined', or undefined when asking failed. */
-  ask: (message: string, options: FrameworkLanguage[], recommended?: FrameworkLanguage) => Promise<FrameworkLanguage | 'declined' | undefined>;
+  /**
+   * Ask the user; resolves with the chosen language, 'declined', 'unanswered' when the form was shown and nobody
+   * answered it in time, or undefined when asking failed.
+   */
+  ask: (message: string, options: FrameworkLanguage[], recommended?: FrameworkLanguage) => Promise<FrameworkLanguage | 'declined' | 'unanswered' | undefined>;
+  /** How long a form is waited for (milliseconds), named in the answer after nobody answered one. */
+  formTimeoutMs?: () => number;
+  /** "<client name> <version>" from the initialize handshake, or undefined when the client gave no name. */
+  client?: () => string | undefined;
   /** "<cloud host>/<project name>", for projects without a shared folder. */
   cloudProject: () => Promise<string | undefined>;
 }
@@ -240,7 +310,12 @@ let context: FrameworkContext | null = null;
 export function setFrameworkContext(c: FrameworkContext | null): void { context = c; }
 
 export type FrameworkDecision =
-  | { ok: true; language: FrameworkLanguage; note: string; analysis: ProjectAnalysis; addToExisting: boolean }
+  /**
+   * `commit` saves a choice the caller CONFIRMED and returns the note to show (the note, plus the reason when the save
+   * failed). The tool calls it only once it goes on to return files: a call that ended in an error (an unknown
+   * application id) saved the choice although nothing was generated.
+   */
+  | { ok: true; language: FrameworkLanguage; note: string; analysis: ProjectAnalysis; addToExisting: boolean; commit: () => string }
   | { ok: false; answer: Record<string, unknown>; text: string };
 
 const listOptions = (options: readonly FrameworkLanguage[]) => options.map((l) => `${l} (${LANGUAGE_LABELS[l]})`).join(', ');
@@ -283,7 +358,10 @@ export async function decideFramework(args: {
   // MCP_FRAMEWORK_CHOICE=trust-caller: no user to ask (a CI pipeline, an evaluation harness, the test suite): the
   // language the caller passes is used as given. It must still be passed; nothing is chosen for the caller.
   if (process.env.MCP_FRAMEWORK_CHOICE === 'trust-caller') {
-    if (args.requested) return { ok: true, language: args.requested, note: `${LANGUAGE_LABELS[args.requested]} (MCP_FRAMEWORK_CHOICE=trust-caller: the caller's choice is used without asking).`, analysis: { stacks: [], testFrameworks: [], reason: '' }, addToExisting: false };
+    if (args.requested) {
+      const note = `${LANGUAGE_LABELS[args.requested]} (MCP_FRAMEWORK_CHOICE=trust-caller: the caller's choice is used without asking).`;
+      return { ok: true, language: args.requested, note, analysis: { stacks: [], testFrameworks: [], reason: '' }, addToExisting: false, commit: () => note };
+    }
   }
   const ctx = context;
   let roots: string[] = [];
@@ -308,16 +386,18 @@ export async function decideFramework(args: {
     const existing = usable.find((f) => f.language === language) ? undefined : usable[0];
     if (!existing || args.newFramework) return undefined;
     const text = `${projectLabel} already has ${LANGUAGE_LABELS[existing.language]} tests (${existing.evidence[0]}). Generating ${LANGUAGE_LABELS[language]} would add a SECOND test framework to it. ` +
-      `Ask the user: add the new test to the existing ${existing.language} framework (call ${args.tool} with language "${existing.language}"), or really start a second framework (call again with newFramework: true).`;
+      `Ask the user (do not choose for them): add the new test to the existing ${existing.language} framework (call ${args.tool} with language "${existing.language}"), or really start a second framework (call again with newFramework: true).`;
     return { ok: false, answer: { status: 'second_framework', ...summary, existing: existing.language, message: text }, text: `⚠️ ${text}` };
   };
   // A choice is saved only once it is accepted: saving a choice refused as a second framework would make every later
-  // call in the project answer "second framework" again.
+  // call in the project answer "second framework" again. A choice the user made in the form is theirs whatever the call
+  // then returns, so it is saved at once; a choice the caller confirmed is saved by commit().
   const done = (language: FrameworkLanguage, note: string, save?: StoredChoice['how']): FrameworkDecision => {
     const dup = duplicate(language);
     if (dup) return dup;
-    const saveNote = save ? saveChoice(key, args.kind, language, save) : undefined;
-    return { ok: true, language, note: saveNote ? `${note} ${saveNote}` : note, analysis, addToExisting: usable.some((f) => f.language === language) };
+    const write = () => { const failed = save ? saveChoice(key, args.kind, language, save) : undefined; return failed ? `${note} ${failed}` : note; };
+    let final = save === 'confirmed' ? undefined : write();
+    return { ok: true, language, note: final ?? note, analysis, addToExisting: usable.some((f) => f.language === language), commit: () => (final ??= write()) };
   };
 
   const stored = storedChoice(key, args.kind);
@@ -331,10 +411,22 @@ export async function decideFramework(args: {
     const replaced = stored && stored.language !== args.requested ? ` It replaces the earlier choice, ${LANGUAGE_LABELS[stored.language]} (${localDay(stored.chosenAt)}): tell the user.` : '';
     return done(args.requested, `${LANGUAGE_LABELS[args.requested]}: confirmed by the user for ${projectLabel}; later calls in this project use it without asking.${replaced}`, 'confirmed');
   }
-  if (ctx?.canAsk()) {
-    const message = `Which test framework should ${args.kind === 'web' ? 'web' : 'mobile'} tests for ${projectLabel} be generated in?\n` +
+  let formNotAnswered: string | undefined;
+  // A client that left the form unanswered is not shown it again for a week: every new session of a headless agent
+  // waited the whole timeout once more.
+  let client: string | undefined;
+  try { client = ctx?.client?.(); } catch { client = undefined; }
+  const unansweredAt = client ? formUnansweredSince(client) : undefined;
+  if (unansweredAt) {
+    formNotAnswered = `The choice form was not shown: this client (${client}) did not answer it on ${localDay(unansweredAt)}. Ask the user in chat. ` +
+      'For runs with no user: MCP_FRAMEWORK_CHOICE=trust-caller uses the language passed.';
+  } else if (ctx?.canAsk()) {
+    const message =`Which test framework should ${args.kind === 'web' ? 'web' : 'mobile'} tests for ${projectLabel} be generated in?\n` +
       `${analysis.reason}${recommended ? `\nRecommended: ${LANGUAGE_LABELS[recommended]}.` : ''}${stored ? `\nChosen earlier: ${LANGUAGE_LABELS[stored.language]}.` : ''}`;
     const answer = await ctx.ask(message, [...args.options], args.requested ?? recommended);
+    // An answered form (accepted or declined) shows somebody is there; a timeout is remembered. A failed ask says neither.
+    if (client && answer === 'unanswered') rememberFormUnanswered(client);
+    else if (client && answer) clearFormUnanswered(client);
     if (answer === 'declined') {
       // Some clients decline a form they cannot show without the user ever seeing it: never word it as the user's refusal.
       const optionLines = args.options.map((l) => `- ${l}: ${LANGUAGE_DESCRIPTIONS[l]}`);
@@ -348,7 +440,13 @@ export async function decideFramework(args: {
         text: [message, '', `${recommended ? `Recommendation to put to the user: ${LANGUAGE_LABELS[recommended]}. ` : ''}Options:`, ...optionLines, ...(pickerNote ? ['', pickerNote] : [])].join('\n'),
       };
     }
-    if (answer) {
+    if (answer === 'unanswered') {
+      // A client with no user (a headless coding agent) declares forms and never answers one: the call waited the whole
+      // timeout and came back with no word about why.
+      const ms = ctx.formTimeoutMs?.();
+      formNotAnswered = `The choice form was shown and nobody answered it${ms ? ` within ${+(ms / 1000).toFixed(1)} s` : ''}. ` +
+        'For runs with no user: MCP_FORM_TIMEOUT_MS (milliseconds) shortens the wait, MCP_FRAMEWORK_CHOICE=trust-caller uses the language passed.';
+    } else if (answer) {
       return done(answer, `${LANGUAGE_LABELS[answer]}: chosen by the user for ${projectLabel}; later calls in this project use it without asking.`, 'asked');
     }
   }
@@ -363,6 +461,8 @@ export async function decideFramework(args: {
     stored ? `The user chose ${LANGUAGE_LABELS[stored.language]} for this project earlier; you asked for ${args.requested ? LANGUAGE_LABELS[args.requested] : 'another'}.` : args.requested ? `${LANGUAGE_LABELS[args.requested]} was named, but the user has not confirmed it.` : '',
     '',
     `ASK THE USER which one to use (do not choose for them), then call ${args.tool} again with language set to their answer and confirmedByUser: true. The choice is remembered for this project.`,
+    formNotAnswered ?? '',
   ].filter((l) => l !== '').join('\n');
-  return { ok: false, answer: { status: 'choose_framework', ...summary, ...(stored ? { chosenEarlier: stored.language } : {}), ...(args.requested && !stored ? { namedButNotConfirmed: args.requested } : {}), howToProceed: `Ask the user, then call ${args.tool} with language and confirmedByUser: true.` }, text };
+  // The JSON answer carries the same instruction as the text: without "do not choose for them" agents picked one.
+  return { ok: false, answer: { status: 'choose_framework', ...summary, ...(stored ? { chosenEarlier: stored.language } : {}), ...(args.requested && !stored ? { namedButNotConfirmed: args.requested } : {}), howToProceed: `Ask the user which one to use (do not choose for them), then call ${args.tool} with language set to their answer and confirmedByUser: true.`, ...(formNotAnswered ? { formNotAnswered } : {}) }, text };
 }

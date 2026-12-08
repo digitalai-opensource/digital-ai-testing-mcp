@@ -140,11 +140,59 @@ describe('test-summary', () => {
     assert.equal(whole.spec.subtitle, 'Last 3 days');
     assert.match(String(whole.spec.source), /The previous period is not compared: the scan reached its record limit/);
     assert.ok(!/incomplete\.\*\*/.test(String(whole.spec.source)));
-    // Cut short, but the runs still reach the first day of the range (the failure scan was the one cut): no claim about days.
-    const sameDay = buildTestSummary({ runs, previous: null, failures: [], platforms: null, devicesUsed: null,
-      from: T0, to: T0 + 2 * DAY + 7_200_000, days: 3, capped: true });
-    assert.notEqual(allSections(sameDay.spec)[0].title, 'Coverage');
-    assert.match(String(sameDay.spec.source), /oldest part of the range is incomplete/);
+    // Only the scan of the failures was cut: the runs are complete, so no claim about days; the footer and the chart say it.
+    const failuresOnly = buildTestSummary({ runs, previous: null, failures: runs.filter((r) => /Failed|Error/.test(r.status)), platforms: null, devicesUsed: null,
+      from: T0, to: T0 + 2 * DAY + 7_200_000, days: 3, failuresCapped: true });
+    assert.notEqual(allSections(failuresOnly.spec)[0].title, 'Coverage');
+    assert.match(String(failuresOnly.spec.source), /scan of the failures hit its record limit: causes and classification cover only the newest failures/);
+    assert.match(String(section(failuresOnly.spec, /Failure Classification/).whatItMeans), /Only the newest failures were read for this chart/);
+    // Runs not read newest first, cut, and still reaching the first day: which runs are missing is not known, so only the footer says it.
+    const unsorted = buildTestSummary({ runs, previous: null, failures: [], platforms: null, devicesUsed: null,
+      from: T0, to: T0 + 2 * DAY + 7_200_000, days: 3, capped: true, newestFirst: false });
+    assert.notEqual(allSections(unsorted.spec)[0].title, 'Coverage');
+    assert.match(String(unsorted.spec.source), /oldest part of the range is incomplete/);
+  });
+
+  it('a scan that stops inside the first day of the range says so first, and does not judge that day', () => {
+    // Three days asked for; every day has runs, but the newest runs that fit the limit begin in the middle of day one.
+    const at = (day: number, hour: number, status: string, extra: Partial<TestRun> = {}): TestRun => ({ ...run(day, status), start_time: new Date(T0 + day * DAY + hour * 3_600_000).toISOString(), ...extra });
+    const read = [
+      at(0, 20, 'Failed', { errorCategory: 'device' }), at(0, 21, 'Passed'),
+      ...Array.from({ length: 6 }, (_, k) => at(1, 2 + k, k < 2 ? 'Failed' : 'Passed', k < 2 ? { errorCategory: 'assertion' } : {})),
+      ...Array.from({ length: 4 }, (_, k) => at(2, 1, 'Passed', { test_id: 9_000 + k })),
+    ];
+    // The scan of the failures has its own limit and reached the whole first day: two failures the runs never held.
+    const failures = [...read.filter((r) => r.status === 'Failed'), at(0, 3, 'Failed', { errorCategory: 'network' }), at(0, 5, 'Failed', { errorCategory: 'network' })];
+    const cut = buildTestSummary({ runs: read, previous: null, failures, platforms: null, devicesUsed: null,
+      from: T0, to: T0 + 2 * DAY + 7_200_000, days: 3, capped: true, newestFirst: true, noComparison: true });
+    const first = allSections(cut.spec)[0];
+    assert.equal(first.title, 'Coverage');
+    const callout = first.blocks[0] as Extract<Section['blocks'][number], { type: 'callout' }>;
+    assert.equal(callout.title, 'The first of the 3 days is covered only in part');
+    assert.match(callout.text, /stopped at its limit of 12 runs, which reach back to Nov\. 17, 2026 at \d\d:\d\d\. Earlier runs of that day are not in any figure below; the first day charted, read only in part, is left out of the average per day, the busiest day and the lowest pass rate\. Nothing is compared with the previous period: the scan did not reach it\./);
+    assert.match(cut.highlights[0], /^Only the newest 12 runs were read: Nov\. 17, 2026 is covered only from \d\d:\d\d on\./);
+    assert.equal(cut.spec.subtitle, 'Newest 12 runs: the first of the last 3 days only in part');
+    assert.match(String(cut.spec.source), /the runs before \d\d:\d\d on Nov\. 17, 2026 were not read/);
+    // The half-read day is drawn as partial and takes no part in the average or the busiest day.
+    const perDay = section(cut.spec, /^Runs per Day/);
+    const bar = perDay.blocks[0] as Extract<Section['blocks'][number], { type: 'bar' }>;
+    assert.deepEqual(bar.partial, ['11/17', '11/19']);
+    assert.match(String(bar.partialNote), /first day was read only in part/);
+    assert.match(String(perDay.whatItMeans), /^About 5 runs per day; the busiest day was 11\/18 with 6\. 11\/17 was read only in part \(2 runs\) and is left out of these figures\./);
+    // Its pass rate (1 of 2) is the lowest drawn, but it is not named the lowest day.
+    assert.match(String(section(cut.spec, /Pass Rate Over Time/).whatItMeans), /The lowest day was 11\/18/);
+    // The classification counts the failures of the part that was read: the same 3 the failure count shows.
+    const cls = section(cut.spec, /Failure Classification/).blocks[0] as Extract<Section['blocks'][number], { type: 'bar' }>;
+    assert.equal(cls.series[0].values.reduce((a: number, b: number | null) => a + (b ?? 0), 0), 3);
+    assert.ok(!cls.categories.some((k) => /network/i.test(k)), cls.categories.join());
+    const kpis = section(cut.spec, /At a Glance/).blocks[0] as Extract<Section['blocks'][number], { type: 'kpis' }>;
+    assert.equal(kpis.items[2].value, '3');
+
+    // One day asked for and cut inside it: one bucket, and the text says the day is not whole.
+    const day = buildTestSummary({ runs: read.filter((r) => Date.parse(r.start_time) >= T0 + 2 * DAY), previous: null, failures: [], platforms: null, devicesUsed: null,
+      from: T0 + 2 * DAY, to: T0 + 2 * DAY + 7_200_000, days: 1, capped: true });
+    assert.equal((allSections(day.spec)[0].blocks[0] as Extract<Section['blocks'][number], { type: 'callout' }>).title, 'This report does not cover the whole day');
+    assert.match(String(section(day.spec, /^Runs per Day/).whatItMeans), /^4 runs on 11\/19\. Earlier runs of that day were not read\./);
   });
 
   it('counts runs, pass rate and the change against the previous period', () => {

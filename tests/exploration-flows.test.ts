@@ -68,6 +68,23 @@ describe('app_map_flows', () => {
     assert.match(r.text, /does NOT mean they never ran/);
   });
 
+  it('the default list is short: no steps or locators, a shared caution once; detail "full" has them', async () => {
+    const r = await t.call('app_map_flows', { jobId: 'explore-bank1' });
+    const j = JSON.parse(r.text) as { flows: Array<Record<string, unknown>>; cautions: Record<string, string>; fullFlows: string };
+    assert.deepEqual(j.flows.map((f) => f.id), ['login', 'confirm-log-out', 'open-transfer', 'submit-transfer']);
+    assert.deepEqual(j.flows.find((f) => f.id === 'submit-transfer'), { id: 'submit-transfer', title: 'Fill and submit Transfer', kind: 'form', needsData: ['Amount', 'To account'] });
+    // Accepted by the test above.
+    assert.deepEqual(j.flows.find((f) => f.id === 'open-transfer'), { id: 'open-transfer', title: 'Open Transfer', kind: 'navigate', accepted: true });
+    assert.notMatch(r.text, /"steps"|"locator"|"check"/);
+    assert.match(j.cautions.destructive, /Destructive/);
+    assert.match(j.cautions.form, /Submitting may change data/);
+    assert.match(j.fullFlows, /detail: "full"/);
+    const full = JSON.parse((await t.call('app_map_flows', { jobId: 'explore-bank1', detail: 'full' })).text) as { flows: Array<{ id: string; steps: Array<{ locator: unknown }>; caution?: string }>; fullFlows?: string };
+    assert.deepEqual(full.flows.find((f) => f.id === 'open-transfer')!.steps[0].locator, loc('Transfer'));
+    assert.match(full.flows.find((f) => f.id === 'submit-transfer')!.caution!, /Submitting may change data/);
+    assert.equal(full.fullFlows, undefined);
+  });
+
   it('records a repair the user approved on an accepted flow, and lists it with the flow', async () => {
     // The flow open-transfer was accepted by the test above; its route taps "Transfer".
     let r = await t.call('app_map_flows', { jobId: 'explore-bank1', repair: { flowId: 'open-transfer', changes: [{ from: loc('Transfer'), to: { using: 'id', value: 'com.acme.bank:id/transfer_tab' }, label: 'Transfer' }], report: '#42', verdict: 'app-changed', appReleaseVersion: '3.2', appBuildVersion: '9' }, outputFormat: 'human' });

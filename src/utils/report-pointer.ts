@@ -99,7 +99,10 @@ export function holdsData(text: string): boolean {
         if (Array.isArray(v)) { longest = Math.max(longest, v.length); for (const x of v.slice(0, 200)) walk(x, depth + 1); return; }
         for (const x of Object.values(v as Record<string, unknown>)) walk(x, depth + 1);
       };
-      walk(JSON.parse(trimmed), 0);
+      const parsed = JSON.parse(trimmed) as unknown;
+      // The rows went to a file (outputPath): the answer holds where and how many, nothing to present.
+      if (parsed && typeof parsed === 'object' && 'writtenTo' in parsed) return false;
+      walk(parsed, 0);
       return longest >= MIN_RECORDS || (longest < 2 && numbers >= MIN_NUMBERS);
     } catch {
       // not JSON after all: count lines
