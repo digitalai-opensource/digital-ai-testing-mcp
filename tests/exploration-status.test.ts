@@ -126,6 +126,29 @@ describe('app_map_status: which repository copy the active project holds', () =>
   });
   afterAll(async () => { await t.close(); await stub.close(); if (saved === undefined) delete process.env.MCP_EXPLORATION_DIR; else process.env.MCP_EXPLORATION_DIR = saved; rmSync(dir, { recursive: true, force: true }); });
 
+  it('screen: one screen of a saved map in full, by its title or a part of it; several or none list the titles', async () => {
+    const screens = ['Home', 'Pay Bills', 'Pay Someone', 'Statements'].map((title, k) => ({
+      signature: `s${k}`, title, foreground: null, path: k ? [{ label: 'Menu', locator: { using: 'id', value: 'menu' } }] : [], elements: 5,
+      assertable: [{ using: 'id', value: `t${k}` }], navigation: [{ label: `Go ${k}`, locator: { using: 'id', value: `go${k}` }, leadsTo: 'Home' }],
+      notVisited: [{ label: 'Delete payee', kind: 'destructive', reason: 'deletes data: never tapped', locator: { using: 'id', value: 'del' } }],
+    }));
+    writeFileSync(join(dir, 'explore-big1.json'), JSON.stringify({ ...manifest(500, 0, '2026-12-05T10:00:00Z', 'com.big.app'), screens }));
+    const one = await t.call('app_map_status', { jobId: 'explore-big1', screen: 'statements', outputFormat: 'json' });
+    const s = (JSON.parse(one.text) as { screen: { title: string; navigation: unknown[]; notVisited: Array<{ label: string; reason: string }> } }).screen;
+    assert.equal(s.title, 'Statements');
+    assert.equal(s.navigation.length, 1);
+    assert.deepEqual(s.notVisited.map((n) => [n.label, n.reason]), [['Delete payee', 'deletes data: never tapped']]);
+    const human = await t.call('app_map_status', { jobId: 'explore-big1', screen: 'Pay Bills', outputFormat: 'human' });
+    assert.match(human.text, /Pay Bills in explore-big1: reached by Menu; 1 route\(s\), 1 check\(s\)/);
+    const many = await t.call('app_map_status', { jobId: 'explore-big1', screen: 'pay' });
+    assert.equal(many.res.isError, true);
+    assert.match(many.text, /"pay" is part of 2 screen titles: "Pay Bills", "Pay Someone"/);
+    const none = await t.call('app_map_status', { jobId: 'explore-big1', screen: 'Cards' });
+    assert.match(none.text, /No screen of this map is titled "Cards"\. Its screens: "Home", "Pay Bills", "Pay Someone", "Statements"/);
+    const noJob = await t.call('app_map_status', { screen: 'Home' });
+    assert.match(noJob.text, /screen needs jobId/);
+  });
+
   it("marks the held copy, and only its map keeps \"use this\"", async () => {
     appsAnswer = [{ id: 200, packageName: 'com.bank.app', osType: 'ANDROID', releaseVersion: '2.0.4' }];
     const r = await t.call('app_map_status', { app: 'com.bank.app', detail: 'full', outputFormat: 'json' });

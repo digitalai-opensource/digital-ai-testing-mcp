@@ -143,16 +143,31 @@ async function resolveReport(req: DebugRequest): Promise<{ raw: RawReport; picke
     return { raw };
   }
   if (!req.testName) throw new Error('give uuid (or reportUrl) of a failed run, or testName to debug its latest failure.');
-  const res = await listTestsSortedDesc({ filter: [{ property: 'name', operator: '=', value: req.testName }], limit: 25 }, undefined, req.projectName);
-  const runs = res.data ?? [];
+  let name = req.testName;
+  let runs = (await listTestsSortedDesc({ filter: [{ property: 'name', operator: '=', value: name }], limit: 25 }, undefined, req.projectName)).data ?? [];
+  let byPart = false;
+  if (!runs.length) {
+    // The name as the user or the script says it ("test_login", "LoginTest") is often only part of the report name
+    // ("LoginTest.test_login (Pixel 7)"): two calls were wasted guessing it. The reporter's contains ignores letter case;
+    // _ and % are wildcards there, so the names are checked again here. ONE name that holds it is used, and the answer
+    // says so; several are listed for the user to choose: a run of another test is never picked on a guess.
+    const near = (await listTestsSortedDesc({ filter: [{ property: 'name', operator: 'contains', value: name }], limit: 100 }, undefined, req.projectName)).data ?? [];
+    const names = [...new Set(near.map((t) => String(t.name ?? '')).filter((n) => n.toLowerCase().includes(name.toLowerCase())))];
+    if (names.length === 1) {
+      name = names[0]; byPart = true;
+      runs = near.filter((t) => t.name === name);
+    } else if (names.length > 1) {
+      throw new Error(`no run named exactly "${req.testName}"${req.projectName ? ` in project ${req.projectName}` : ''}. ${names.length} test names contain it${near.length >= 100 ? ' (among the newest 100 runs that match)' : ''}: ${names.slice(0, 10).map((n) => `"${n}"`).join(', ')}${names.length > 10 ? ', …' : ''}. Ask the user which one, then call again with that exact name.`);
+    }
+  }
   const pick = runs.find((t) => failed(String(t.status)));
   if (!pick) {
     throw new Error(runs.length
-      ? `no failed run of "${req.testName}" among its ${runs.length} newest run(s)${req.projectName ? ` in ${req.projectName}` : ''}: the newest is ${runs[0].status}.`
-      : `no run named "${req.testName}"${req.projectName ? ` in project ${req.projectName}` : ' in this key\'s project (give projectName for another project)'}. The name must match exactly.`);
+      ? `no failed run of "${name}" among its ${runs.length} newest run(s)${req.projectName ? ` in ${req.projectName}` : ''}: the newest is ${runs[0].status}.`
+      : `no run named "${req.testName}", and no test name contains it,${req.projectName ? ` in project ${req.projectName}` : ' in this key\'s project (give projectName for another project)'}.`);
   }
   const raw = await getRawReport(pick.uuid).catch((e: Error) => { throw reportError(e, pick.uuid); });
-  return { raw, picked: `the newest failed run of "${req.testName}" (#${pick.test_id}, ${String(pick.start_time ?? '').slice(0, 16).replace('T', ' ')})` };
+  return { raw, picked: `the newest failed run of "${name}"${byPart ? ` (the only test name that contains "${req.testName}")` : ''} (#${pick.test_id}, ${String(pick.start_time ?? '').slice(0, 16).replace('T', ' ')})` };
 }
 
 type Row = Record<string, unknown>;

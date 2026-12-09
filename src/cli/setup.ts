@@ -38,19 +38,21 @@ import {
   writeStore,
   type RawStoreFile,
 } from '../utils/credential-store.js';
-import { accessSync, constants as fsConstants, existsSync, mkdirSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { getServerVersion } from '../utils/version.js';
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { getServerVersion, PACKAGE_NAME } from '../utils/version.js';
 import { getDeploymentMode, runningInContainer } from '../utils/deployment-mode.js';
 import { installKind, updateStateFile } from '../utils/update-check.js';
-import { dataFolderStatusLine, explorationDir } from '../utils/data-dir.js';
-import { reportFolderStatusLine } from '../utils/report-folder.js';
-import { choiceStorePath } from '../utils/framework-choice.js';
+import { dataDir, dataFolderStatusLine, explorationDir, legacyExplorationDir } from '../utils/data-dir.js';
+import { configuredReportFolder, reportFolderStatusLine, reportTempDir } from '../utils/report-folder.js';
+import { choiceStorePath, formMemoryPath } from '../utils/framework-choice.js';
+import { minSdkStorePath } from '../utils/app-min-sdk.js';
 import { defaultPolicy, describePolicy, installRoot, isInstalled, npxNodeModules, policyFromSpec, pruneVersions, readPointer, samePolicy, stalePartials, typedNpxSpec, versionDir, writeLauncher, writePointer, type CurrentPointer, type UpdateChannel, type UpdatePolicy } from '../utils/managed-install.js';
 import { compareVersions, copyFromNpx, npmInstallVersion } from '../api/managed-update.js';
-import { redact, feedbackWhere } from '../utils/remediation.js';
+import { redact, feedbackDataRoot, feedbackWhere } from '../utils/remediation.js';
 import { credentialEnvPresence, loneAccessKeyNote } from '../utils/profile-loader.js';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import * as ui from './ui.js';
 import {
   buildLaunchEntry,
@@ -76,6 +78,7 @@ import {
   removeEntryVars,
   writeClientEntry,
   SERVER_ENTRY_NAME,
+  BACKUP_SUFFIX,
   setupCommand,
   type ClientContext,
   type ClientTarget,
@@ -118,6 +121,8 @@ Commands:
   repair              Restore the profiles file from its backup
   reset               Delete the profiles file, its backups and the keys it keeps in the OS keychain
   cleanup             Remove OS keychain entries of this server that no profiles file names (asks for each)
+  uninstall           Remove what this server put on this computer, asking for each part: AI client entries, the
+                      local copy, maps and other server files, reports, saved profiles, keys and test logins
   update-policy [latest|next|pinned]  Show or set how the local copy AI clients start updates (releases, betas, or stay)
   clients             Show which AI clients are set up to start this server
   clients add [client…]     Add the server to AI clients (every one installed, or the ones named)
@@ -139,7 +144,7 @@ Options for doctor:
                       server's files move into the data folder, old variables leave the AI clients' entries
   --data-dir <folder> The data folder --migrate uses when none is set
 Options for every command:
-  --yes, -y           Answer yes to confirmations (replace, remove, repair, reset)
+  --yes, -y           Answer yes to confirmations (replace, remove, repair, reset; uninstall: every part but reports)
 
 The access key is in the Digital.ai Testing portal: click your name (top right) → Access Key.
 Environment variables in an AI client's configuration (DIGITAL_AI_BASE_URL, DIGITAL_AI_ACCESS_KEY, DAI_PROFILE_*)
@@ -1126,6 +1131,12 @@ async function cmdReset(io: SetupIO, flags: Flags) {
   if (!(await confirm(io, !!flags.yes, 'Delete every profile, the profiles file and its backups, and the keys it keeps in the OS keychain? [y/N] ', 'Add --yes to reset.'))) {
     throw new SetupError('Nothing was changed.', 1);
   }
+  resetStore(io, raw);
+  restartNote(io);
+}
+
+/** Deletes the profiles file, its backups, and the keys and test-login passwords it keeps in the OS keychain. */
+function resetStore(io: SetupIO, raw: ReturnType<typeof readStoreFileRaw>) {
   const keychainNames = raw.data
     ? Object.entries(raw.data.profiles).filter(([, p]) => p?.keyStore === 'os').map(([n]) => n.trim().toLowerCase())
     : [];
@@ -1138,7 +1149,245 @@ async function cmdReset(io: SetupIO, flags: Flags) {
   const removed = deleteStoreFiles();
   io.out(`Removed ${removed.length} file${removed.length === 1 ? '' : 's'}${keychainNames.length ? ` and ${keychainNames.length} OS keychain entr${keychainNames.length === 1 ? 'y' : 'ies'}` : ''}.`);
   if (!raw.data && raw.exists) io.err('The profiles file could not be read, so keys it kept in the OS keychain (if any) were not removed.');
-  restartNote(io);
+}
+
+// ─── Uninstall ────────────────────────────────────────────────────────────────
+
+/** One kind of thing `setup uninstall` can remove, asked about on its own. */
+interface UninstallPart {
+  title: string;
+  /** What is there, one line each (paths, names; never a key). Empty = nothing to remove. */
+  found: string[];
+  /** Reports are the user's work: kept unless the user says yes in a terminal, never by --yes alone. */
+  keepByDefault?: boolean;
+  /** Said in this part's question when the user kept `part`. */
+  warnWhenKept?: { part: UninstallPart; text: string };
+  /** False when something of the part could not be removed (it is then not counted as removed). */
+  remove(): Promise<boolean | void> | boolean | void;
+}
+
+const MAP_FILE_RE = /^(?:explore|map)-[a-z0-9-]+\.json$/i;
+const REPORT_FILE_RE = /^[a-z][a-z0-9-]*-\d{8}-\d{4}(?:-\d+)?\.html$/i;
+
+/** Every report the server writes ends with this footer line (report-render.ts). */
+const REPORT_MARK = 'Generated from Digital.ai Testing via MCP';
+
+const isDir = (p: string) => { try { return statSync(p).isDirectory(); } catch { return false; } };
+const filesIn = (dir: string, re: RegExp) => { try { return readdirSync(dir).filter((f) => re.test(f)).map((f) => join(dir, f)); } catch { return []; } };
+/** A map the server saved: JSON with the app and the screens it mapped (a folder may be one the user chose). */
+const isMapFile = (f: string) => {
+  try {
+    const d = JSON.parse(readFileSync(f, 'utf8')) as Record<string, unknown>;
+    return !!d && typeof d === 'object' && Array.isArray(d.screens) && !!d.app && typeof d.app === 'object';
+  } catch { return false; }
+};
+/** A report the server wrote: its name pattern AND its footer (a folder the user chose may hold their own files). */
+const isReportFile = (f: string) => { try { return readFileSync(f, 'utf8').includes(REPORT_MARK); } catch { return false; } };
+/**
+ * Removes a folder by renaming it first: on Windows a running copy holds files open, and a recursive delete would stop
+ * half way and leave a broken copy that a client still starts. A folder that cannot be renamed is left whole.
+ */
+function removeFolder(io: SetupIO, p: string): boolean {
+  const moved = `${p}.removing-${process.pid}`;
+  try { renameSync(p, moved); } catch (e) {
+    io.err(`  ${p} is in use and was left as it is (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}): close your AI clients and run uninstall again.`);
+    return false;
+  }
+  try { rmSync(moved, { recursive: true, force: true }); } catch (e) { io.err(`  ${moved} could not be removed in full: ${(e as Error).message}`); }
+  io.out(`  removed ${p}`);
+  return true;
+}
+/** The npx copy this process runs from (`<cache>/_npx/<hash>`), if any: it is kept, it cannot remove itself. */
+function runningNpxCopy(copies: string[]): string | undefined {
+  const here = fileURLToPath(import.meta.url);
+  return copies.find((c) => inside(here, c));
+}
+/** Removes a folder only when nothing is left in it (a folder the user named may hold other files). */
+const removeIfEmpty = (dir: string) => { try { if (isDir(dir) && readdirSync(dir).length === 0) rmSync(dir, { recursive: true, force: true }); } catch { /* left as it is */ } };
+const inside = (child: string, parent: string) => { const r = relative(resolve(parent), resolve(child)); return !!r && !r.startsWith('..') && !isAbsolute(r); };
+
+/** npx's cached copies of this package (`<npm cache>/_npx/<hash>`): npm makes them again when needed. */
+function npxCopies(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  const cache = env.npm_config_cache?.trim()
+    || (platform === 'win32' ? join(env.LOCALAPPDATA?.trim() || join(homedir(), 'AppData', 'Local'), 'npm-cache') : join(homedir(), '.npm'));
+  const root = join(cache, '_npx');
+  try {
+    return readdirSync(root).map((d) => join(root, d)).filter((d) => existsSync(join(d, 'node_modules', PACKAGE_NAME, 'package.json')));
+  } catch { return []; }
+}
+
+/** The names (never the values) of this server's variables in a .env file. */
+function envFileVariables(file: string): string[] {
+  try {
+    return readFileSync(file, 'utf8').split(/\r?\n/).map((l) => /^\s*(?:export\s+)?((?:DIGITAL_AI_|DAI_PROFILE_|MCP_)[A-Z0-9_]*)\s*=/.exec(l)?.[1]).filter((n): n is string => !!n);
+  } catch { return []; }
+}
+
+/**
+ * `setup uninstall`: everything this server put on the machine, by kind: AI client entries, the local copy (and npx's
+ * cached copies), maps and other server files, reports, and the saved profiles, keys and test logins. The plan is shown
+ * first; each kind is removed only on a yes for it. --yes answers yes for every kind except reports, which stay unless
+ * the user says yes in a terminal. Project files are listed, never edited: a .env with this server's variables and
+ * Claude Code projects with their own entry. Paths are read before anything is removed: the data folder is a setting
+ * in the profiles file, which is removed last.
+ */
+async function cmdUninstall(io: SetupIO, flags: Flags) {
+  const ctx = io.clients ?? defaultClientContext();
+  const serverEnv = { ...process.env };
+  applyStoredOptions(serverEnv);
+  const store = storeDir(serverEnv);
+  const data = dataDir(serverEnv);
+  const ours = (p: string) => inside(p, store) || (!!data && inside(p, data));
+  const parts: UninstallPart[] = [];
+
+  // 1. AI client entries.
+  const entry = buildLaunchEntry(ctx);
+  const clientTargets = knownClients(ctx).filter((t) => !t.choices && clientStatus(t, entry).hasEntry);
+  const agents = [claudeCodeAgent(ctx), xcodeAgent(ctx)].filter((a): a is ClaudeAgent => !!a && !!a.cli && clientStatus(a.target, claudeCodeEntry(entry, ctx.platform)).hasEntry);
+  // setup's backups of client files (`<file>.digital-ai-testing.bak`): an older entry in one can hold an access key.
+  const backups = [...new Set(knownClients(ctx).flatMap((t) => [t.file, ...(t.choices ?? [])]))]
+    .map((f) => f + BACKUP_SUFFIX).filter((f) => existsSync(f));
+  const clientsPart: UninstallPart = {
+    title: `The "${SERVER_ENTRY_NAME}" entry in your AI clients`,
+    found: [...clientTargets.map((t) => `${t.label} — ${t.file}`), ...agents.map((a) => `${a.label} (${a.scope})`),
+      ...backups.map((b) => `${b} (setup's backup of that file; an older entry in it can hold an access key)`)],
+    remove: async () => {
+      let ok = true;
+      if (clientTargets.length || agents.length) {
+        try { await cmdClients(io, 'remove', [], { yes: true } as Flags); } catch (e) { io.err(`  ${(e as Error).message}`); ok = false; }
+      }
+      for (const b of backups) { try { rmSync(b, { force: true }); io.out(`  removed ${b}`); } catch (e) { io.err(`  ${b} could not be removed: ${(e as Error).message}`); ok = false; } }
+      return ok;
+    },
+  };
+  parts.push(clientsPart);
+
+  // 2. The local copy AI clients start, and npx's cached copies (except the one running this command).
+  const root = installRoot(serverEnv);
+  const allNpx = npxCopies(serverEnv, ctx.platform);
+  const runningCopy = runningNpxCopy(allNpx);
+  const npx = allNpx.filter((p) => p !== runningCopy);
+  const folders = [...(existsSync(root) ? [root] : []), ...npx];
+  parts.push({
+    title: 'The local copy of the server (and npx\'s cached copies of it)',
+    found: folders,
+    // The clients still start the local copy while their entries stay: removing it alone breaks them.
+    warnWhenKept: clientsPart.found.length ? { part: clientsPart, text: 'your AI clients still start this copy, so the server stops working in them' } : undefined,
+    remove: () => folders.map((p) => removeFolder(io, p)).every(Boolean),
+  });
+
+  // 3. The server's own files: maps, framework choices, what it learned about builds, the update check, feedback notes.
+  const maps = explorationDir(serverEnv);
+  const legacyMaps = legacyExplorationDir();
+  const feedback = feedbackDataRoot(serverEnv);
+  const files = [choiceStorePath(serverEnv), formMemoryPath(serverEnv), minSdkStorePath(serverEnv), updateStateFile(serverEnv), join(tmpdir(), 'digital-ai-testing-mcp-update-check.json')]
+    .filter((f): f is string => !!f && existsSync(f));
+  const mapFiles = [...new Set([maps, legacyMaps])].flatMap((d) => filesIn(d, MAP_FILE_RE)).filter(isMapFile);
+  const feedbackHere = !!feedback && isDir(feedback) && ours(feedback);
+  const serverFiles = [...new Set(files)];
+  parts.push({
+    title: 'Maps of your apps, framework choices, feedback notes and the server\'s other files',
+    found: [
+      ...(mapFiles.length ? [`${mapFiles.length} map${mapFiles.length === 1 ? '' : 's'} in ${[...new Set(mapFiles.map(dirname))].join(', ')}`] : []),
+      ...serverFiles,
+      ...(feedbackHere ? [`${feedback} (feedback notes)`] : []),
+    ],
+    remove: () => {
+      let ok = true;
+      for (const f of [...mapFiles, ...serverFiles]) { try { rmSync(f, { force: true }); } catch (e) { io.err(`  ${f} could not be removed: ${(e as Error).message}`); ok = false; } }
+      if (feedbackHere) { try { rmSync(feedback!, { recursive: true, force: true }); } catch (e) { io.err(`  ${feedback} could not be removed: ${(e as Error).message}`); ok = false; } }
+      for (const d of [maps, legacyMaps]) removeIfEmpty(d);
+      io.out(`  removed ${mapFiles.length + serverFiles.length} file${mapFiles.length + serverFiles.length === 1 ? '' : 's'}${feedbackHere ? ' and the feedback notes' : ''}`);
+      return ok;
+    },
+  });
+
+  // 4. Reports: the user's work. Only report files the server named are removed from a folder the user chose.
+  const configured = configuredReportFolder(serverEnv);
+  const reportFiles = [...new Set([...(configured ? [configured.dir] : []), reportTempDir()])].flatMap((d) => filesIn(d, REPORT_FILE_RE)).filter(isReportFile);
+  parts.push({
+    title: 'Reports the server saved',
+    found: reportFiles.length ? [`${reportFiles.length} report${reportFiles.length === 1 ? '' : 's'} in ${[...new Set(reportFiles.map(dirname))].join(', ')}`] : [],
+    keepByDefault: true,
+    remove: () => {
+      let ok = true;
+      for (const f of reportFiles) { try { rmSync(f, { force: true }); } catch (e) { io.err(`  ${f} could not be removed: ${(e as Error).message}`); ok = false; } }
+      removeIfEmpty(reportTempDir());
+      if (configured?.source === 'data-dir') removeIfEmpty(configured.dir);
+      io.out(`  removed ${reportFiles.length} report${reportFiles.length === 1 ? '' : 's'}`);
+      return ok;
+    },
+  });
+
+  // 5. Saved profiles, keys, test logins and options (the profiles file), and keychain entries no profiles file names.
+  const raw = readStoreFileRaw(serverEnv);
+  const profileNames = raw.data ? Object.keys(raw.data.profiles) : [];
+  const logins = raw.data ? listAppLogins().logins.map((l) => l.name) : [];
+  const orphans = keychainOrphans(serverEnv).orphans;
+  const storeFiles = [storePath(serverEnv), `${storePath(serverEnv)}.bak`].filter((f) => existsSync(f));
+  parts.push({
+    title: 'Saved profiles, access keys, test logins and server options',
+    found: [
+      ...(storeFiles.length ? [`${storeFiles.join(', ')}${profileNames.length ? ` — profile${profileNames.length === 1 ? '' : 's'} ${profileNames.join(', ')}` : ''}${logins.length ? `; test login${logins.length === 1 ? '' : 's'} ${logins.join(', ')}` : ''}`] : []),
+      ...(orphans.length ? [`${orphans.length} OS keychain entr${orphans.length === 1 ? 'y' : 'ies'} of "${KEYCHAIN_SERVICE}" no profiles file names: ${orphans.map((a) => `"${a}"`).join(', ')}`] : []),
+    ],
+    remove: () => {
+      let ok = true;
+      if (storeFiles.length) { try { resetStore(io, raw); } catch (e) { io.err(`  ${(e as Error).message}`); ok = false; } }
+      let gone = 0;
+      for (const a of orphans) { const r = deleteKeychainAccount(a); if (r.ok) gone++; else { io.err(`  keychain entry "${a}" could not be removed: ${r.error}`); ok = false; } }
+      if (gone) io.out(`  removed ${gone} leftover keychain entr${gone === 1 ? 'y' : 'ies'}`);
+      return ok;
+    },
+  });
+
+  // Listed only: files in the user's projects and installs npm manages.
+  const listed: string[] = [];
+  const envFile = join(process.cwd(), '.env');
+  const vars = envFileVariables(envFile);
+  if (vars.length) listed.push(`${envFile} sets ${vars.join(', ')}: remove those lines by hand if this project no longer needs them.`);
+  for (const o of claudeCodeProjectOverrides(ctx)) {
+    listed.push(`Claude Code project ${o.project} has its own "${o.name}" entry: ${o.scope === 'local' ? `cd "${o.project}" ; claude mcp remove "${o.name}" -s local` : `remove "${o.name}" from ${join(o.project, '.mcp.json')}`}`);
+  }
+  if (installKind() === 'npm') listed.push(`This copy was installed with npm: npm uninstall -g ${PACKAGE_NAME}`);
+  if (runningCopy) listed.push(`${runningCopy} is npx's copy running this command, so it stays: npm removes it when its cache is cleared (npm cache clean --force).`);
+  if (configured && configured.source !== 'data-dir') listed.push(`Your report folder ${configured.dir} stays (only report files the server named are offered above).`);
+
+  const todo = parts.filter((p) => p.found.length);
+  io.out(ui.bold('Digital.ai Testing MCP — uninstall'));
+  if (!todo.length) io.out('Nothing of this server was found on this computer.');
+  todo.forEach((p, i) => {
+    io.out('');
+    io.out(`${i + 1}. ${ui.bold(p.title)}${p.keepByDefault ? ui.gray(' (kept unless you say yes)') : ''}`);
+    for (const f of p.found) io.out(ui.gray(`   ${f}`));
+  });
+  if (listed.length) {
+    io.out('');
+    io.out(ui.bold('Not changed by setup (do these yourself if you want them gone):'));
+    for (const l of listed) io.out(`   ${l}`);
+  }
+  if (!todo.length) return;
+  if (!flags.yes && !io.interactive) throw new SetupError('Nothing was changed: not in a terminal. Run it in a terminal to answer for each part, or add --yes (reports are then kept).', 2);
+  io.out('');
+
+  let removed = 0;
+  const kept = new Set<UninstallPart>();
+  for (const [i, p] of todo.entries()) {
+    const warn = p.warnWhenKept && kept.has(p.warnWhenKept.part) ? ` (${p.warnWhenKept.text})` : '';
+    const question = `Remove ${i + 1}. ${p.title.toLowerCase()}${warn}? [y/N] `;
+    const yes = p.keepByDefault
+      ? io.interactive && /^y(es)?$/i.test(await io.ask(question))
+      : flags.yes || /^y(es)?$/i.test(await io.ask(question));
+    if (!yes) { io.out(`  kept: ${p.title}`); kept.add(p); continue; }
+    if ((await p.remove()) === false) { io.out(`  not everything of "${p.title}" was removed (see above)`); continue; }
+    removed++;
+  }
+  // Folders the server made, once empty.
+  if (data) removeIfEmpty(data);
+  removeIfEmpty(store);
+  io.out('');
+  io.out(removed ? `Done: ${removed} of ${todo.length} part${todo.length === 1 ? '' : 's'} removed.` : 'Nothing was changed.');
+  if (removed) io.out(RESTART_CLIENTS);
 }
 
 // ─── AI clients ───────────────────────────────────────────────────────────────
@@ -1917,6 +2166,9 @@ export async function runSetupCli(argv: string[], io: SetupIO = terminalIO()): P
         break;
       case 'cleanup':
         await cmdCleanup(io, flags);
+        break;
+      case 'uninstall':
+        await cmdUninstall(io, flags);
         break;
       case 'update-policy':
         cmdUpdatePolicy(io, name);

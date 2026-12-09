@@ -1,6 +1,6 @@
 import { deviceNameHint } from './device-name-hint.js';
 import { olderSdk, olderSdkAdvice, iosTooOld, iosTooOldAdvice } from '../utils/older-sdk.js';
-import { anyLearnedFor, learnedMinSdk, learnedMinSdkNote, minVersionClause, rememberMinSdk } from '../utils/app-min-sdk.js';
+import { anyLearnedFor, clearIosMinMemoryForTests, learnedIosMin, learnedMinSdk, learnedMinSdkNote, minVersionClause, rememberIosMin, rememberMinSdk } from '../utils/app-min-sdk.js';
 import { buildInstalledBy, buildsForRef, parseCloudAppRef, pinByVersion } from './app-builds.js';
 import axios, { AxiosInstance } from 'axios';
 import type { Application, InspectionSession } from '../types/digital-ai.js';
@@ -141,13 +141,25 @@ export function newSessionWaitSeconds(clientTimeoutMs: number): number {
 }
 
 /**
- * The lowest iOS a default-query start may pick, per cloud and project, learned from a refused start in THIS server
- * run. Not kept on disk: the need comes from the cloud's Appium version, which changes with platform upgrades.
+ * "No available device matching the query … [Available: 5, In Use: 4]": the bracketed counts are not the devices that
+ * match the query (2 matching phones, both in use, were once answered with "Available: 5"), but they read as if matching
+ * phones were free. What the platform counts there is not verified, so the note says only what they are not.
  */
-const iosMinByProject = new Map<string, string>();
-const iosMinKey = (projectName: string | undefined) => `${getActiveUrl()}|${projectName ?? ''}`;
+export function platformCountsNote(detail: string): string {
+  return /\[\s*Available:\s*\d+\s*,\s*In Use:\s*\d+\s*\]/i.test(detail)
+    ? ' The counts in brackets are the platform\'s own and are NOT the devices that match this query: none of those ' +
+      'was free. find_available_device with the same filters lists the matching devices and their status.'
+    : '';
+}
+
+/**
+ * The lowest iOS a default-query start may pick, per cloud and project, learned from a refused start. Kept in the data
+ * folder (app-min-sdk.ts) for 30 days: most agent sessions start a new server run, and a memory of
+ * this run alone let every new run pick an iPhone the project's Appium cannot drive again. The need comes from the
+ * project's Appium version, which platform upgrades change, hence the expiry.
+ */
 /** Tests only. */
-export function clearIosMinForTests(): void { iosMinByProject.clear(); }
+export function clearIosMinForTests(): void { clearIosMinMemoryForTests(); }
 
 export async function createInspectionSession(
   opts: InspectionSessionOptions
@@ -231,10 +243,11 @@ export async function createInspectionSession(
     startNotes.push(`The default device query asks for ${learnedClause}: ${learnedMinSdkNote(learned)}. Pass deviceQuery to choose the device yourself.`);
   }
   // An iPhone below the iOS this cloud's Appium needs was refused earlier in this server run: the default query skips them.
-  const iosMin = platform === 'ios' && !opts.deviceQuery ? iosMinByProject.get(iosMinKey(projectName)) : undefined;
+  const iosLearned = platform === 'ios' && !opts.deviceQuery ? learnedIosMin(getActiveUrl(), projectName) : undefined;
+  const iosMin = iosLearned?.needs;
   if (iosMin && !deviceQueryLengthError(`${query} and @version>='${iosMin}'`)) {
     query = `${query} and @version>='${iosMin}'`;
-    startNotes.push(`The default device query asks for @version>='${iosMin}': an earlier start in this server run was refused on an older iPhone (the Appium version of these sessions needs iOS ${iosMin} or newer). Pass deviceQuery to choose the device yourself.`);
+    startNotes.push(`The default device query asks for @version>='${iosMin}': a start on ${iosLearned.learnedAt.slice(0, 10)} was refused on an older iPhone (the Appium version of this project's sessions needs iOS ${iosMin} or newer). Pass deviceQuery to choose the device yourself.`);
   }
 
   const desiredCapabilities: Record<string, unknown> = {
@@ -362,7 +375,8 @@ export async function createInspectionSession(
     // same kind of phone again.
     const ios = iosTooOld(detail);
     if (ios) {
-      if (!opts.deviceQuery) iosMinByProject.set(iosMinKey(projectName), ios.needs);
+      // Learned from any refusal: the need belongs to the project's Appium version, whatever query found the phone.
+      rememberIosMin(getActiveUrl(), projectName, ios.needs);
       throw new Error(`Session creation failed: ${detail}. ${iosTooOldAdvice(ios)}${leftover}`);
     }
     const automotive = automotiveSessionHint(detail);
@@ -390,7 +404,7 @@ export async function createInspectionSession(
     // give the caller a diagnosis path instead of a status code.
     const nameHint = /No available device matching/i.test(detail) ? await deviceNameHint(query) : '';
     throw new Error(
-      `Session creation failed: ${detail}.${nameHint} Diagnostics: ` +
+      `Session creation failed: ${detail}.${nameHint}${platformCountsNote(detail)} Diagnostics: ` +
       (platform === 'ios'
         ? '(1) run check_ios_readiness — if available is 0, the device pool or platform agents are busy; '
         : '(1) run find_available_device(os: "android") or get_device_health_summary — if nothing is available, the device pool or platform agents are busy; ') +

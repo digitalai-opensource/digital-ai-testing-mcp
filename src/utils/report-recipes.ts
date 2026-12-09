@@ -517,19 +517,20 @@ export interface BreakdownRow { values: Array<string | null>; counts: StatusCoun
 /**
  * Rows whose values differ only in letter case are one row ("Chrome" and "chrome", "ANDROID" and "Android"), shown in
  * the spelling most runs have. The platform stores what each client sent, so one browser arrives in two spellings.
+ * An empty value is no value: a run that stored "" and a run that stored nothing are one row, not two.
  */
 export function foldBreakdownRows(rows: BreakdownRow[]): BreakdownRow[] {
   // Per column: the runs behind each stored spelling, so a value is shown the same way in every row.
   const seen: Array<Map<string, Map<string, number>>> = [];
   for (const r of rows) r.values.forEach((v, n) => {
-    if (v == null) return;
+    if (v == null || !v.trim()) return;
     const col = (seen[n] ??= new Map());
     const spellings = col.get(v.toLowerCase()) ?? new Map<string, number>();
     col.set(v.toLowerCase(), spellings);
     spellings.set(v, (spellings.get(v) ?? 0) + r.counts.total);
   });
   const shown = (v: string | null, n: number) => {
-    if (v == null) return null;
+    if (v == null || !v.trim()) return null;
     const spellings = seen[n]?.get(v.toLowerCase());
     return spellings ? [...spellings].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0][0] : v;
   };
@@ -977,12 +978,15 @@ export function buildDeviceHealth(i: { devices: DeviceRow[]; deviceCounts: Group
   const badAgents = agents.filter(([, v]) => v.down > 0).sort((a, b) => b[1].down - a[1].down);
   if (agents.length > 1 && badAgents.length) {
     const allDown = badAgents.filter(([, v]) => v.down === v.all && v.all >= 2);
+    // The table also lists agents that hold one device, down: the sentence names them apart, so its count matches the table.
+    const singleDown = badAgents.filter(([, v]) => v.all === 1).length;
     labSections.push({ title: 'Agents with Offline Devices', blocks: [{ type: 'table', maxRows: 100, columns: [
       { key: 'agent', label: 'Agent' }, { key: 'region', label: 'Region' }, { key: 'devices', label: 'Devices', format: 'number' }, { key: 'down', label: downLabel, format: 'number' },
       { key: 'share', label: 'Share down', format: 'percent', decimals: 0 }],
     rows: badAgents.slice(0, 100).map(([k, v]) => ({ agent: k, region: i.devices.find((d) => (d.agent || '(not recorded)') === k)?.region ?? '', devices: v.all, down: v.down, share: Math.round((v.down / v.all) * 100) })) }],
       whatItMeans: `${plural(badAgents.length, 'agent')} of ${agents.length} ${badAgents.length === 1 ? 'has' : 'have'} at least one device ${downWords}.` +
-        (allDown.length ? ` On ${plural(allDown.length, 'agent')} every device is down (${allDown.slice(0, 3).map(([k]) => k).join(', ')}${allDown.length > 3 ? ', …' : ''}): check the host machine before the devices.` : '') });
+        (allDown.length ? ` On ${plural(allDown.length, 'agent')} with two or more devices, every device is down (${allDown.slice(0, 3).map(([k]) => k).join(', ')}${allDown.length > 3 ? ', …' : ''}): check the host machine before the devices.` : '') +
+        (singleDown ? ` ${plural(singleDown, 'agent')} in the table ${singleDown === 1 ? 'holds' : 'hold'} a single device, which is down.` : '') });
     if (allDown.length) highlights.push(`${plural(allDown.length, 'agent')} ${allDown.length === 1 ? 'has' : 'have'} every device offline: ${allDown.slice(0, 3).map(([k]) => k).join(', ')}.`);
   }
 
@@ -1512,7 +1516,8 @@ export function buildReleaseReadiness(i: { current: BreakdownRow[]; previous: Br
 
 // ── Device coverage: what the tests of a period ran on, against the pool ───────────────────────────────────────────
 
-export interface PoolDevice extends DeviceRow { /** The platform's device id (the usage reports' "Device ID"). */ id?: string; osVersion?: string; manufacturer?: string }
+export interface PoolDevice extends DeviceRow { /** The platform's device id (the usage reports' "Device ID"). */ id?: string; osVersion?: string; manufacturer?: string;
+  /** The device's configured default language (device record defaultDeviceLanguage), when set. */ language?: string }
 
 /**
  * Which devices, models and OS versions the tests ran on, and which devices of the pool had no run. `byDevice` are the

@@ -205,6 +205,12 @@ function fillWebUser(reports: TestReport[], keys: string[] | undefined): TestRep
   });
 }
 
+/** Default row order of a grouping: by value when every key is a day or a version (they read in order), else most runs first. */
+export function defaultGroupOrder(fields: string[]): 'count' | 'value' {
+  const ordered = (k: string) => k === 'date' || /version$/i.test(k);
+  return fields.length > 0 && fields.every(ordered) ? 'value' : 'count';
+}
+
 export function registerReportingTools(server: McpServer): void {
   // ─── get_test_report ───────────────────────────────────────────────────────
 
@@ -751,8 +757,8 @@ ${text}` : text);
         .describe('Scope the aggregation to matching records. Same filter syntax as list_test_reports; property takes the keys listed under groupBy, e.g. ' +
           '[{"property": "test.framework", "operator": "=", "value": "Appium Server"}]. Here "=" on a text value ignores letter case. get_distinct_test_key_values lists the values a key holds.'),
       keysAsWritten: z.boolean().optional().describe('true: send every key exactly as written. For a custom column whose name is one of the plain words (a column named "category", "platform" or "device"), which is otherwise read as the built-in key. Default false.'),
-      sortBy: z.enum(['count', 'value']).optional()
-        .describe('Order of the rows: "count" = most runs first (for "which has the most"), "value" = by the group values A to Z. Default: the order the platform returns.'),
+      sortBy: z.enum(['count', 'value', 'platform']).optional()
+        .describe('Order of the rows: "count" = most runs first, "value" = by the group values A to Z (oldest day / lowest version first), "platform" = as the platform returns them. Default: "value" when every group key is a day or a version, else "count".'),
       maxGroups: z.number().int().min(1).max(MAX_GROUPS).optional()
         .describe('Most group rows to return (default 500). When there are more, the groups with the most runs are returned and the answer says how many were left out; count and totalRecords still cover every group.'),
       exactCase: z.boolean().optional()
@@ -951,8 +957,11 @@ ${text}` : text);
           }
           return 0;
         };
-        if (sortBy && Array.isArray(result?.data)) {
-          result = { ...result, data: [...result.data].sort(sortBy === 'count' ? (a, b) => runsIn([b]) - runsIn([a]) || byValue(a, b) : byValue) };
+        // Most runs first unless asked otherwise: the platform's own order is neither by count nor by value, and agents
+        // read its first rows as "the most". A grouping by day or version reads in order, so it is sorted by value.
+        const order = sortBy ?? defaultGroupOrder(fields);
+        if (order !== 'platform' && Array.isArray(result?.data)) {
+          result = { ...result, data: [...result.data].sort(order === 'count' ? (a, b) => runsIn([b]) - runsIn([a]) || byValue(a, b) : byValue) };
         }
         const everyGroup = Array.isArray(result?.data) ? result.data : null;
         const totalRecords = everyGroup ? runsIn(everyGroup) : 0;
@@ -967,7 +976,7 @@ ${text}` : text);
           cutNote = `${n(everyGroup.length)} groups: ${cap === 1 ? 'the one with the most runs is returned' : `the ${n(cap)} with the most runs are returned`} (${n(runsIn(shown))} of ${n(totalRecords)} runs). ` +
             `To see the rest, narrow the question (days, a filter)${cap < MAX_GROUPS ? ` or raise maxGroups (up to ${n(MAX_GROUPS)})` : ''}.` +
             (askedGroupBy?.includes('name') ? ' Test names often differ only in run ids or dates: create_test_breakdown_report with groupBy ["test"] counts those as one test.' : '');
-          result = { ...result, data: sortBy === 'value' ? shown.sort(byValue) : shown };
+          result = { ...result, data: order === 'value' ? shown.sort(byValue) : shown };
           // Spellings merged in a group that was left out say nothing about the rows returned, and there can be very many.
           const returned = (f: string) => new Set(shown.map((r) => r[f]).filter((v): v is string => typeof v === 'string').map((v) => v.toLowerCase()));
           spellingsMerged = Object.fromEntries(Object.entries(spellingsMerged)
@@ -1038,7 +1047,7 @@ ${text}` : text);
         if (fit.cut) {
           // One note for both cuts: the maxGroups note would still say "the 5,000 with the most runs are returned".
           const allGroups = everyGroup?.length ?? rows.length;
-          const largestFirst = Boolean(cutNote) && sortBy !== 'value' || sortBy === 'count';
+          const largestFirst = Boolean(cutNote) && order !== 'value' || order === 'count';
           const note = budgetNote(fit.rows.length, allGroups, largestFirst ? 'groups (the ones with the most runs first)' : 'groups',
             `narrow the question (days, a filter, fewer groupBy keys)${largestFirst ? '' : ', or sortBy "count" for the largest first'}`);
           const { groupsCut: _cut, ...rest } = payload as Record<string, unknown>;

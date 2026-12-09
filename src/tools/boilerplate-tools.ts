@@ -84,6 +84,12 @@ interface BoilerplateFile {
   sharedDir?: string;
 }
 
+/**
+ * Maven's own JVM prints the test output and assertion messages. On Windows it wrote them in the ANSI code page, so an
+ * app's "••3563" came out as "��3563" in Git Bash (Maven 3.9, JDK 21; the surefire argLine did not help, this file did).
+ */
+const MAVEN_JVM_CONFIG: BoilerplateFile = { filename: '.mvn/jvm.config', diskName: 'jvm.config', lang: 'text', sharedDir: 'maven' };
+
 const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const BOILERPLATE_DIR = join(PACKAGE_ROOT, 'resources', 'boilerplate');
 
@@ -146,6 +152,7 @@ function getFilesForVariant(
           { filename: javaPath,   diskName: testDisk,            lang: 'java' },
           ...(po ? javaScreens('src/test/java/') : []),
           { filename: 'pom.xml',  diskName: `maven${ossSuffix}`, lang: 'xml' },
+          MAVEN_JVM_CONFIG,
         ];
       }
       // standalone-gradle (default) — also return pom.xml so users have both options
@@ -154,6 +161,7 @@ function getFilesForVariant(
         ...(po ? javaScreens('src/test/java/') : []),
         { filename: 'build.gradle', diskName: `gradle${ossSuffix}`, lang: 'groovy' },
         { filename: 'pom.xml',      diskName: `maven${ossSuffix}`,  lang: 'xml' },
+        MAVEN_JVM_CONFIG,
       ];
     }
     case 'nodejs': {
@@ -613,6 +621,80 @@ function wrapWithPerformanceTransaction(language: Language, indent: string, core
   ].join('\n');
 }
 
+/**
+ * Android 13 or later: runs the app in `tag` (e.g. fr-FR) while the device keeps its own language. The per-app locale
+ * is set through the shell, the app is stopped and brought back so it reads it, and the steps run inside a
+ * try/finally that clears it again: the setting stays on the phone otherwise. An older Android has no per-app
+ * language; the read-back then fails the test with that reason before any step. Appium Server only (mobile: shell).
+ */
+function wrapWithAppLanguage(language: Language, indent: string, core: string, pkg: string, tag: string): string {
+  const set = `cmd locale set-app-locales ${pkg} --locales ${tag}; am force-stop ${pkg}; cmd locale get-app-locales ${pkg}`;
+  const reset = `cmd locale set-app-locales ${pkg} --locales ""`;
+  const inner = core.split('\n').map((l) => (l.trim() ? `    ${l}` : l)).join('\n');
+  const why = `the app's own language (Android 13 or later; the device keeps its language)`;
+  const fail = `appLanguage ${tag} needs Android 13 or later (per-app languages): run on a newer phone`;
+  // The set runs inside the try: if it half-worked and then failed, the finally still clears it. The clearing step
+  // swallows its own error, so it never hides the test's real failure.
+  const i2 = `${indent}    `;
+  if (language === 'java-junit5' || language === 'java-testng') {
+    return [
+      `${indent}try {`,
+      `${i2}// Run the app in ${tag}: ${why} -> expect: the read-back names ${tag}`,
+      `${i2}Object appLocales = driver.executeScript("mobile: shell", java.util.Map.of("command", "${set}", "args", java.util.List.of()));`,
+      `${i2}if (!String.valueOf(appLocales).contains("${tag}")) throw new IllegalStateException("${fail}");`,
+      `${i2}// Bring the app back so it starts in ${tag} -> expect: the app's first screen, in ${tag}`,
+      `${i2}driver.executeScript("mobile: activateApp", java.util.Map.of("appId", "${pkg}"));`,
+      inner,
+      `${indent}} finally {`,
+      `${i2}// Clear the app's language again -> expect: the app follows the device language for the next test`,
+      `${i2}try {`,
+      `${i2}    driver.executeScript("mobile: shell", java.util.Map.of("command", "${reset.replace(/"/g, '\\"')}", "args", java.util.List.of()));`,
+      `${i2}} catch (RuntimeException clearFailed) {`,
+      `${i2}    // The session may be gone already -> expect: the test's own result is kept`,
+      `${i2}    System.err.println("Could not clear the app language: " + clearFailed.getMessage());`,
+      `${i2}}`,
+      `${indent}}`,
+    ].join('\n');
+  }
+  if (language === 'python') {
+    return [
+      `${indent}try:`,
+      `${i2}# Run the app in ${tag}: ${why} -> expect: the read-back names ${tag}`,
+      `${i2}app_locales = self.driver.execute_script("mobile: shell", {"command": "${set}", "args": []})`,
+      `${i2}if "${tag}" not in str(app_locales):`,
+      `${i2}    raise RuntimeError("${fail}")`,
+      `${i2}# Bring the app back so it starts in ${tag} -> expect: the app's first screen, in ${tag}`,
+      `${i2}self.driver.execute_script("mobile: activateApp", {"appId": "${pkg}"})`,
+      inner,
+      `${indent}finally:`,
+      `${i2}# Clear the app's language again -> expect: the app follows the device language for the next test`,
+      `${i2}try:`,
+      `${i2}    self.driver.execute_script("mobile: shell", {"command": '${reset}', "args": []})`,
+      `${i2}except Exception as clear_failed:  # the session may be gone already -> expect: the test's own result is kept`,
+      `${i2}    print(f"Could not clear the app language: {clear_failed}")`,
+    ].join('\n');
+  }
+  // nodejs
+  return [
+    `${indent}try {`,
+    `${i2}// Run the app in ${tag}: ${why} -> expect: the read-back names ${tag}`,
+    `${i2}const appLocales = await browser.execute('mobile: shell', { command: '${set}', args: [] });`,
+    `${i2}if (!String(appLocales).includes('${tag}')) throw new Error('${fail}');`,
+    `${i2}// Bring the app back so it starts in ${tag} -> expect: the app's first screen, in ${tag}`,
+    `${i2}await browser.execute('mobile: activateApp', { appId: '${pkg}' });`,
+    inner,
+    `${indent}} finally {`,
+    `${i2}// Clear the app's language again -> expect: the app follows the device language for the next test`,
+    `${i2}try {`,
+    `${i2}    await browser.execute('mobile: shell', { command: '${reset}', args: [] });`,
+    `${i2}} catch (clearFailed) {`,
+    `${i2}    // The session may be gone already -> expect: the test's own result is kept`,
+    `${i2}    console.error('Could not clear the app language:', clearFailed);`,
+    `${i2}}`,
+    `${indent}}`,
+  ].join('\n');
+}
+
 function appendAxeScan(language: Language, indent: string, apiKey: string): string {
   const key = apiKey || '[Enter AXE_DEVTOOLS_API_KEY here]';
   if (language === 'java-junit5' || language === 'java-testng') {
@@ -1055,6 +1137,8 @@ function substitute(
     automotiveProjection?: AutomotiveResolution;
     /** Wrap the steps so the platform report shows the real outcome (and a steps group on Appium Server). */
     reportStatus?: boolean;
+    /** Android, Appium Server: run the app in this language (e.g. fr-FR) through the per-app language of Android 13+. */
+    appLanguage?: string;
     /** Extra capabilities (appiumVersion, newSessionWaitTimeout, report keys, reset/language/alert/platform options), already validated. */
     extraCaps?: Record<string, CapValue>;
     /** appReset "keep-data": drop the app capability and launch the installed app instead of reinstalling it. */
@@ -1083,6 +1167,7 @@ function substitute(
       if (vars.axeScan) content += '\n' + appendAxeScan(language, indent, vars.axeApiKey ?? '');
       if (vars.automotiveProjection) content += '\n' + appendAutomotiveCheck(language, indent);
       if (vars.performanceTransactions) content = wrapWithPerformanceTransaction(language, indent, content);
+      if (vars.appLanguage && platform === 'android') content = wrapWithAppLanguage(language, indent, content, appIdentity(platform, language, vars).packageName, vars.appLanguage);
       // Tests from exploration flows open one steps group per phase of the flow (log in, go to, fill in, check).
       if (vars.reportStatus) content = wrapWithReporting(language, indent, content, !!vars.isAppiumOss, !vars.flowTests);
       return content;
@@ -1515,11 +1600,12 @@ export function registerBoilerplateTools(server: McpServer): void {
       confirmedByUser: z
         .boolean()
         .optional()
-        .describe('true only when the USER chose this language (you asked them). Saves it as the project\'s framework; later calls reuse it.'),
+        .describe('true only when the USER chose this language (you asked them). Saves it as the project\'s framework; later calls reuse it. Over an earlier saved choice it is used for that call only, unless replaceChoice.'),
       newFramework: z
         .boolean()
         .optional()
         .describe('true only when the user wants a SECOND test framework in a project that already has one.'),
+      replaceChoice: z.boolean().optional().describe('true only when the user changed the project\'s framework: the confirmed language replaces the saved choice.'),
       demo: z
         .boolean()
         .optional()
@@ -1714,6 +1800,18 @@ export function registerBoilerplateTools(server: McpServer): void {
           'change PERSISTS after the test — on shared devices pin the language you expect, usually ' +
           'en_US, and pin it back after a localisation run.'
         ),
+      appLanguage: z
+        .string()
+        .regex(DEVICE_LANGUAGE_RE, 'Use language_COUNTRY, e.g. "fr_FR", "de_DE", "ja_JP".')
+        .optional()
+        .describe(
+          'Appium Server projects only: run the APP in this language while the device keeps its own, e.g. "fr_FR", and ' +
+          'record it in the report (digitalai:appLanguage → the appLanguage column, which the language coverage report ' +
+          'counts at the app layer). ANDROID 13 or later: the test sets the app\'s own language through the shell, ' +
+          'restarts the app, and clears it again at the end; the deviceQuery asks for Android 13+ unless an OS version is ' +
+          'given. iOS: appium:language + appium:locale (the app only, for that session); not with deviceLanguage on iOS. ' +
+          'Robot Framework: iOS only.'
+        ),
       autoAcceptAlerts: z
         .boolean()
         .optional()
@@ -1776,7 +1874,7 @@ export function registerBoilerplateTools(server: McpServer): void {
         ),
       outputFormat: outputFormatParam,
     },
-    async ({ platform, language: requestedLanguage, confirmedByUser, newFramework, demo: demoRequested, mapId: givenJobId, explorationFile, mapContent, includeMap, mapOutputDir, flows: flowIds, appId, deviceCategory, testName, packageName, mainActivity, bundleIdentifier, structure, projectType, region, osVersion, minOsVersion, includePerformanceTransactions, includeAxeScan, reportStatus, appiumVersion, newSessionWaitTimeout, reportKeys, appReset, deviceLanguage, autoAcceptAlerts, platformOptions, automotiveProjection, orchestration, orchestrationMaxRetries, outputFormat }) => {
+    async ({ platform, language: requestedLanguage, confirmedByUser, newFramework, replaceChoice, demo: demoRequested, mapId: givenJobId, explorationFile, mapContent, includeMap, mapOutputDir, flows: flowIds, appId, deviceCategory, testName, packageName, mainActivity, bundleIdentifier, structure, projectType, region, osVersion, minOsVersion, includePerformanceTransactions, includeAxeScan, reportStatus, appiumVersion, newSessionWaitTimeout, reportKeys, appReset, deviceLanguage, appLanguage, autoAcceptAlerts, platformOptions, automotiveProjection, orchestration, orchestrationMaxRetries, outputFormat }) => {
       // Parameter errors come before the framework question: nobody is asked about a call that cannot run.
       if (osVersion && minOsVersion) {
         return { content: [{ type: 'text', text: 'Error: pass osVersion (one major OS version) or minOsVersion (that version or newer), not both. Nothing was generated.' }], isError: true };
@@ -1788,7 +1886,7 @@ export function registerBoilerplateTools(server: McpServer): void {
         if (bad) return { content: [{ type: 'text', text: `Error: mapOutputDir: ${bad} Give the full path of the project folder. Nothing was generated.` }], isError: true };
       }
       // ── The framework is the USER's choice, once per project ──
-      const choice = await decideFramework({ kind: 'mobile', options: MOBILE_LANGUAGES, requested: requestedLanguage, confirmedByUser, newFramework, tool: 'get_test_boilerplate' });
+      const choice = await decideFramework({ kind: 'mobile', options: MOBILE_LANGUAGES, requested: requestedLanguage, confirmedByUser, newFramework, replaceChoice, tool: 'get_test_boilerplate' });
       if (!choice.ok) return respond(outputFormat, choice.answer, choice.text);
       const language = choice.language as Language;
 
@@ -1938,7 +2036,7 @@ export function registerBoilerplateTools(server: McpServer): void {
         if (!isAppiumOss) {
           return { content: [{ type: 'text', text: `Error: Robot Framework boilerplate supports Appium Server projects only — ${detectedAppiumOss === undefined ? 'this project\'s mode could not be determined' : 'this project runs on Appium Grid'}. AppiumLibrary 3 sends W3C capabilities, which the Grid rejects. Use python, java-junit5, java-testng or nodejs, or switch to an Appium Server project.` }], isError: true };
         }
-        const unsupported = [includePerformanceTransactions && 'includePerformanceTransactions', includeAxeScan && 'includeAxeScan', automotiveProjection && 'automotiveProjection'].filter(Boolean);
+        const unsupported = [includePerformanceTransactions && 'includePerformanceTransactions', includeAxeScan && 'includeAxeScan', automotiveProjection && 'automotiveProjection', platform === 'android' && appLanguage && 'appLanguage on Android'].filter(Boolean);
         if (unsupported.length) {
           return { content: [{ type: 'text', text: `Error: ${unsupported.join(', ')} ${unsupported.length > 1 ? 'are' : 'is'} not available for Robot Framework yet — use python, java-junit5, java-testng or nodejs for that.` }], isError: true };
         }
@@ -1952,6 +2050,10 @@ export function registerBoilerplateTools(server: McpServer): void {
       }
       const extraCaps: Record<string, CapValue> = {};
       const capNotes: string[] = [];
+      if (appLanguage && deviceLanguage && platform === 'ios') {
+        return { content: [{ type: 'text', text: 'Error: on iOS appLanguage and deviceLanguage both set the app\'s language (appium:language); give one of them.' }], isError: true };
+      }
+      let appLanguageTag: string | undefined;
       if (appiumVersion) {
         if (isAppiumOss) extraCaps['digitalai:appiumVersion'] = appiumVersion;
         else capNotes.push(`appiumVersion ignored: this project runs on Appium Grid, which does not choose an Appium Server version.`);
@@ -1989,6 +2091,7 @@ export function registerBoilerplateTools(server: McpServer): void {
       const serverOnly = [
         appReset === 'keep-data' && !launchesInstalled && 'appReset',
         deviceLanguage && 'deviceLanguage',
+        appLanguage && 'appLanguage',
         autoAcceptAlerts && 'autoAcceptAlerts',
         platformOptions && Object.keys(platformOptions).length > 0 && 'platformOptions',
       ].filter(Boolean) as string[];
@@ -2006,6 +2109,13 @@ export function registerBoilerplateTools(server: McpServer): void {
       if (!isAppiumOss && serverOnly.length) {
         capNotes.push(`${serverOnly.join(', ')} ignored: supported on Appium Server projects only, and this project runs on Appium Grid.`);
       } else {
+        if (appLanguage) {
+          const m = DEVICE_LANGUAGE_RE.exec(appLanguage)!;
+          appLanguageTag = `${m[1]}-${m[2]}`;
+          extraCaps['digitalai:appLanguage'] = appLanguageTag;
+          if (platform === 'ios') Object.assign(extraCaps, languageCaps(platform, appLanguage));
+          else capNotes.push(`appLanguage ${appLanguageTag}: the test sets the app's own language (Android 13 or later), restarts the app, and clears the setting at the end; the device keeps its language. A phone older than Android 13 fails the test before its first step.`);
+        }
         if (deviceLanguage) {
           Object.assign(extraCaps, languageCaps(platform, deviceLanguage));
           if (platform === 'android') capNotes.push(`deviceLanguage ${deviceLanguage}: on Android this changes the whole device and stays after the test — on shared devices pin back to the usual language afterwards.`);
@@ -2095,12 +2205,16 @@ Nothing was generated; no other app is used in its place.`,
       // An app launched from the phone with no known activity: Appium Server starts the package's launcher activity, so
       // the appActivity line is left out instead of carrying a placeholder that fails the session.
       const omitAppActivity = !!installedNotInRepo && isAppiumOss && platform === 'android' && !resolvedMainActivity;
-      const versionClause = osVersion ? osVersionQuery(osVersion) : minOsVersion ? minOsVersionQuery(minOsVersion) : learnedMin?.clause;
+      // Per-app languages arrived in Android 13: a test that sets one asks for such a phone unless an OS version is given.
+      const appLanguageMin = appLanguageTag && platform === 'android' && !osVersion && !minOsVersion
+        && !(learnedMin && Number(/[\d.]+/.exec(learnedMin.clause)?.[0]) >= 13) ? minOsVersionQuery('13') : undefined;
+      const versionClause = osVersion ? osVersionQuery(osVersion) : minOsVersion ? minOsVersionQuery(minOsVersion) : appLanguageMin ?? learnedMin?.clause;
       const osLabel = platform === 'android' ? 'Android' : 'iOS';
       const versionNote = !versionClause ? undefined
         : osVersion ? `deviceQuery pinned to OS ${osLabel} ${versionClause.match(/\d+/)![0]} (${versionClause}).`
           : minOsVersion ? `deviceQuery asks for ${osLabel} ${versionClause.match(/[\d.]+/)![0]} or newer (${versionClause}), with no upper bound.`
-            : learnedMin!.note;
+            : appLanguageMin ? `deviceQuery asks for Android 13 or newer (${versionClause}): appLanguage needs per-app languages.`
+              : learnedMin!.note;
       const vars = {
         instanceUrl: rawBaseUrl,
         instanceHost,
@@ -2124,6 +2238,7 @@ Nothing was generated; no other app is used in its place.`,
         keepAppData,
         omitAppActivity,
         versionClause,
+        ...(appLanguageTag && platform === 'android' ? { appLanguage: appLanguageTag } : {}),
         pageObjects: pageObjectsApplied,
         ...(flowTests ? { flowTests } : {}),
       };
@@ -2665,6 +2780,7 @@ Nothing was generated; no other app is used in its place.`,
     {
       confirmedByUser: z.boolean().optional().describe('true only when the USER chose this language (you asked them). Saves it as the project’s framework.'),
       newFramework: z.boolean().optional().describe('true only when the user wants a SECOND test framework in a project that already has one.'),
+      replaceChoice: z.boolean().optional().describe('true only when the user changed the project\'s framework: the confirmed language replaces the saved choice (without it, another confirmed language is used for that call only).'),
       language: z
         .enum(['java-junit5', 'java-testng', 'nodejs', 'python', 'robot', 'playwright'])
         .optional()
@@ -2710,7 +2826,7 @@ Nothing was generated; no other app is used in its place.`,
       outputFormat: outputFormatParam,
     },
     async (args) => {
-      const choice = await decideFramework({ kind: 'web', options: WEB_LANGUAGES, requested: args.language, confirmedByUser: args.confirmedByUser, newFramework: args.newFramework, tool: 'get_web_test_boilerplate' });
+      const choice = await decideFramework({ kind: 'web', options: WEB_LANGUAGES, requested: args.language, confirmedByUser: args.confirmedByUser, newFramework: args.newFramework, replaceChoice: args.replaceChoice, tool: 'get_web_test_boilerplate' });
       if (!choice.ok) return respond(args.outputFormat, choice.answer, choice.text);
       const language = choice.language;
       const insecure = args.acceptInsecureCerts === true;
@@ -3011,6 +3127,7 @@ Nothing was generated; no other app is used in its place.`,
           files: [
             { filename, language: 'java', content: code },
             { filename: 'pom.xml', language: 'xml', content: pom },
+            { filename: MAVEN_JVM_CONFIG.filename, language: 'text', content: readBoilerplateFile('android', 'java-junit5', MAVEN_JVM_CONFIG.diskName, MAVEN_JVM_CONFIG.sharedDir) },
             ENV_EXAMPLE_FILE,
           ],
           credentialSetup: CREDENTIAL_SETUP,

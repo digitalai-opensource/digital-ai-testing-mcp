@@ -698,7 +698,13 @@ export function classifyTap(e: ScreenElement, allowWritePaths = false): { kind: 
   const label = hasWords(e) ? (e.text ?? e.description ?? e.innerText ?? '').trim() : '';
   if (e.choice) return { kind: 'choice', reason: 'a drop-down or picker: a test picks its value; the crawl only reads the options, never picks one' };
   if (/EditText|TextField|SecureTextField|SearchField|TextView$/.test(e.type) && /Edit|Field/.test(e.type)) return { kind: 'input', reason: 'a text field: typing is never done without the user' };
-  if (e.checkable) return { kind: 'action', reason: 'a switch or check box changes a setting' };
+  // A checkable control that is not a switch or check box (an Android chip, a toggle button such as "Start" or "Order
+  // online") was reported as "a switch or check box", which read as a wrong reason.
+  if (e.checkable) {
+    return /Switch|CheckBox|Toggle/i.test(e.type)
+      ? { kind: 'action', reason: 'a switch or check box changes a setting' }
+      : { kind: 'action', reason: 'a control that turns on or off (marked checkable): tapping it can change a setting or start something' };
+  }
   if (!e.clickable || !e.enabled) return { kind: 'unknown', reason: 'not tappable' };
   // A sheet's drag handle (by label or id) moves the sheet; it opens nothing.
   if (HANDLE_LABEL.test(label) || HANDLE_ID.test(asWords(e.id ?? '').trim())) return { kind: 'unknown', reason: `"${label || (e.id ?? '').split('/').pop()}" is a sheet's drag handle: it moves the sheet and opens nothing` };

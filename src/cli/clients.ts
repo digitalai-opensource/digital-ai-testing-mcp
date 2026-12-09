@@ -43,7 +43,7 @@ export function setupCommand(
   if (kind === 'source') return 'node dist/index.js setup';
   return `${PACKAGE_NAME} setup`;
 }
-const BACKUP_SUFFIX = '.digital-ai-testing.bak';
+export const BACKUP_SUFFIX = '.digital-ai-testing.bak';
 
 export interface ClientContext {
   platform: NodeJS.Platform;

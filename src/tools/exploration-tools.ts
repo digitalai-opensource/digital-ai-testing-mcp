@@ -292,6 +292,22 @@ export const COMPACT_BUDGET = 20_000;
  * address as a screen title) are masked here, and in the full view too (withoutAddresses); only the server's saved map
  * keeps them, since its locators may hold them.
  */
+/**
+ * The screen a title names: the exact title (letter case aside) first, else the one title that contains the words. Several
+ * or none: an error that lists the titles to choose from.
+ */
+export function pickScreen<S extends { title: string }>(screens: S[], wanted: string): { screen: S } | { error: string } {
+  const w = wanted.trim().toLowerCase();
+  const titles = (list: S[]) => list.map((s) => `"${s.title}"`).join(', ');
+  if (!w) return { error: `screen is empty. The map's screens: ${titles(screens)}.` };
+  const exact = screens.filter((s) => s.title.trim().toLowerCase() === w);
+  if (exact.length >= 1) return { screen: exact[0] };
+  const part = screens.filter((s) => s.title.toLowerCase().includes(w));
+  if (part.length === 1) return { screen: part[0] };
+  if (part.length > 1) return { error: `"${wanted}" is part of ${part.length} screen titles: ${titles(part)}. Name one of them.` };
+  return { error: `No screen of this map is titled "${wanted}". Its screens: ${titles(screens)}.` };
+}
+
 export function compactManifest(m: Manifest, budget = COMPACT_BUDGET): Record<string, unknown> {
   const mask = (o: Record<string, unknown>) => JSON.parse(maskEmails(JSON.stringify(o))) as Record<string, unknown>;
   const full = mask(compactScreens(m));
@@ -612,10 +628,23 @@ export function registerExplorationTools(server: McpServer): void {
       app: z.string().optional().describe('Without jobId: only maps of this app (its package or bundle id).'),
       cancel: z.boolean().optional().describe('Stop the exploration.'),
       detail: z.enum(['summary', 'full']).optional().describe('When done: summary (default) cuts long lists per screen and says how many were left out; full = the whole map (can be very large).'),
+      screen: z.string().optional().describe('With jobId: ONE screen in full (routes, checks, locators, what was not tapped and why), by its title; a part of the title works when it names one screen. Use it instead of detail: "full" on a large map.'),
       waitSeconds: z.number().int().min(1).max(60).optional().describe('While it runs: wait up to this many seconds before answering: the end of the run answers at once, a new screen only after half the wait (one call instead of many quick checks; tap counts alone do not end the wait).'),
       outputFormat: outputFormatParam,
     },
-    async ({ jobId, app, cancel, detail, waitSeconds, outputFormat }) => {
+    async ({ jobId, app, cancel, detail, screen, waitSeconds, outputFormat }) => {
+      if (screen !== undefined && !jobId) return { content: [{ type: 'text', text: 'Error: screen needs jobId (the map to read it from).' }], isError: true };
+      if (screen !== undefined && jobId) {
+        // One screen of a large map: the full view of a 40-screen map ran to 146,000-182,000 characters, more than a client
+        // takes in one result, so the one screen the agent wanted could not be read.
+        const live = jobs.get(jobId);
+        const m = live?.manifest ?? (live && live.status === 'running' ? undefined : loadManifest(jobId));
+        if (!m) return { content: [{ type: 'text', text: live?.status === 'running' ? `Error: ${jobId} is still running; its screens can be read one by one when it is done.` : `Error: no exploration ${jobId} in this server run or in ${explorationDir()}.` }], isError: true };
+        const picked = pickScreen(withoutAddresses(judgeStored(structuredClone(m))).screens, screen);
+        if ('error' in picked) return { content: [{ type: 'text', text: `Error: ${picked.error}` }], isError: true };
+        const s = picked.screen;
+        return respond(outputFormat, { jobId, screen: s }, `${s.title}${s.login ? ' (login screen)' : ''} in ${jobId}: reached by ${s.path.length ? s.path.map((p) => p.label).join(' > ') : 'launching the app'}; ${s.navigation.length} route(s), ${s.assertable?.length ?? 0} check(s), ${untapped(s).length} control(s) not tapped.`);
+      }
       if (!jobId) {
         // The maps per app and build, so the agent picks the right one instead of asking the user for an id.
         const maps = listMaps().filter((e) => !app || e.appId.toLowerCase() === app.trim().toLowerCase());

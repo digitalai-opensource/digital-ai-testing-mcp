@@ -61,6 +61,11 @@ export function remoteDebugAuthWarning(
   };
 }
 
+/** The rdb download link answers 401 or the sign-in page unless the browser is signed in. */
+export const RDB_DOWNLOAD_NOTE =
+  'Open this link in a browser that is signed in to Digital.ai Testing: without a session it answers 401 or the sign-in ' +
+  'page (so curl or wget get no installer). The user downloads it; you cannot fetch it.';
+
 export function registerDebugTools(server: McpServer): void {
   server.tool(
     'get_remote_debug_command',
@@ -339,6 +344,7 @@ export function registerDebugTools(server: McpServer): void {
 
           lines.push(`─── Step 1: Download rdb ${'─'.repeat(38)}`);
           lines.push(downloadUrl);
+          lines.push(RDB_DOWNLOAD_NOTE);
           lines.push('');
 
           lines.push(`─── Step 2: Extract ${'─'.repeat(43)}`);
@@ -399,6 +405,7 @@ export function registerDebugTools(server: McpServer): void {
           device: { label, serial },
           localPlatform,
           downloadUrl: rdbPath ? null : downloadUrl,
+          ...(rdbPath ? {} : { downloadNote: RDB_DOWNLOAD_NOTE }),
           scriptFilename,
           scriptContent,
           setupRequired: !rdbPath,

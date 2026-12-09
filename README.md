@@ -8,7 +8,7 @@
 
 Talk to your Digital.ai Testing device farm from your AI assistant. This MCP (Model Context Protocol) server connects AI clients such as Claude, GitHub Copilot and Cursor to Digital.ai Testing, so you can ask in plain language to find devices, install apps, explore an app on a real device, generate tests, run test suites, investigate failures and compare performance.
 
-It provides **235 tools**, **3 resources** and **6 prompts** across 28 capability areas: device management, test execution (including Espresso, XCUITest, Maestro and Playwright test runs), app lifecycle, reporting and root-cause analysis, analytics, performance, project administration, interactive mobile inspection, interactive browser inspection, and more.
+It provides **236 tools**, **3 resources** and **6 prompts** across 28 capability areas: device management, test execution (including Espresso, XCUITest, Maestro and Playwright test runs), app lifecycle, reporting and root-cause analysis, analytics, performance, project administration, interactive mobile inspection, interactive browser inspection, and more.
 
 ---
 
@@ -444,6 +444,7 @@ npx.cmd -y digital-ai-testing-mcp@latest setup doctor --migrate
 | `setup path` · `setup repair` · `setup reset` | Where the profiles file is · restore it from its backup · delete every profile and its keys |
 | `setup update-policy [latest\|next\|pinned]` | Shows or sets how the local copy your AI clients start updates: follow releases, follow betas, or stay on the installed version. See [Automatic updates](#automatic-updates) |
 | `setup cleanup` | Removes OS keychain entries of this server that no profiles file names (left behind when a profiles file was deleted or a store folder moved). Asks for each one; `setup doctor` lists them |
+| `setup uninstall` | Removes what this server put on your computer. It shows the plan first, then asks about each part: the entry in your AI clients, the local copy (and npx's cached copies), maps of your apps and the server's other files, the reports it saved, and your saved profiles, keys and test logins. `--yes` removes every part except reports, which are only removed if you answer yes in a terminal. It never edits your projects: a `.env` with this server's variables and Claude Code projects with their own entry are listed for you to change |
 
 Options: `--url <url>` and `--key-stdin` (pipe the key in, for scripts) · `--plain-file` · `--default` · `--skip-check` · `--yes` (answer yes to confirmations) · `--config <file>` and `--pin` (with `clients add`: `--pin` keeps the local copy on exactly this version, the same as running setup with an exact version) · `--offline` (with `doctor`) · `--migrate`, `--data-dir <folder>` and `--yes` (with `doctor`). `setup help` lists them all.
 
@@ -496,6 +497,7 @@ Options: `--url <url>` and `--key-stdin` (pipe the key in, for scripts) · `--pl
 | You rotated your access key | `npx -y digital-ai-testing-mcp@latest setup add <name>` (`npx.cmd` on Windows) with the new key replaces the old one; restart your AI client |
 | `profiles.json` was damaged or edited by mistake | `npx -y digital-ai-testing-mcp@latest setup repair` (`npx.cmd` on Windows) restores the previous version (the damaged file is kept as `profiles.json.before-repair`) |
 | You want to start over | `npx -y digital-ai-testing-mcp@latest setup reset` (`npx.cmd` on Windows) deletes every profile and the keys it saved in the keychain |
+| You want to remove the server | `npx -y digital-ai-testing-mcp@latest setup uninstall` (`npx.cmd` on Windows) shows what it would remove and asks for each part |
 | Setup says the OS keychain needs the Microsoft Visual C++ runtime | Install it from [Microsoft](https://aka.ms/vs/17/release/vc_redist.x64.exe), then run `npx.cmd -y digital-ai-testing-mcp@latest setup add <name>` again. Until then, setup can keep the key in the profiles file |
 | The key prompt says "No access key was entered" after you pasted | Ctrl+V doesn't paste at the hidden prompt in a Windows PowerShell or Command Prompt window. Right-click to paste, then press Enter |
 | You are asking support for help | Send the output of `npx -y digital-ai-testing-mcp@latest setup doctor` (`npx.cmd` on Windows). It never contains a key |
@@ -676,14 +678,14 @@ Every tool definition the server lists is read by the AI before it does anything
 
 | `MCP_TOOLSETS` | Size of the tool list | Share of the full list |
 |---|---|---|
-| *(unset: everything in full)* | about 410,000 characters (roughly 103K tokens) | 100% |
-| `reporting` or `inspection` | 187,000 to 198,000 characters (roughly 47K to 50K tokens) | 46–48% |
-| `authoring` | about 175,000 characters | 43% |
-| `admin`, `devices`, `apps` or `performance` | 158,000 to 166,000 characters | 39–40% |
-| `inspection,authoring` | about 240,000 characters (roughly 60K tokens) | 59% |
-| `core` | about 133,000 characters (roughly 33K tokens) | 32% |
+| *(unset: everything in full)* | about 415,000 characters (roughly 104K tokens) | 100% |
+| `reporting` or `inspection` | 190,000 to 201,000 characters (roughly 48K to 50K tokens) | 46–48% |
+| `authoring` | about 175,000 characters | 42% |
+| `admin`, `devices`, `apps` or `performance` | 160,000 to 167,000 characters | 39–40% |
+| `inspection,authoring` | about 241,000 characters (roughly 60K tokens) | 58% |
+| `core` | about 134,000 characters (roughly 34K tokens) | 32% |
 
-Measured with all 235 tools. Tokens are estimated at about four characters each; the exact count depends on the AI model. The server's instructions add about 8,000 characters whatever the setting.
+Measured with all 236 tools. Tokens are estimated at about four characters each; the exact count depends on the AI model. The server's instructions add about 6,000 characters whatever the setting.
 
 Nothing becomes unavailable. Tools outside the chosen toolsets are still listed, with a one-line description. When the AI calls one, the server loads that whole toolset and replies with the tool's full description and parameter guidance, then the AI calls it again — so it always sees the detailed usage guidance before the tool runs. That first call executes nothing (it is marked read-only for clients that honour tool annotations). The report tools named after one report are the exception: their first call builds the report when its arguments are valid, so a report is one call under any setting. The AI can also load toolsets up front with `enable_toolset`, whose reply lists a typed signature for every tool it loaded — so even a client that never refreshes its tool list has the exact parameter names and types. Leave `MCP_TOOLSETS` unset (the default) to load everything in full.
 
@@ -761,7 +763,7 @@ The server follows the work as it happens: find a device, **explore** an app or 
 
 ### All capability areas
 
-235 tools across 28 capability areas. The complete per-tool reference — descriptions, filters, access requirements and usage notes — is in **[docs/tools.md](docs/tools.md)**.
+236 tools across 28 capability areas. The complete per-tool reference — descriptions, filters, access requirements and usage notes — is in **[docs/tools.md](docs/tools.md)**.
 
 | Area | Tools | Highlights |
 |---|---|---|
@@ -792,7 +794,7 @@ The server follows the work as it happens: find a device, **explore** an app or 
 | [Web Inspection Sessions](docs/tools.md#web-inspection-sessions) | 9 | AI-driven live browser interaction — navigate, Shadow DOM element discovery, CSS selector verification, browser-neutral Selenium script generation |
 | [Performance Comparison](docs/tools.md#performance-comparison) | 4 | Two-set Speed Index comparison with confound detection, MAD outlier exclusion, and fresh-sample generation |
 | [Usage Reports](docs/tools.md#usage-reports) | 3 | Platform usage-report CSV export and in-memory aggregation — device reservations, users/devices/browser usage, user statistics, license usage; multi-section CSVs with User Tag, Device Tag and Device Group columns (tag/group lists are split when grouping), 2-year retention (platform 25.9+); large unfiltered exports run only after you explicitly agree (`confirmLargeExport`) *(Cloud Admin)* |
-| [Reports](docs/reports.md) | 16 | Finished, branded HTML reports in one call: 14 ready-made reports (test summary, trend, breakdown, reliability, release readiness, failure analysis, inventory, device health, coverage and utilization, license usage, usage summary, performance overview and comparison) and a report of any data |
+| [Reports](docs/reports.md) | 17 | Finished, branded HTML reports in one call: 15 ready-made reports (test summary, trend, breakdown, reliability, release readiness, language coverage, failure analysis, inventory, device health, coverage and utilization, license usage, usage summary, performance overview and comparison) and a report of any data |
 | [Resources & Prompts](docs/tools.md#resources--prompts) | — | 2 ambient resources and the inline report view, 6 guided prompts |
 
 [↑ Back to top](#table-of-contents)
@@ -875,7 +877,8 @@ Generates the framework structure of an Appium test project for your app: build 
 |---|---|---|
 | `platform` | `android` \| `ios` | _(required)_ |
 | `language` | `java-junit5` \| `java-testng` \| `nodejs` \| `python` \| `robot` (Appium Server projects only): the framework YOU chose. Leave it out on the first call for a project to get the recommendation | _(the project's saved choice)_ |
-| `confirmedByUser` | `true` when you chose `language`; saves it as the project's framework | _(optional)_ |
+| `confirmedByUser` | `true` when you chose `language`; saves it as the project's framework (over an earlier saved choice it is used for that call only) | _(optional)_ |
+| `replaceChoice` | `true` when you are changing the project's framework: the confirmed language replaces the saved choice | _(optional)_ |
 | `newFramework` | `true` to add a second, different framework to a project that already has one | _(optional)_ |
 | `demo` | `true` for the runnable ExperiBank sample-app test (demos and training only) | `false` |
 | `appId` | Numeric app ID from `list_applications` | Recommended |
@@ -899,6 +902,7 @@ Generates the framework structure of an Appium test project for your app: build 
 | `reportKeys` | Custom report columns, e.g. `{"build": "1.4.0"}` — find the runs later with a `list_test_reports` filter | _(optional)_ |
 | `appReset` | `reinstall` (the platform reinstalls the app at every session start) \| `keep-data` (launch the installed app, keep its data) — Appium Server projects | `reinstall` |
 | `deviceLanguage` | e.g. `en_US` — sets `appium:language` + `appium:locale`. iOS: the app, for this session; **Android: the whole device, and it stays changed** — Appium Server projects | _(optional)_ |
+| `appLanguage` | e.g. `fr_FR` — runs the APP in that language while the device keeps its own, and records it in the report (`appLanguage` column). Android 13 or later (the test sets and clears the app's own language); iOS: `appium:language` + `appium:locale` — Appium Server projects | _(optional)_ |
 | `autoAcceptAlerts` | `true` — iOS accepts every native alert as it appears (also hides alerts a test should check) — Appium Server projects | _(off)_ |
 | `platformOptions` | `releaseDevice`, `reservationDuration`, `devicePool`, `commandScreenshot`, `dontGoHomeOnQuit` → `digitalai:*` capabilities — Appium Server projects | _(optional)_ |
 | `outputFormat` | `json` \| `human` | `json` |
@@ -967,7 +971,8 @@ Generates the framework structure of a Selenium (or Playwright) test project for
 | Parameter | Values | Default |
 |---|---|---|
 | `language` | `java-junit5` \| `java-testng` \| `nodejs` \| `python` \| `robot` (Robot Framework + SeleniumLibrary) \| `playwright` (experimental; Chrome / Edge): the framework YOU chose. Leave it out on the first call for a project to get the recommendation | _(the project's saved choice)_ |
-| `confirmedByUser` | `true` when you chose `language`; saves it as the project's framework | _(optional)_ |
+| `confirmedByUser` | `true` when you chose `language`; saves it as the project's framework (over an earlier saved choice it is used for that call only) | _(optional)_ |
+| `replaceChoice` | `true` when you are changing the project's framework: the confirmed language replaces the saved choice | _(optional)_ |
 | `newFramework` | `true` to add a second, different framework to a project that already has one | _(optional)_ |
 | `url` | URL of the page being tested | _(optional)_ |
 | `testName` | Any string | `"WebTest"` |
@@ -1029,6 +1034,7 @@ Ask for a report and the server builds it: it fetches the data, draws the charts
 | [*"Show test results by platform"*](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/test-breakdown.html) / [*"Compare pass rates by device model"*](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/test-breakdown.html) | Results broken down by one or two things: platform, device, model, OS version, framework, browser, user, test, or any custom report column |
 | [*"Which tests are unreliable?"*](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/test-reliability.html) / [*"Which tests started failing this week?"*](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/test-reliability.html) | Every test sorted into passes every time, fails every time, mixed results and newly failing, against the period before |
 | [*"Are we ready to release build 412?"*](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/release-readiness.html) | A verdict (Ready, Ready with risks, Not ready) from checks the report states in full, and the tests that stand in the way |
+| [*"Are we testing every language as well as English?"*](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/language-coverage.html) | Each language the runs recorded against English for function tests, accessibility scans and performance, at parity from 80%, and the OS or app layer it was set at |
 | [*"Why are tests failing this week?"*](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/failure-analysis.html) | Failures by classification and device, a device-by-day heatmap, the most common causes |
 | [*"How many test reports do we have, by project and user?"*](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/test-inventory.html) | Every test report on the instance, all dates, with storage per project against its quota |
 | [*"Show me a device health report"*](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/device-health.html) | Pool status, offline and degraded devices, devices that fail far more often than the rest, offline devices by region and agent |
@@ -1270,7 +1276,7 @@ On Windows with Docker, this usually means the `--env-file` path was stored with
 Run this sequence:
 
 ```
-1. get_server_info           — confirm tool count (expect 235) and active profile
+1. get_server_info           — confirm tool count (expect 236) and active profile
 2. check_workflow_readiness  — which dependency tools are present or missing
 3. check_connectivity        — confirm the backend API is reachable
 ```
@@ -1280,7 +1286,7 @@ Run this sequence:
 ```json
 {
   "allWorkflowsReady": true,
-  "registeredToolCount": 235,
+  "registeredToolCount": 236,
   "workflows": {
     "setup_project":           { "ready": true, "missingRead": [], "missingWrite": [] },
     "close_project_resources": { "ready": true, "missingRead": [], "missingWrite": [] }

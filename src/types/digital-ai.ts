@@ -265,6 +265,10 @@ export interface RepositoryFileFilters {
   projectId?: string;
   projectName?: string;
   uniqueName?: string;
+  /** Case-insensitive part of the unique name. */
+  nameContains?: string;
+  /** File extensions, with or without a dot ("png", ".jpg"). */
+  extensions?: string[];
 }
 
 // ─── Browsers (Selenium) ─────────────────────────────────────────────────────

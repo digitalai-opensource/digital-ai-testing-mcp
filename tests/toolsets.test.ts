@@ -66,7 +66,7 @@ import { registerPerformanceTools } from '../src/tools/performance-tools.js';
 import { registerUsageReportTools } from '../src/tools/usage-report-tools.js';
 import { registerTestRunTools } from '../src/tools/test-run-tools.js';
 import { registerReportTools } from '../src/tools/report-tools.js';
-import { registerMetaTools } from '../src/tools/meta-tools.js';
+import { registerMetaTools, REGISTERED_TOOLS } from '../src/tools/meta-tools.js';
 import { DESTRUCTIVE_TOOL_RE, annotationsFor } from '../src/utils/tool-annotations.js';
 
 type ToolEntry = { name: string; description?: string; inputSchema: { properties?: Record<string, unknown>; additionalProperties?: boolean }; annotations?: Record<string, unknown> };
@@ -254,6 +254,23 @@ describe('MCP_TOOLSETS=reporting → placeholders that load themselves', () => {
     const { list } = await boot('reporting');
     const partial = JSON.stringify(await list()).length;
     assert.ok(partial < full * 0.5, `expected < 50% of ${full} chars, got ${partial}`);
+  });
+
+  it('the README\'s tool-list sizes match what the server lists (within 5%) and name today\'s tool count', async () => {
+    const readme = readFileSync(join(process.cwd(), 'README.md'), 'utf8');
+    const row = (label: RegExp) => {
+      const line = readme.split('\n').find((l) => label.test(l));
+      assert.ok(line, `README row ${label}`);
+      return Number(/about ([\d,]+) characters/.exec(line)![1].replace(/,/g, ''));
+    };
+    const full = await (await boot(undefined)).list();
+    const core = await (await boot('core')).list();
+    for (const [label, said, list] of [['unset', row(/^\| \*\(unset/), full], ['core', row(/^\| `core` \|/), core]] as const) {
+      const measured = JSON.stringify(list).length;
+      assert.ok(Math.abs(measured - said) / measured < 0.05, `README says about ${said} characters for ${label}; the list is ${measured}. Re-measure the Toolsets table.`);
+    }
+    // The harness registers most modules, not all; the count comes from the server's own list.
+    assert.match(readme, new RegExp(`Measured with all ${REGISTERED_TOOLS.filter((n) => !INTERNAL_TOOLS.includes(n)).length} tools\\.`), 'the Toolsets section names the tool count it was measured with');
   });
 
   it('calling a placeholder runs nothing, returns the FULL guidance, loads the toolset and notifies the client', async () => {
@@ -457,7 +474,7 @@ describe('report tools: create_report and render_report in the core, the per-rec
     // Each answer below comes from the tool itself, before any network call: validation let the arguments through.
     assert.match(await call({ recipe: 'license-usage', days: '60', title: '123' }), /takes up to 31 days/, 'a number as text; a text parameter stays text');
     assert.match(await call({ recipe: 'test-breakdown', allDates: 'TRUE' }), /test-breakdown needs groupBy/, 'a boolean as text');
-    assert.match(await call({ recipe: 'license-usage', where: '{"platform":"iOS"}' }), /where is for test-breakdown, test-trend, test-reliability, release-readiness; license-usage does not take it/, 'an object as JSON text');
+    assert.match(await call({ recipe: 'license-usage', where: '{"platform":"iOS"}' }), /where is for test-breakdown, test-trend, test-reliability, release-readiness, language-coverage; license-usage does not take it/, 'an object as JSON text');
     assert.match(await call({ recipe: 'license-usage', days: 60, groupBy: '["platform"]' }), /takes up to 31 days/, 'a list as JSON text');
     assert.match(await call({ recipe: 'license-usage', days: 'sixty' }), /expected number, received string/);
     assert.match(await call({ recipe: 'license-usage', days: '6 0' }), /expected number, received string/);
@@ -486,7 +503,7 @@ describe('report tools: create_report and render_report in the core, the per-rec
       const assigned = Object.values(TOOL_TOOLSETS).filter((ts) => ts === s.toolset).length;
       assert.equal(s.tools, own + assigned, s.toolset);
     }
-    assert.equal(sets.find((s) => s.toolset === 'reporting')!.tools - captured.filter((t) => TOOLSETS.reporting.modules.includes(t.module)).length, 7);
+    assert.equal(sets.find((s) => s.toolset === 'reporting')!.tools - captured.filter((t) => TOOLSETS.reporting.modules.includes(t.module)).length, 8);
     const core = captured.filter((t) => toolsetOfTool(t) == null).map((t) => t.name);
     assert.ok(core.includes('create_report') && core.includes('render_report') && !core.some((n) => TOOL_TOOLSETS[n]));
     assert.equal(sets.reduce((n, s) => n + s.tools, 0) + core.length, captured.length);

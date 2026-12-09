@@ -50,6 +50,9 @@ export function causeText(cause: string | null | undefined): string {
  * The cause as a group key: its informative part with run-specific values replaced, so two causes that differ only in
  * a session id, a UUID, a timestamp or a long number count as one.
  */
+/** An iPhone UDID in its dashed form: 8 hex digits, a dash, 16 hex digits. */
+const IOS_UDID_RE = /\b[0-9a-f]{8}-[0-9a-f]{16}\b/gi;
+
 export function causeGroupKey(cause: string | null | undefined): string {
   const t = causeText(cause);
   if (!t) return '(no cause recorded)';
@@ -58,8 +61,12 @@ export function causeGroupKey(cause: string | null | undefined): string {
     // tail, and the build of the browser that reported it.
     .replace(/^no such element\s*-\s*/i, '')
     .replace(/\s*\((Session|Driver) info:[^)]*\)?.*$/i, '')
-    // A port after a host or address (a connection refused to 172.18.2.36:<port>), and dotted build numbers (158.0.8127.42).
-    .replace(/\b((?:\d{1,3}\.){3}\d{1,3}|localhost|[\w-]+(?:\.[\w-]+)+):\d{2,5}\b/g, '$1:…')
+    // An iPhone UDID in its dashed form (00008101-001A2C3E0E21001E): one device, whichever way a text prints it.
+    .replace(IOS_UDID_RE, '<device>')
+    // An IP address, with its port: the same timeout to 172.18.2.36:4723 and to 172.18.2.41:4724 is one cause.
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{2,5})?\b/g, '<host>')
+    // A port after a host name (a connection refused to localhost:<port>), and dotted build numbers (158.0.8127.42).
+    .replace(/\b(localhost|[\w-]+(?:\.[\w-]+)+):\d{2,5}\b/g, '$1:…')
     // The device's SDK level in an install refusal: the same build refused on Android 12, 13 and 14 is one cause.
     .replace(/(current version is #)\d+/gi, '$1…')
     .replace(/\b\d+(?:\.\d+){2,}\b/g, (v) => (v.split('.').some((p) => Number(p) > 255) || v.split('.').length >= 5 ? '…' : v))
@@ -81,6 +88,8 @@ export function maskCauseIds(text: string): string {
   return text
     .replace(/CLOUD-SID:[\w:.-]+/gi, '<session>')
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<id>')
+    // Whole, before the serial rule below would mask only its second half and leave "00008101-" in the quote.
+    .replace(IOS_UDID_RE, '<device>')
     .replace(/\b((?:device(?:Id|UDID|_?serial(?:Number)?)?|udid|serial(?:Number)?)\s*=\s*)(?!<)[\w.:-]+/gi, '$1<device>')
     // A serial written on its own: 8 or more capitals AND digits (LAB01SER9X); words and plain numbers stay.
     .replace(/\b(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{8,}\b/g, '<device>');

@@ -13,7 +13,7 @@
 import { describe, it, beforeAll, afterAll, afterEach } from 'vitest';
 import assert from 'node:assert/strict';
 import AdmZip from 'adm-zip';
-import { registerReportingTools, mergeReportLists, webUserTwin } from '../src/tools/reporting-tools.js';
+import { registerReportingTools, mergeReportLists, webUserTwin, defaultGroupOrder } from '../src/tools/reporting-tools.js';
 import type { TestReport } from '../src/types/digital-ai.js';
 import { clearReporterProjectNameCacheForTests } from '../src/api/reporter-projects.js';
 import { formatGroupedTestReports } from '../src/utils/response-formatter.js';
@@ -434,13 +434,24 @@ describe('get_cross_platform_divergence', () => {
 });
 
 describe('get_grouped_test_reports sortBy and blank values', () => {
-  it('sortBy count puts the most runs first; value sorts A to Z with no value last; default keeps the platform order', async () => {
+  it('sortBy count puts the most runs first (the default); value sorts A to Z with no value last; platform keeps the platform order', async () => {
     const byCount = (await tools.callJson('get_grouped_test_reports', { groupBy: ['browserName'], sortBy: 'count' })).data as Array<Record<string, unknown>>;
     assert.deepEqual(byCount.map((x) => x.browserName), ['Safari', 'chrome', null, 'Edge']);
     const byValue = (await tools.callJson('get_grouped_test_reports', { groupBy: ['browserName'], sortBy: 'value' })).data as Array<Record<string, unknown>>;
     assert.deepEqual(byValue.map((x) => x.browserName), ['chrome', 'Edge', 'Safari', null]);
-    const asIs = (await tools.callJson('get_grouped_test_reports', { groupBy: ['browserName'] })).data as Array<Record<string, unknown>>;
+    // R-2026-12-03-P5: the platform's order is neither by count nor by value, and its first rows were read as "the most".
+    const byDefault = (await tools.callJson('get_grouped_test_reports', { groupBy: ['browserName'] })).data as Array<Record<string, unknown>>;
+    assert.deepEqual(byDefault.map((x) => x.browserName), ['Safari', 'chrome', null, 'Edge']);
+    const asIs = (await tools.callJson('get_grouped_test_reports', { groupBy: ['browserName'], sortBy: 'platform' })).data as Array<Record<string, unknown>>;
     assert.deepEqual(asIs.map((x) => x.browserName), ['chrome', null, 'Safari', 'Edge']);
+  });
+
+  it('a grouping by day or version only is sorted by value by default', () => {
+    assert.equal(defaultGroupOrder(['date']), 'value');
+    assert.equal(defaultGroupOrder(['device.version', 'browserVersion']), 'value');
+    assert.equal(defaultGroupOrder(['date', 'device.os']), 'count');
+    assert.equal(defaultGroupOrder(['project', 'date']), 'count');
+    assert.equal(defaultGroupOrder([]), 'count');
   });
 
   it('says that empty and missing values became one null row', async () => {
@@ -1046,11 +1057,11 @@ describe('letter case is ignored in filters and groups unless exactCase', () => 
   it('group values that differ only in case are one row, in the spelling most runs have, and the answer names them', async () => {
     const j = await t.callJson('get_grouped_test_reports', { groupBy: ['browserName'], pivotBy: ['status'] });
     assert.deepEqual((j.data as Array<Record<string, unknown>>).map((r) => [r.browserName, r._count_, r.passedCount ?? 0, r.failedCount ?? 0]),
-      [['chrome', 21, 20, 1], ['Chrome Beta', 5, 5, 0], ['firefox', 3, 0, 3], [null, 70, 60, 10]]);
+      [[null, 70, 60, 10], ['chrome', 21, 20, 1], ['Chrome Beta', 5, 5, 0], ['firefox', 3, 0, 3]]);
     assert.equal(j.count, 4);
     assert.deepEqual(j.spellingsMerged, { browserName: [['Chrome', 'chrome']] });
     const os = await t.callJson('get_grouped_test_reports', { groupBy: ['device.os'] });
-    assert.deepEqual((os.data as Array<Record<string, unknown>>).map((r) => [r['device.os'], r._count_]), [[null, 29], ['Android', 50], ['iOS', 20]], 'the platform is Android / iOS whichever spelling has more runs');
+    assert.deepEqual((os.data as Array<Record<string, unknown>>).map((r) => [r['device.os'], r._count_]), [['Android', 50], [null, 29], ['iOS', 20]], 'the platform is Android / iOS whichever spelling has more runs');
   });
 
   it('exactCase: the filter is sent as written and every stored spelling keeps its own row', async () => {
@@ -1059,7 +1070,7 @@ describe('letter case is ignored in filters and groups unless exactCase', () => 
     assert.deepEqual([sent().groupBy, sent().filter], [['test.framework'], [{ property: 'browserName', operator: '=', value: 'Chrome' }]]);
     assert.deepEqual([j.filterMatched, j.caseNote], [undefined, undefined]);
     const groups = await t.callJson('get_grouped_test_reports', { groupBy: ['device.os'], exactCase: true });
-    assert.deepEqual((groups.data as Array<Record<string, unknown>>).map((r) => [r['device.os'], r._count_]), [[null, 29], ['ANDROID', 40], ['Android', 10], ['iOS', 20]]);
+    assert.deepEqual((groups.data as Array<Record<string, unknown>>).map((r) => [r['device.os'], r._count_]), [['ANDROID', 40], [null, 29], ['iOS', 20], ['Android', 10]]);
     assert.equal(groups.spellingsMerged, undefined);
   });
 
@@ -1118,13 +1129,15 @@ describe('get_grouped_test_reports returns the largest groups when there are too
     assert.match(human.text, /700 groups: the 500 with the most runs are returned/);
   });
 
-  it('maxGroups sets the number; an answer that fits is returned whole, in the platform\'s order', async () => {
+  it('maxGroups sets the number; an answer that fits is returned whole, most runs first (sortBy platform: as listed)', async () => {
     const few = await t.callJson('get_grouped_test_reports', { groupBy: ['name'], maxGroups: 3, returnTotalCount: true });
     assert.deepEqual((few.data as Array<{ _count_: number }>).map((r) => r._count_), [700, 699, 698]);
     assert.equal(few.totalRecords, ALL);
     const whole = await t.callJson('get_grouped_test_reports', { groupBy: ['name'], maxGroups: 5000 });
     assert.equal((whole.data as unknown[]).length, 700);
-    assert.equal((whole.data as Array<{ _count_: number }>)[0]._count_, 1, 'not re-sorted');
+    assert.equal((whole.data as Array<{ _count_: number }>)[0]._count_, 700, 'most runs first');
+    const listed = await t.callJson('get_grouped_test_reports', { groupBy: ['name'], maxGroups: 5000, sortBy: 'platform' });
+    assert.equal((listed.data as Array<{ _count_: number }>)[0]._count_, 1, 'not re-sorted');
     assert.deepEqual([whole.groupsReturned, whole.groupsCut], [undefined, undefined]);
     const status = await t.callJson('get_grouped_test_reports', { groupBy: ['status'] });
     assert.deepEqual([(status.data as unknown[]).length, status.groupsCut], [2, undefined]);

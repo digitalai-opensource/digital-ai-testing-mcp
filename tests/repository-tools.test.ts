@@ -6,7 +6,7 @@
 import { describe, it, beforeAll, afterAll } from 'vitest';
 import assert from 'node:assert/strict';
 import { registerRepositoryTools } from '../src/tools/repository-tools.js';
-import { invalidateRepositoryCache } from '../src/api/repository.js';
+import { invalidateRepositoryCache, filterRepositoryFiles } from '../src/api/repository.js';
 import { startStubApi, connectTools, accountInfo, type StubApi, type ToolClient } from './helpers/offline.js';
 
 const file = (id: number, uniqueName: string, projectName: string) => ({
@@ -49,6 +49,19 @@ describe('list_repository_files filters client-side', () => {
     const { res, text } = await tools.call('list_repository_files', { projectId: '999' });
     assert.equal(res.isError, true);
     assert.match(text, /not visible to this credential/);
+  });
+
+  it('nameContains and extension narrow the list (finding a camera image took two full listings)', async () => {
+    assert.deepEqual(ids(await tools.callJson('list_repository_files', { nameContains: 'ELL' })), [1, 2]);
+    assert.deepEqual(ids(await tools.callJson('list_repository_files', { nameContains: 'ell', projectName: 'POC' })), [2]);
+    assert.deepEqual(ids(await tools.callJson('list_repository_files', { extension: '.MP3' })), [1, 2, 3]);
+    assert.deepEqual(ids(await tools.callJson('list_repository_files', { extension: ['jpg', 'png'] })), []);
+    // No extension on the record: the end of the unique name decides.
+    const bare = { ...file(9, 'cheque-front.PNG', 'POC'), extension: '' };
+    assert.deepEqual(
+      filterRepositoryFiles([bare, file(10, 'song', 'POC')], { extensions: ['jpg', 'png'] }).map((f) => f.id),
+      [9],
+    );
   });
 
   it('sends no filter parameters the platform would ignore', async () => {

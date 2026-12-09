@@ -952,8 +952,8 @@ export function registerInspectionTools(server: McpServer): void {
   server.tool(
     'get_element_tree',
     'Get the UI element hierarchy from the current screen. ' +
-    'Returns a formatted table of all elements that have locator attributes (resource-id, ' +
-    'content-desc, or visible text), plus the raw XML source for detailed inspection. ' +
+    'Returns a table of the elements that have locator attributes (resource-id, ' +
+    'content-desc or visible text). Pass includeRawXml: true for the page source as well (cut at 8,000 characters). ' +
     'Use this to discover element IDs for use with find_elements, tap_element, and type_into_element.',
     {
       handle: z
@@ -2345,7 +2345,7 @@ export function registerInspectionTools(server: McpServer): void {
     'otherwise the platform answers "application is not instrumented". Call it BEFORE tapping the capture button.',
     {
       handle: z.string().describe('Session handle from start_inspection_session.'),
-      source: z.string().describe('"cloud:<uniqueName>.png" or an http(s) URL to a .jpg/.jpeg/.png.'),
+      source: z.string().describe('"cloud:<uniqueName>.png" or an http(s) URL to a .jpg/.jpeg/.png. Find repository images with list_repository_files extension: ["jpg","jpeg","png"] (nameContains narrows by name).'),
     },
     async (args) => {
       const mobileErr = requireMobileSession(args.handle, 'inject_camera_image');

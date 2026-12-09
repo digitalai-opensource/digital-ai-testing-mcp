@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, assert } from 'vitest';
 
 // The crawler against a scripted phone: no network, no device.
 // script: an optional scripted app (a tap changes what the next read shows); without it the phone shows one screen.
-const phone: { reads: number; failAfter: number; ios: boolean; iosApps?: Record<string, string>; script?: { source: () => string; tap: (locator: string) => void; back: () => void; swipe?: (fromY: number, toY: number) => void; find?: (locator: string) => boolean; pkg?: () => string }; lastFind?: string } = { reads: 0, failAfter: Infinity, ios: false };
+const phone: { reads: number; failAfter: number; failMessage?: string; ios: boolean; iosApps?: Record<string, string>; script?: { source: () => string; tap: (locator: string) => void; back: () => void; swipe?: (fromY: number, toY: number) => void; find?: (locator: string) => boolean; pkg?: () => string }; lastFind?: string } = { reads: 0, failAfter: Infinity, ios: false };
 const home = `<hierarchy><android.widget.FrameLayout class="android.widget.FrameLayout" package="com.example.app" bounds="[0,0][1080,2340]" clickable="false" enabled="true">
 <android.widget.TextView class="android.widget.TextView" package="com.example.app" text="Home" bounds="[40,100][600,180]" clickable="false" enabled="true"/>
 <android.widget.Button class="android.widget.Button" package="com.example.app" text="Accounts" resource-id="com.example.app:id/accounts" bounds="[40,400][1040,520]" clickable="true" enabled="true"/>
@@ -19,7 +19,7 @@ vi.mock('../src/api/webdriver.js', () => ({
   quitInspectionSession: vi.fn(async () => undefined),
   getPageSource: vi.fn(async () => {
     phone.reads++;
-    if (phone.reads > phone.failAfter) throw new Error('socket hang up');
+    if (phone.reads > phone.failAfter) throw new Error(phone.failMessage ?? 'socket hang up');
     if (phone.script) return phone.script.source();
     return phone.ios ? iosHome : home;
   }),
@@ -48,7 +48,7 @@ vi.mock('../src/api/webdriver.js', () => ({
 const { exploreApp } = await import('../src/api/app-crawl.js');
 
 describe('a phone that stops answering mid-run', () => {
-  beforeEach(() => { phone.reads = 0; phone.failAfter = Infinity; phone.ios = false; });
+  beforeEach(() => { phone.reads = 0; phone.failAfter = Infinity; phone.failMessage = undefined; phone.ios = false; });
 
   it('keeps what was mapped, says why it stopped, and leaves the rest to a resume on another phone', async () => {
     const m = await exploreApp({ platform: 'android', appId: 'com.example.app', installed: true }, { maxScreens: 10, maxMinutes: 5, maxDepth: 4, allowWritePaths: true }, () => undefined, new AbortController().signal);
@@ -61,6 +61,23 @@ describe('a phone that stops answering mid-run', () => {
     expect(m.notes.some((n) => TROUBLED_PHONE_NOTE.test(n)), 'a resume of this map asks for another phone').toBe(true);
     expect(TROUBLED_PHONE_NOTE.test('The run ended early on Pixel: timeout. The phone stopped answering; a resume uses another phone.'), 'maps saved with the earlier wording still count').toBe(true);
   }, 60_000);
+
+  it('an app that stops running mid-run: the map is kept and a resume asks for another phone; the message is cut at a word', async () => {
+    phone.failMessage = `The application under test with bundle id 'com.example.app' is not running, possibly crashed ${'and the driver says more about it '.repeat(12)}`;
+    const m = await exploreApp({ platform: 'android', appId: 'com.example.app', installed: true }, { maxScreens: 10, maxMinutes: 5, maxDepth: 4, allowWritePaths: true }, () => undefined, new AbortController().signal);
+    expect(m.stoppedBecause).toMatch(/the app stopped running \(it may have crashed\) on Test Phone after 1 screen/);
+    expect(m.stoppedBecause).toMatch(/resumeFrom continues on another phone/);
+    const { TROUBLED_PHONE_NOTE } = await import('../src/api/app-crawl.js');
+    const note = m.notes.find((n) => /the app stopped running/.test(n)) ?? '';
+    expect(TROUBLED_PHONE_NOTE.test(note), 'a resume of this map asks for another phone').toBe(true);
+    expect(note).toMatch(/Driver message: .* [A-Za-z]+…$/);
+  }, 60_000);
+
+  it('clipAtWord never cuts inside a word', async () => {
+    const { clipAtWord } = await import('../src/api/app-crawl.js');
+    expect(clipAtWord('short', 20)).toBe('short');
+    expect(clipAtWord('the phone stopped answering the request', 20)).toBe('the phone stopped…');
+  });
 
   it('a phone that never answers at all is still an error (nothing to keep)', async () => {
     phone.failAfter = 0;
@@ -188,6 +205,13 @@ describe('a form is never committed, and a resume never replays a commit', async
     assert.ok(!candidateTaps(guide, true).taps.some((t) => /Create$/.test(t.element.text ?? t.element.description ?? '')));
     assert.equal(classifyTap({ type: 'XCUIElementTypeButton', text: 'Create Guide', id: null, clickable: true, enabled: true } as never, false).kind, 'action');
     assert.notEqual(classifyTap({ type: 'XCUIElementTypeButton', text: 'New Guide', id: null, clickable: true, enabled: true } as never, false).kind, 'action');
+  });
+
+  it('a checkable control that is not a switch or check box is not called one (it was "a switch or check box" for "Start")', () => {
+    const chip = classifyTap({ type: 'android.widget.Button', text: 'Start', id: null, clickable: true, enabled: true, checkable: true } as never, true);
+    assert.deepEqual([chip.kind, /switch or check box/.test(chip.reason), /turns on or off/.test(chip.reason)], ['action', false, true]);
+    const sw = classifyTap({ type: 'android.widget.Switch', text: 'Wi-Fi', id: null, clickable: true, enabled: true, checkable: true } as never, true);
+    assert.equal(sw.reason, 'a switch or check box changes a setting');
   });
 
   it('a row whose centre lies on a write tile is not tapped; one whose centre is a gap is (favourites row)', () => {

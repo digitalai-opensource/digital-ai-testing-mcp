@@ -117,6 +117,7 @@ export async function deviceRows(): Promise<PoolDevice[]> {
     statusAgeMin: Number.isFinite(Number(d.statusAgeInMinutes)) ? Number(d.statusAgeInMinutes) : null,
     region: d.region,
     agent: d.agentName,
+    ...(d.defaultDeviceLanguage ? { language: String(d.defaultDeviceLanguage) } : {}),
   }));
 }
 
@@ -341,7 +342,8 @@ export async function firstTestIdsSince(times: number[], projectName?: string, c
  */
 export async function breakdownCounts(keys: string[], minTestId: number | null, projectName?: string, /** Exclusive upper bound: the period before a window. */ belowTestId?: number,
   /** Only runs whose column equals the value. Equality filters combine with the id bound. */ where?: Record<string, string>,
-  /** Match `where` by the exact spelling the platform stores. */ exactCase = false): Promise<BreakdownRow[]> {
+  /** Match `where` by the exact spelling the platform stores. */ exactCase = false,
+  /** Keys of `where` matched with the case ignored even under exactCase: a value the report itself read back folded. */ looseKeys: string[] = []): Promise<BreakdownRow[]> {
   const groupBy = keys.includes('user') && !keys.includes('digitalai:user') ? [...keys, 'digitalai:user'] : keys;
   const count = async (scope?: Record<string, string>): Promise<Array<Record<string, unknown>>> => {
     // Both bounds are NUMBERS; a range (>= and <) adds up exactly.
@@ -351,7 +353,8 @@ export async function breakdownCounts(keys: string[], minTestId: number | null, 
       ...Object.entries(scope ?? {}).map(([property, value]) => ({ property, operator: '=', value })),
     ];
     // Sent as "contains" with the key grouped as well; only the groups whose value equals the wanted one are kept (report-case.ts).
-    const plan = exactCase ? null : loosePlan(groupBy, filter);
+    const plan = !exactCase ? loosePlan(groupBy, filter)
+      : looseKeys.length ? loosePlan(groupBy, filter, (p) => looseKeys.includes(p)) : null;
     const sent = plan?.filter ?? filter;
     const res = (await getGroupedTests({
       groupBy: plan?.groupBy ?? groupBy, pivotBy: ['status'],

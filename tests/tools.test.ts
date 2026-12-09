@@ -725,7 +725,8 @@ describe('get_remote_debug_command never puts the access key in its answer', () 
       const text = textOf(r);
       assert.ok(!r.isError, text);
       assert.ok(!text.includes(FAKE_PROJECT_KEY), 'the active key must never appear in the answer');
-      const { scriptContent } = JSON.parse(text) as { scriptContent: string };
+      const { scriptContent, downloadNote } = JSON.parse(text) as { scriptContent: string; downloadNote?: string };
+      assert.match(String(downloadNote), /signed in to Digital\.ai Testing: without a session it answers 401/, 'the download link needs a signed-in browser');
       assert.match(scriptContent, localPlatform === 'windows' ? /\$env:DIGITAL_AI_ACCESS_KEY/ : /\$\{DIGITAL_AI_ACCESS_KEY:-\}/);
       assert.match(scriptContent, /Set DIGITAL_AI_ACCESS_KEY first/);
       assert.match(scriptContent, /--serial-number TESTSERIAL01/);

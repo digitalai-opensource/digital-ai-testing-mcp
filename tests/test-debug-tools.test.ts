@@ -183,6 +183,18 @@ describe('debug_test_failure', () => {
     assert.match((j.notes as string[])[0], /newest failed run of "Login and logout" \(#130/);
   });
 
+  it('testName: part of one test name finds that test; part of several names asks which', async () => {
+    const j = await tools.callJson('debug_test_failure', { testName: 'LOGOUT' });
+    assert.equal((j.report as { testId: number }).testId, 130);
+    assert.match((j.notes as string[])[0], /the only test name that contains "LOGOUT"/);
+    const many = await tools.call('debug_test_failure', { testName: 'test' });
+    assert.equal(many.res.isError, true);
+    assert.match(many.text, /no run named exactly "test"/);
+    assert.match(many.text, /"Other test"/);
+    assert.match(many.text, /"Another test"/);
+    assert.match(many.text, /Ask the user which one/);
+  });
+
   it('a report of another project, an unknown report, and bad arguments are errors with what to do', async () => {
     const forbidden = await tools.call('debug_test_failure', { uuid: U_OTHER_PROJECT });
     assert.equal(forbidden.res.isError, true);

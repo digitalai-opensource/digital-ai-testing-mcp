@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { registerInspectionTools, looksLikeTablet, isPhoneForOrientation } from '../src/tools/inspection-tools.js';
 import { setAccessLevelOverrideForTests } from '../src/utils/access-level.js';
-import { clearIosMinForTests, isSameActivity, sessionCreateTimeoutMs, deviceQueryLengthError, DEVICE_QUERY_MAX_LENGTH, newSessionWaitSeconds, idleTimeoutSeconds, DEFAULT_IDLE_TIMEOUT_SECONDS } from '../src/api/webdriver.js';
+import { clearIosMinForTests, isSameActivity, sessionCreateTimeoutMs, deviceQueryLengthError, DEVICE_QUERY_MAX_LENGTH, newSessionWaitSeconds, idleTimeoutSeconds, DEFAULT_IDLE_TIMEOUT_SECONDS, platformCountsNote } from '../src/api/webdriver.js';
 import { startStubApi, connectTools, accountInfo, reply, type StubApi, type ToolClient } from './helpers/offline.js';
 
 let foreground = '.makePaymentView';
@@ -345,6 +345,13 @@ describe('session start limits', () => {
     }
   });
 
+  it('the bracketed platform counts after "No available device" are said not to be the matching devices', () => {
+    const note = platformCountsNote('No available device matching the query: @os=\'ios\' [Available: 5, In Use: 4]');
+    assert.match(note, /NOT the devices that match this query/);
+    assert.match(note, /find_available_device with the same filters/);
+    assert.equal(platformCountsNote('No available device matching the query: @os=\'ios\''), '');
+  });
+
   it("an emulator start the platform refuses points at the template catalog, never at real-device advice", async () => {
     setAccessLevelOverrideForTests('cloud-admin');
     const emulator = (marker: string) => `@os='android' and @emulator='true' and @model='pixel_4' and @name='${marker}'`;
@@ -468,6 +475,6 @@ describe('start_inspection_session: which build is installed, and the Android it
     assert.doesNotMatch(r.text, /retry shortly|Diagnostics|busy/);
     const j = await start({ platform: 'ios', testName: 'old iPhone' });
     assert.match(String(lastCaps['digitalai:deviceQuery']), /@os='iOS' and @category='PHONE' and @version>='17\.0'/);
-    assert.match(JSON.stringify(j.startNotes), /earlier start in this server run was refused on an older iPhone/);
+    assert.match(JSON.stringify(j.startNotes), /a start on \d{4}-\d{2}-\d{2} was refused on an older iPhone/);
   });
 });

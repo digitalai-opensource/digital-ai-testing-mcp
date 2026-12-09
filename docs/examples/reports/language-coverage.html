@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Language Coverage | Digital.ai Testing</title>
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>:root{--green:#649A3D;--green-dark:#4d7a2d;--teal:#356B63;--lime:#B9DD47;--gray-600:#232E40;--teal-dark:#274F4A;--light-green:#E1F2DA;--bright-blue:#279FEA;--dark-blue:#205AB7;--gray-100:#F2F2F4;--gray-200:#C1C5CD;--gray-300:#A4ADB6;--gray-400:#677485;--gray-500:#445267;--text:#2a2a2a;--text-body:#555555;--bg:#FFFFFF;--status-pass:#649A3D;--status-fail:#E8291A;--status-warn:#F7B731;--status-info:#279FEA;--status-skip:#A4ADB6;--border:#d8e4d0;--border-light:#eef4eb;--radius:12px;--radius-sm:6px}
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Montserrat','Gotham',Arial,sans-serif;font-size:15px;line-height:1.6;color:var(--text-body);background:var(--bg);-webkit-font-smoothing:antialiased}
+.container{max-width:1200px;margin:0 auto;padding:0 32px}
+.mono,code{font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace;font-size:13px}
+.num{font-variant-numeric:tabular-nums}
+.eyebrow{display:block;font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--green-dark)}
+.report-header{background:var(--gray-600);background-image:radial-gradient(ellipse at 15% 50%,rgba(100,154,61,.18) 0%,transparent 60%),radial-gradient(ellipse at 85% 50%,rgba(53,107,99,.14) 0%,transparent 60%);color:#fff;padding:36px 0 32px}
+.report-header .container{display:flex;flex-wrap:wrap;gap:16px 32px;align-items:flex-end;justify-content:space-between}
+.report-header .eyebrow{color:var(--lime)}
+.report-header h1{color:#fff;font-size:32px;font-weight:700;line-height:1.2;letter-spacing:-.5px;margin:6px 0 8px}
+.report-header .sub{color:rgba(255,255,255,.85);font-size:15px}
+.report-header .meta{color:rgba(255,255,255,.72);font-size:14px;margin-top:6px}
+.report-header .meta strong{color:#fff;font-weight:600}
+.headline{text-align:right}
+.headline .value{font-size:36px;font-weight:700;line-height:1.1;color:#fff}
+.headline .label{font-size:13px;color:rgba(255,255,255,.72)}
+h2{font-size:24px;font-weight:700;color:var(--text);line-height:1.3;margin:40px 0 16px}
+h3{font-size:18px;font-weight:600;color:var(--text);line-height:1.4;margin:0 0 12px}
+section{margin-bottom:8px}
+.grid{display:grid;gap:16px}
+.card{background:#fff;border:1px solid var(--border);border-radius:var(--radius);padding:20px 22px;min-width:0}
+.kpi-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px}
+.kpi{background:#fff;border:1px solid var(--border);border-top:4px solid var(--green);border-radius:var(--radius);padding:20px 22px}
+.kpi .value,.stat .value{font-size:36px;font-weight:700;color:var(--text);font-variant-numeric:tabular-nums;line-height:1.1}
+.kpi .label,.stat .label{font-size:13px;font-weight:500;color:var(--gray-400);margin-top:6px}
+.kpi.accent-teal{border-top-color:var(--teal)}
+.stack{display:flex;height:34px;border-radius:var(--radius-sm);overflow:hidden;margin:14px 0 10px;background:var(--gray-100)}
+.stack div{display:flex;align-items:center;padding-left:10px;color:#fff;font-weight:600;font-size:13px;white-space:nowrap}
+.key{display:flex;gap:6px 18px;flex-wrap:wrap;font-size:13px;color:var(--gray-400);margin-top:8px}
+.key i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px}
+.pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;line-height:1;padding:5px 10px;border-radius:100px;color:var(--text);background:var(--gray-100);white-space:nowrap}
+.pill::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--status-skip)}
+.pill.pass{background:rgba(100,154,61,.14)}
+.pill.pass::before{background:var(--status-pass)}
+.pill.fail{background:rgba(232,41,26,.10)}
+.pill.fail::before{background:var(--status-fail)}
+.pill.warn{background:rgba(247,183,49,.18)}
+.pill.warn::before{background:var(--status-warn)}
+.pill.info{background:rgba(39,159,234,.12)}
+.pill.info::before{background:var(--status-info)}
+table{width:100%;border-collapse:collapse;font-size:14px}
+thead th{background:var(--gray-100);color:var(--gray-500);font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;text-align:left;padding:10px 14px;border-bottom:2px solid var(--gray-200);position:sticky;top:0}
+tbody td,tbody th{padding:10px 14px;border-bottom:1px solid var(--border-light);vertical-align:top;text-align:left}
+tbody th{color:var(--text);font-weight:600}
+tbody tr:nth-child(even){background:#FAFCF9}
+tbody tr:hover{background:var(--light-green)}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+.table-wrap{overflow-x:auto;border:1px solid var(--border);border-radius:var(--radius)}
+table.heat td.hm{text-align:center;font-variant-numeric:tabular-nums;font-size:13px}
+table.heat tbody tr:nth-child(even),table.heat tbody tr:hover{background:none}
+.callout{border-left:4px solid var(--green);background:var(--light-green);padding:16px 20px;border-radius:0 var(--radius-sm) var(--radius-sm) 0;color:var(--text)}
+.callout strong:first-child{display:block;margin-bottom:4px}
+.callout.means{margin-top:16px}
+.callout.note{border-left-color:var(--teal);background:var(--gray-100)}
+.source{font-size:12px;color:var(--gray-400);margin-top:40px;max-width:90ch}
+.report-footer{background:var(--gray-600);color:rgba(250,250,250,.6);font-size:13px;padding:28px 0;margin-top:48px}
+@media (max-width:720px){.container{padding:0 16px}.headline{text-align:left}}
+@media print{@page{size:Letter;margin:.5in}body{font-size:11pt}.report-header,.report-footer,.kpi,.pill,thead th,.callout,.stack,.seg,.track,.hm{-webkit-print-color-adjust:exact;print-color-adjust:exact}.kpi,.card,table,.callout,.findings li{break-inside:avoid}thead{display:table-header-group}tbody tr:hover{background:none}[role=tabpanel]{display:block!important}}</style>
+</head>
+<body>
+<header class="report-header"><div class="container"><div><span class="eyebrow">Digital.ai Testing</span><h1>Language Coverage</h1><p class="sub">Testing in each language against English (en), last 30 days</p><p class="meta"><strong>Project:</strong> Mobile Banking · <strong>Range:</strong> Oct. 22, 2026 to Nov. 20, 2026 · <strong>Baseline:</strong> English (en) · Generated Nov. 20, 2026, 12:00 PM UTC</p></div><div class="headline"><div class="value">1 of 3</div><div class="label">Languages at parity (80%)</div></div></div></header>
+<main class="container"><section><h2>At a Glance</h2><div class="grid"><div class="kpi-row"><div class="kpi"><div class="value">6,168</div><div class="label">Runs, last 30 days</div></div><div class="kpi accent-teal"><div class="value">283</div><div class="label">With a recorded language</div></div><div class="kpi"><div class="value">4</div><div class="label">Languages recorded</div></div><div class="kpi"><div class="value">1 of 3</div><div class="label">At parity with English (en)</div></div><div class="kpi"><div class="value">3,764</div><div class="label">Labelled by device default only</div></div></div></div></section><section><h2>Parity with the Baseline</h2><div class="grid"><div class="table-wrap"><table class="heat"><thead><tr><th></th><th class="num">Function tests</th><th class="num">Accessibility scans</th><th class="num">Performance transactions</th></tr></thead><tbody><tr><th scope="row">German (de)</th><td class="hm" style="background:rgb(39,79,74);color:#fff" title="German (de) · Function tests: 100%">100%</td><td class="hm" style="background:rgb(39,79,74);color:#fff" title="German (de) · Accessibility scans: 100%">100%</td><td class="hm" style="background:rgb(39,79,74);color:#fff" title="German (de) · Performance transactions: 100%">100%</td></tr><tr><th scope="row">French (fr)</th><td class="hm" style="background:rgb(83,133,65);color:#fff" title="French (fr) · Function tests: 64%">64%</td><td class="hm" style="background:rgb(125,172,92);color:#fff" title="French (fr) · Accessibility scans: 40%">40%</td><td class="hm" style="background:rgb(80,129,65);color:#fff" title="French (fr) · Performance transactions: 67%">67%</td></tr><tr><th scope="row">Japanese (ja)</th><td class="hm" style="background:rgb(118,166,83);color:#fff" title="Japanese (ja) · Function tests: 43%">43%</td><td class="hm" style="background:rgb(225,242,218);color:var(--text)" title="Japanese (ja) · Accessibility scans: 0%">0%</td><td class="hm" style="background:rgb(225,242,218);color:var(--text)" title="Japanese (ja) · Performance transactions: 0%">0%</td></tr></tbody></table></div></div><div class="callout means"><strong>What it means</strong>Each cell is the share of the tests run in English (en) that also ran in that language: function tests by test name, accessibility by the tests that ran a scan, performance by transaction name. A language is at parity when every cell with a baseline reaches 80%; an empty cell means the baseline has none of that kind. Japanese (ja) has a kind of testing that never ran at all: start there.</div></section><section><h2>Languages</h2><div class="grid"><div class="table-wrap"><table><thead><tr><th>Language</th><th>Stored as</th><th>Set at</th><th class="num">Runs</th><th>Pass rate</th><th class="num">Tests</th><th class="num">Tests with a scan</th><th class="num">Performance transactions</th><th>Standing</th></tr></thead><tbody><tr><td>English (en)</td><td class="mono" title="en, en-US">en, en-US</td><td>Device (OS), App, Browser</td><td class="num">82</td><td>100.0%</td><td class="num">14</td><td class="num">5</td><td class="num">3</td><td><span class="pill info">Baseline</span></td></tr><tr><td>German (de)</td><td class="mono" title="de, de-DE">de, de-DE</td><td>Device (OS), App, Browser</td><td class="num">107</td><td>98.1%</td><td class="num">14</td><td class="num">5</td><td class="num">3</td><td><span class="pill pass">At parity</span></td></tr><tr><td>French (fr)</td><td class="mono" title="fr, fr_FR">fr, fr_FR</td><td>Device (OS), App</td><td class="num">58</td><td>100.0%</td><td class="num">9</td><td class="num">2</td><td class="num">2</td><td><span class="pill warn">Partial</span></td></tr><tr><td>Japanese (ja)</td><td class="mono" title="ja">ja</td><td>Device (OS), App</td><td class="num">36</td><td>80.6%</td><td class="num">6</td><td class="num">0</td><td class="num">0</td><td><span class="pill fail">Gap</span></td></tr></tbody></table></div></div><div class="callout means"><strong>What it means</strong>German (de), English (en), French (fr) are stored in more than one spelling (de / de-DE; en / en-US; fr / fr_FR); they are counted as one language. Japanese (ja) passes 80.6%, more than 10 points under English (en) (100.0%): look for untranslated or clipped text, or locale formats.</div></section><section><h2>OS and App Layer</h2><div class="grid"><div class="table-wrap"><table><thead><tr><th>Language</th><th class="num">Device (OS)</th><th class="num">App</th><th class="num">Browser</th></tr></thead><tbody><tr><td>German (de)</td><td class="num">52</td><td class="num">27</td><td class="num">28</td></tr><tr><td>English (en)</td><td class="num">40</td><td class="num">19</td><td class="num">23</td></tr><tr><td>French (fr)</td><td class="num">38</td><td class="num">20</td><td class="num">0</td></tr><tr><td>Japanese (ja)</td><td class="num">23</td><td class="num">13</td><td class="num">0</td></tr></tbody></table></div></div><div class="callout means"><strong>What it means</strong>The layer follows the platform: on Android the session's language changes the whole device, so the OS and every app run in it (and the device keeps it for the next session until a test sets it back); on iOS it changes only the app under test, for that session; a browser's language is the page's. Compare a language across the columns: testing at one layer only leaves the other untested.</div></section><section><h2>Runs With No Recorded Language</h2><div class="grid"><div class="card"><div class="stack"><div style="width:48.82%;background:var(--status-info)" title="English (en) (device default): 2,873 (48.8%)">48.8%</div><div style="width:15.14%;background:var(--status-info)" title="German (de) (device default): 891 (15.1%)">15.1%</div><div style="width:36.04%;background:var(--status-skip)" title="Not known: 2,121 (36.0%)">36.0%</div></div><div class="key"><span><i style="background:var(--status-info)"></i>English (en) (device default): 2,873 (48.8%)</span><span><i style="background:var(--status-info)"></i>German (de) (device default): 891 (15.1%)</span><span><i style="background:var(--status-skip)"></i>Not known: 2,121 (36.0%)</span></div></div><div class="table-wrap"><table><thead><tr><th>Device default</th><th>Platform</th><th class="num">Devices</th><th class="num">Runs</th><th>Pass rate</th></tr></thead><tbody><tr><td>English (en)</td><td>Android, iOS</td><td class="num">19</td><td class="num">2,873</td><td>81.8%</td></tr><tr><td>German (de)</td><td>Android, iOS</td><td class="num">6</td><td class="num">891</td><td>83.7%</td></tr></tbody></table></div><div class="callout note"><strong>Shown apart from the recorded languages</strong>A device default is the language the device is set to today, read from the device list; it is not a record of the language a run used, and an Android test that changes the language leaves the device changed for the next session. These runs are therefore not counted toward parity.</div></div><div class="callout means"><strong>What it means</strong>5,885 runs (95.4%) recorded no language. 3,764 ran on a device whose default is known. For 2,121 it is not known: 1,688 had no device (web or no session), 433 ran on devices with no default language set (4 devices in today's list have none).</div></section><p class="source">Source: Digital.ai Testing reporter, the platform's own counts for project Mobile Banking, Oct. 22, 2026 to Nov. 20, 2026 (nothing is sampled), by the language columns sessions record (language for mobile sessions, digitalai:language for desktop browser sessions), merged by language code; tests by name with run ids and dates removed; accessibility by the accessibility_report column; performance transactions joined to their run. Parity: every kind of testing the baseline has reaches 80% of its tests. Device defaults come from the device list of the report date and are shown apart.</p></main>
+<footer class="report-footer"><div class="container">© 2026 Digital.ai Software, Inc. · Generated from Digital.ai Testing via MCP · Nov. 20, 2026, 12:00 PM UTC</div></footer>
+</body>
+</html>

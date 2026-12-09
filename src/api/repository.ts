@@ -7,13 +7,27 @@ import type { ApiResponse, RepositoryFile, RepositoryFileFilters } from '../type
 
 /**
  * GET /api/v1/files does not filter by uniqueName / projectName / projectId, so every filter is applied here.
- * Both name matches are exact, case-insensitive.
+ * Both name matches are exact, case-insensitive. `nameContains` is a case-insensitive part of the unique name;
+ * `extensions` matches the record's extension (or, when it has none, the end of the unique name), with or without a dot.
  */
-export function filterRepositoryFiles(files: RepositoryFile[], filters: { projectName?: string; uniqueName?: string }): RepositoryFile[] {
+export function filterRepositoryFiles(
+  files: RepositoryFile[],
+  filters: { projectName?: string; uniqueName?: string; nameContains?: string; extensions?: string[] },
+): RepositoryFile[] {
   const eq = (a: string | null | undefined, b: string) => (a ?? '').toLowerCase() === b.toLowerCase();
+  const part = filters.nameContains?.trim().toLowerCase();
+  const exts = (filters.extensions ?? []).map((e) => e.trim().toLowerCase().replace(/^\./, '')).filter(Boolean);
+  const extOf = (f: RepositoryFile): string => {
+    const own = (f.extension ?? '').toLowerCase().replace(/^\./, '');
+    if (own) return own;
+    const m = /\.([a-z0-9]+)$/i.exec(f.uniqueName ?? '');
+    return m ? m[1].toLowerCase() : '';
+  };
   return files.filter((f) =>
     (!filters.uniqueName || eq(f.uniqueName, filters.uniqueName)) &&
-    (!filters.projectName || eq(f.projectName, filters.projectName))
+    (!filters.projectName || eq(f.projectName, filters.projectName)) &&
+    (!part || (f.uniqueName ?? '').toLowerCase().includes(part)) &&
+    (exts.length === 0 || exts.includes(extOf(f)))
   );
 }
 
@@ -63,7 +77,12 @@ export async function listFiles(filters?: RepositoryFileFilters, opts: { fresh?:
       if (!match) throw new Error(`project ${filters.projectId} is not visible to this credential — use projectName`);
       projectName = match.name;
     }
-    return filterRepositoryFiles(all, { projectName, uniqueName: filters?.uniqueName });
+    return filterRepositoryFiles(all, {
+      projectName,
+      uniqueName: filters?.uniqueName,
+      nameContains: filters?.nameContains,
+      extensions: filters?.extensions,
+    });
   } catch (e) {
     throw new Error(`listFiles failed: ${(e as Error).message}`);
   }

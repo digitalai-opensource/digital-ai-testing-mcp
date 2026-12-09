@@ -318,8 +318,18 @@ export const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((re
 
 /** Crawls the app read-only and returns its manifest. `progress` reports what is happening; `signal` cancels. */
 /** A run note that marks the phone as troubled, so a resume asks for another one. Maps saved before 3.0 say
- *  "phone stopped answering"; newer ones say "phone did not respond". */
-export const TROUBLED_PHONE_NOTE = /could not be reached again|did not come to the front|phone stopped answering|phone did not respond/;
+ *  "phone stopped answering"; newer ones say "phone did not respond". An app that stopped running counts too: on
+ *  iOS the app stopped twice on the same newest-iOS iPhone while other phones ran it, and the resume went back to it. */
+export const TROUBLED_PHONE_NOTE = /could not be reached again|did not come to the front|phone stopped answering|phone did not respond|the app stopped running/;
+
+/** Cuts a message at a word boundary near `max` characters and marks the cut, never in the middle of a word. */
+export function clipAtWord(text: string, max: number): string {
+  const t = text.replace(/\s+/g, ' ').trim();
+  if (t.length <= max) return t;
+  const cut = t.slice(0, max);
+  const space = cut.lastIndexOf(' ');
+  return `${(space > max * 0.6 ? cut.slice(0, space) : cut).replace(/[\s,;:.(-]+$/, '')}…`;
+}
 
 export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, report: (t: string) => void, signal: AbortSignal): Promise<Manifest> {
   // Progress and status text never carry an e-mail address (a screen titled with the signed-in user's address).
@@ -1248,12 +1258,13 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
         manifest.notes.push(`The run ended early on ${manifest.device.name}: the app did not come to the front after a relaunch (the phone showed ${e.shown}). A resume uses another phone.`);
         stop = `the app did not come to the front on ${manifest.device.name} after a relaunch, after ${manifest.screens.length} screen(s); what was mapped is kept, and resumeFrom continues on another phone`;
       } else if (/is not running|possibly crashed|has crashed|keeps stopping|has stopped/i.test(msg)) {
-        // The app crashed: the app's problem, not the phone's (the phone is not marked troubled; a resume may use it).
-        manifest.notes.push(`The run ended early on ${manifest.device.name}: the app stopped running (it may have crashed) after ${manifest.screens.length} screen(s). Driver message: ${msg.slice(0, 300)}`);
-        stop = `the app stopped running (it may have crashed) after ${manifest.screens.length} screen(s); what was mapped is kept, and resumeFrom continues`;
+        // The app crashed. It may be the app's problem, but the same phone can make it crash again (seen on iOS), so a
+        // resume prefers another phone; a deviceQuery on the resume still picks the phone.
+        manifest.notes.push(`The run ended early on ${manifest.device.name}: the app stopped running (it may have crashed) after ${manifest.screens.length} screen(s). A resume uses another phone. Driver message: ${clipAtWord(msg, 300)}`);
+        stop = `the app stopped running (it may have crashed) on ${manifest.device.name} after ${manifest.screens.length} screen(s); what was mapped is kept, and resumeFrom continues on another phone`;
       } else {
         manifest.notes.push(`The run ended early on ${manifest.device.name}: ${msg}. The phone did not respond; a resume uses another phone.`);
-        stop = `the phone did not respond after ${manifest.screens.length} screen(s) (${msg.slice(0, 120)}); what was mapped is kept, and resumeFrom continues on another phone`;
+        stop = `the phone did not respond after ${manifest.screens.length} screen(s) (${clipAtWord(msg, 120)}); what was mapped is kept, and resumeFrom continues on another phone`;
       }
     }
     if (stop) manifest.stoppedBecause = stop;
