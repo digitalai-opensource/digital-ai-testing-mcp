@@ -176,6 +176,12 @@ describe('get_test_run_status / cancel_test_run', () => {
     const preview = await call('cancel_test_run', { testRunId: '555' });
     assert.notEqual(preview.res.isError, true);
     assert.equal(hits.length, 0);
+    assert.match(preview.text, /Cancel test run 555/);
+    // The answer without confirmDeletion is the confirmation prompt, not a preview of the run: the description says so.
+    const tool = (await client.listTools()).tools.find((t) => t.name === 'cancel_test_run')!;
+    const param = JSON.stringify(tool.inputSchema);
+    assert.match(param, /Omit to get the confirmation prompt/);
+    assert.doesNotMatch(param, /Omit to preview/);
     const done = await call('cancel_test_run', { testRunId: '555', confirmDeletion: true, outputFormat: 'json' });
     assert.equal(hits[0].method, 'POST');
     assert.equal(hits[0].path, '/api/v1/test-run/555/cancel');

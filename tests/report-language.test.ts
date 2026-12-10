@@ -77,6 +77,7 @@ describe('buildLanguageCoverage', () => {
     assert.match(String(apart.whatItMeans), /350 had no device \(web or no session\), 7 ran on devices not in today's list .*, 50 ran on devices with no default language set \(1 device in today's list have none\)/);
     assert.match(String(apart.whatItMeans), /7 runs with an accessibility scan recorded no language\. 1 performance transaction belong to runs with no recorded language\./);
     assert.equal((r.spec.headline as { value: string }).value, '0 of 2');
+    assert.match(JSON.stringify(r.spec), /merged by language code; tests by name/, 'the source line keeps its space');
     const html = renderReport(r.spec);
     assert.match(html, /<h1>Language Coverage<\/h1>/);
     assert.match(html, /class="pill fail">Gap</);

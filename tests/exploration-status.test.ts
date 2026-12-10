@@ -42,6 +42,13 @@ describe('app_map_status waitSeconds', () => {
     const took = Date.now() - started;
     assert.ok(took >= 280 && took < 1000, `a screen at 10 ms ends the wait only after the 300 ms minimum (took ${took} ms)`);
 
+    // The default minimum is 80% of the wait (at most 48 s): a screen at 10 ms of a 1 s wait answers after ~800 ms.
+    setTimeout(() => { job.progress = '6 screen(s), 32 tap(s): "E" leads to "Loans"'; }, 10);
+    started = Date.now();
+    await waitForMilestone(() => job, 1000, 5);
+    const tookDefault = Date.now() - started;
+    assert.ok(tookDefault >= 760 && tookDefault < 990, `default minimum is 80% of the wait (took ${tookDefault} ms)`);
+
     setTimeout(() => { job.status = 'done'; }, 20);
     started = Date.now();
     await waitForMilestone(() => job, 2000, 5);

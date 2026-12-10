@@ -215,22 +215,38 @@ export function resumableRoutes(m: Manifest, allowWritePaths = m.settings?.allow
 export const FORBIDDEN_KINDS = 'inside an app store page, install or buy something, save a form, write data in a read-only session, or are reached only through such a tap';
 
 export function judgeStored(m: Manifest, allowWritePaths = m.settings?.allowWritePaths ?? false): Manifest {
+  let covered = 0;
   for (const x of m.screens) {
     const sheet = storedSystemPicker(x.navigation.map((n) => n.locator?.value), m.app.platform);
     const unsafeRoute = unsafePath(m, x, allowWritePaths);
     for (const n of x.navigation) {
       if (n.leadsTo || (n.note && n.note !== UNREACHED_NOTE) || !n.locator) continue;
       const unsafe = sheet ? `inside the system ${sheet}: not mapped` : unsafeRoute ? `its screen is ${unsafeRoute}` : unsafeStep({ label: n.label, locator: n.locator }, x, allowWritePaths);
-      if (unsafe) n.note = `not tapped: ${unsafe}`;
+      if (unsafe) { n.note = `not tapped: ${unsafe}`; continue; }
+      // A map saved before the rule: a route already followed from a screen of the same kind is no route left.
+      const same = !x.login && !x.noRoute ? coveredByKind(m, x, n) : undefined;
+      if (same) { n.note = coveredNote(same); covered++; }
     }
   }
-  const before = m.frontier?.length ?? 0;
+  const listed = m.frontier ?? [];
+  const before = listed.length;
   const open = resumableRoutes(m, allowWritePaths);
   m.frontier = open.length ? open : undefined;
   if (before > 0 && before !== open.length) {
+    // The routes the run listed that are no longer open, and of those, the ones a screen of the same kind covers.
+    const openNow = new Set(open.map((r) => `${r.screen}|${r.label}`));
+    const gone = listed.filter((r) => !openNow.has(`${r.screen}|${r.label}`));
+    const same = covered ? gone.filter((r) => m.screens.find((x) => x.title === r.screen)?.navigation.some((n) => n.label === r.label && n.note?.startsWith('same as on '))).length : 0;
+    const forbidden = gone.length - same;
+    const why = [
+      ...(forbidden ? [`${open.length ? 'the others are' : 'they are'} ones an exploration does not tap under today's rules (${FORBIDDEN_KINDS})`] : []),
+      ...(same ? [`${same} ${same === 1 ? 'was' : 'were'} already followed from a screen of the same kind`] : []),
+    ].join('; ');
     m.stoppedBecause = open.length
-      ? `stopped short: ${open.length} route(s) left to follow under today's rules (the run listed ${before}; the others are ones an exploration does not tap: ${FORBIDDEN_KINDS}); they are listed in frontier, and resumeFrom follows them`
-      : `the ${before} route(s) it left are ones an exploration does not tap under today's rules (${FORBIDDEN_KINDS}): the map is complete as it is`;
+      ? `stopped short: ${open.length} route(s) left to follow under today's rules (the run listed ${before}${why ? `; ${why}` : ''}); they are listed in frontier, and resumeFrom follows them`
+      : same
+        ? `the ${before} route(s) it left need no tap: ${why}. The map is complete as it is`
+        : `the ${before} route(s) it left are ones an exploration does not tap under today's rules (${FORBIDDEN_KINDS}): the map is complete as it is`;
   }
   return m;
 }
@@ -263,6 +279,34 @@ export function reopenForWrites(m: Manifest, allowWritePaths: boolean): number {
   }
   return n;
 }
+
+/**
+ * A route already covered on another screen of the same kind: two screens of one template (two transactions' detail
+ * screens, two accounts) hold the same controls, and the same control leads to the same kind of screen from each. When
+ * a route with this label (numbers aside) was followed from a screen of the same kind (sameKindOfScreen, tab bars left
+ * out) and reached a mapped screen, following it again maps nothing new. A write-paths run spent its last minutes on
+ * "Questions about this transaction?" from every transaction screen, and left four of them as routes when its time ran
+ * out; three "Account details" sheets were each mapped from their own account. List rows are not judged here (the
+ * list rules probe them), nor tabs or the way back. Returns the screen it was followed from and where it led.
+ */
+export function coveredByKind(m: Manifest, screen: ManifestScreen, nav: ManifestScreen['navigation'][number]): { on: string; leadsTo: string } | undefined {
+  const isRow = (n: ManifestScreen['navigation'][number]) => !!(n.template || n.rowProbe || n.menuOf || n.tab);
+  if (isRow(nav) || nav.leadsTo || isBackRoute(nav.label, nav.locator?.value ?? undefined)) return undefined;
+  const label = baseLabel(nav.label).trim();
+  if (!label) return undefined;
+  const withoutTabs = (x: ManifestScreen) => ({ ...x, navigation: x.navigation.filter((n) => !n.tab) });
+  for (const other of m.screens) {
+    if (other === screen || other.login || other.noRoute) continue;
+    const done = other.navigation.find((n) => !isRow(n) && !!n.leadsTo && n.leadsTo !== other.title && baseLabel(n.label).trim() === label);
+    if (!done || !m.screens.some((x) => x.title === done.leadsTo)) continue;
+    if (!sameKindOfScreen(withoutTabs(other), withoutTabs(screen))) continue;
+    return { on: other.title, leadsTo: done.leadsTo! };
+  }
+  return undefined;
+}
+
+/** The note a covered route carries (it is no route left to follow). */
+export const coveredNote = (c: { on: string; leadsTo: string }) => `same as on "${c.on}": leads to "${c.leadsTo}"`;
 
 const samePath = (a: ManifestStep[], b: ManifestStep[]) => a.length === b.length && a.every((st, i) => st.label === b[i].label && st.locator.value === b[i].locator.value);
 
@@ -337,18 +381,23 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
   const started = Date.now();
   const deadline = started + opts.maxMinutes * 60_000;
   const p = target.platform;
-  // Say what the session waits for, so a query no phone matches is visible while it waits.
-  progress(`starting a session: waiting for ${target.deviceQuery ? `a phone matching ${target.deviceQuery}` : `any free ${p === 'ios' ? 'iPhone' : 'Android phone'}`}${target.region ? ` in ${target.region}` : ''}${opts.resume?.device.serial && !target.deviceQuery ? ` (the earlier run's ${opts.resume.device.name} first)` : ''}`);
   // A resume asks for the phone of the earlier run first: another model or OS version draws other element trees, and
   // the stored screens would not be recognised.
   // …unless that phone was the trouble: a run that could not get back to its screens there is resumed elsewhere.
   const troubled = (opts.resume?.notes ?? []).some((n) => TROUBLED_PHONE_NOTE.test(n));
-  const sameDevice = opts.resume?.device.serial && !target.deviceQuery && !troubled ?`@serialnumber='${opts.resume.device.serial.replace(/'/g, '')}'` : undefined;
+  const earlierSerial = opts.resume?.device.serial?.replace(/'/g, '');
+  const sameDevice = earlierSerial && !target.deviceQuery && !troubled ? `@serialnumber='${earlierSerial}'` : undefined;
+  // The troubled phone is left out of the "any free phone" query, so the resume does not land on it again
+  // (createInspectionSession adds it to its default query, after the learned OS minimums).
+  const avoidSerial = earlierSerial && !target.deviceQuery && troubled ? earlierSerial : undefined;
+  // Say what the session waits for, so a query no phone matches is visible while it waits.
+  const which = sameDevice ? ` (the earlier run's ${opts.resume!.device.name} first)` : troubled && earlierSerial && !target.deviceQuery ? ` (not the earlier run's ${opts.resume!.device.name}, which gave the earlier run trouble)` : '';
+  progress(`starting a session: waiting for ${target.deviceQuery ? `a phone matching ${target.deviceQuery}` : `any free ${p === 'ios' ? 'iPhone' : 'Android phone'}`}${target.region ? ` in ${target.region}` : ''}${which}`);
   // The region narrows every query except the one for the earlier run's own phone (a serial needs none). With no
   // earlier phone and no device query both are undefined, and the region must still apply.
   const forSamePhone = (deviceQuery: string | undefined) => sameDevice !== undefined && deviceQuery === sameDevice;
-  const open = (deviceQuery: string | undefined) => createInspectionSession({
-    platform: p, deviceQuery, region: forSamePhone(deviceQuery) ? undefined : target.region, testName: `App exploration: ${target.appId}`,
+  const open = (deviceQuery: string | undefined, excludeSerials?: string[]) => createInspectionSession({
+    platform: p, deviceQuery, ...(excludeSerials ? { excludeSerials } : {}), region: forSamePhone(deviceQuery) ? undefined : target.region, testName: `App exploration: ${target.appId}`,
     ...(target.installed ? {} : p === 'android' ? { app: target.appRef ?? `cloud:${target.appId}${target.activity ? `/${target.activity}` : ''}`, appPackage: target.appId, ...(target.activity ? { appActivity: target.activity } : {}) } : { app: target.appRef ?? `cloud:${target.appId}`, appPackage: target.appId }),
     ...(target.appRef || target.installed ? {} : { appReleaseVersion: target.appReleaseVersion, appBuildVersion: target.appBuildVersion }),
     // A repository build is installed fresh: with noReset the platform kept an older copy already on the phone, and a
@@ -389,6 +438,9 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
   let session;
   if (sameDevice) {
     session = await open(sameDevice).catch((e: Error) => { deviceNote = `The earlier run's phone was not available (${e.message.slice(0, 120)}); another phone was used, so some stored screens may be mapped again.`; return undefined; });
+  } else if (avoidSerial) {
+    // Any free phone but the troubled one; a start that cannot be made (no other phone free) falls back to any phone.
+    session = await open(undefined, [avoidSerial]).catch((e: Error) => { deviceNote = `A phone other than the earlier run's ${opts.resume!.device.name} could not be started (${e.message.slice(0, 120)}); the default query was used, which can give that phone again.`; return undefined; });
   }
   session ??= await openOrRetry(target.deviceQuery);
   const h = session.handle;
@@ -429,7 +481,8 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
   // Progress on every tap and every step of the run, not only when a screen is recorded: route retries, scroll searches
   // and replays can run for minutes without a new screen, and a status that does not move looks like a hang.
   let activity = '';
-  const tick = (what?: string) => { if (what) activity = what; progress(`${manifest.screens.length} screen(s), ${manifest.taps} tap(s): ${activity}`); };
+  // A tap before any activity was named (the login's submit) prints the counts alone, never a bare ": ".
+  const tick = (what?: string) => { if (what) activity = what; progress(`${manifest.screens.length} screen(s), ${manifest.taps} tap(s)${activity ? `: ${activity}` : ''}`); };
   const sameRoute = (a: ManifestStep[], b: ManifestStep[]) => a.length === b.length && a.every((st, i) => st.label === b[i].label && st.locator.value === b[i].locator.value);
   /** How many steps of `path` the phone is already past (the screen shown is the one those steps reach), or -1. */
   const routeStepShown = (r: { sig: string; els: ScreenElement[]; fg: string | null }, path: ManifestStep[]): number => {
@@ -892,6 +945,9 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
       if (nav.tab && startScreen && screen !== startScreen && startScreen.navigation.some((n) => n.tab && baseLabel(n.label) === baseLabel(nav.label))) { nav.note = 'a tab: followed from the start screen'; continue; }
       const unsafe = unsafeStep({ label: nav.label, locator: nav.locator }, screen, opts.allowWritePaths);
       if (unsafe) { nav.note = `not tapped: ${unsafe}`; continue; }
+      // Followed already from a screen of the same kind, and it reached a mapped screen: nothing new behind it.
+      const covered = coveredByKind(manifest, screen, nav);
+      if (covered) { nav.note = coveredNote(covered); continue; }
       let here: Awaited<ReturnType<typeof read>> = await read();
       // Back up the navigation stack first (cheap, and on iOS a relaunch can restore the app's last screen instead of the
       // start); relaunch and replay the route only if that fails.

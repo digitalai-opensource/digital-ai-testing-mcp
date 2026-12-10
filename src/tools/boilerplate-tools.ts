@@ -9,6 +9,8 @@ import { getMyAccountInfo } from '../api/users.js';
 import { getApplicationInfo, getApplications } from '../api/applications.js';
 import { missingBuildText, BUILD_NOT_FOUND_RE } from '../utils/missing-build.js';
 import type { Application } from '../types/digital-ai.js';
+import { buildsForRef } from '../api/app-builds.js';
+import { chooseDemoBuild } from '../api/demo-builds.js';
 import { getActiveUrl } from '../api/client.js';
 import { listActiveSessions, AUTOMOTIVE_RESOLUTIONS, type AutomotiveResolution } from '../api/webdriver.js';
 import { outputFormatParam, respond } from '../utils/output-format.js';
@@ -424,7 +426,7 @@ export function bareAndroidIdIssue(content: string, iosScript: boolean): ScriptI
     label: 'id the app sets itself',
     detail: `${appSet.length} Android locator(s) use the id strategy with an id that has no ":id/" (${appSet.slice(0, 3).join(', ')}): an id the app sets itself, such as a Compose testTag. ` +
       `On Appium Server the id strategy does not match ids an app sets itself (it looks for "<app package>:id/${v}"), so the step finds nothing. ` +
-      `Use //*[@resource-id='${v}'] (XPath) or the UiSelector new UiSelector().resourceId("${v}") (-android uiautomator) instead. The Appium Grid accepts the bare id.`,
+      `Use //*[@resource-id='${v}'] (XPath) instead (a UiSelector, -android uiautomator, also finds it but is deprecated upstream and will eventually stop working). The Appium Grid accepts the bare id.`,
   };
 }
 
@@ -1141,6 +1143,8 @@ function substitute(
     appLanguage?: string;
     /** Extra capabilities (appiumVersion, newSessionWaitTimeout, report keys, reset/language/alert/platform options), already validated. */
     extraCaps?: Record<string, CapValue>;
+    /** Replaces the app reference: the build to install named by its unique name (an Appium Grid project). */
+    appRef?: string;
     /** appReset "keep-data": drop the app capability and launch the installed app instead of reinstalling it. */
     keepAppData?: boolean;
     /** Android, installed app, activity unknown: leave out the appActivity capability (Appium Server launches the default one). */
@@ -1211,7 +1215,7 @@ function substitute(
   // validate_test_script reports, never the demo's.
   const ident = appIdentity(platform, language, vars);
   result = result
-    .replaceAll('[APP_CLOUD_REF]', ident.cloudRef)
+    .replaceAll('[APP_CLOUD_REF]', vars.appRef ?? ident.cloudRef)
     .replaceAll('[APP_PACKAGE]', ident.packageName)
     .replaceAll('[APP_ACTIVITY]', ident.activity)
     .replaceAll('[BUNDLE_ID]', ident.bundleId)
@@ -1520,7 +1524,7 @@ export function webBrowserGuidance(targetBrowser: string | undefined, language: 
   if (language === 'robot') {
     return targetBrowser
       ? `The browser is set to ${targetBrowser} in the suite's \${BROWSER} variable; the BROWSER environment variable is not read. Override it for one run with robot --variable BROWSER:firefox.`
-      : 'Choose the browser at run time with the BROWSER environment variable: chrome | firefox | edge | safari (SeleniumLibrary names; default chrome).';
+      : 'Choose the browser at run time with the BROWSER environment variable: chrome | firefox | edge | safari (SeleniumLibrary names, so edge and not MicrosoftEdge: Open Browser sends edge as browserName "MicrosoftEdge"; default chrome).';
   }
   return targetBrowser
     ? `The browser is fixed to ${targetBrowser} (targetBrowser); the BROWSER environment variable is not read. To choose the browser at run time instead, generate the test again without targetBrowser.`
@@ -2113,8 +2117,10 @@ export function registerBoilerplateTools(server: McpServer): void {
           const m = DEVICE_LANGUAGE_RE.exec(appLanguage)!;
           appLanguageTag = `${m[1]}-${m[2]}`;
           extraCaps['digitalai:appLanguage'] = appLanguageTag;
-          if (platform === 'ios') Object.assign(extraCaps, languageCaps(platform, appLanguage));
-          else capNotes.push(`appLanguage ${appLanguageTag}: the test sets the app's own language (Android 13 or later), restarts the app, and clears the setting at the end; the device keeps its language. A phone older than Android 13 fails the test before its first step.`);
+          if (platform === 'ios') {
+            Object.assign(extraCaps, languageCaps(platform, appLanguage));
+            capNotes.push(`appLanguage ${appLanguageTag}: on iOS the language (appium:language / appium:locale) applies to the app only, for that session; the device keeps its own language.`);
+          } else capNotes.push(`appLanguage ${appLanguageTag}: the test sets the app's own language (Android 13 or later), restarts the app, and clears the setting at the end; the device keeps its language. A phone older than Android 13 fails the test before its first step.`);
         }
         if (deviceLanguage) {
           Object.assign(extraCaps, languageCaps(platform, deviceLanguage));
@@ -2139,6 +2145,7 @@ export function registerBoilerplateTools(server: McpServer): void {
       let resolvedFromAppId = false;
 
       let appIsDemo = false;
+      let namedDemoBuild: Application | undefined;
       let pinnedBuild: { releaseVersion?: string; buildVersion?: string } | undefined;
       if (appId !== undefined) {
         let app: Awaited<ReturnType<typeof getApplicationInfo>>;
@@ -2169,6 +2176,7 @@ Nothing was generated; no other app is used in its place.`,
           resolvedBundleIdentifier = app.bundleIdentifier ?? undefined;
         }
         appIsDemo = isDemoId(id);
+        if (appIsDemo) namedDemoBuild = app;
         resolvedFromAppId = true;
         // The platform installs a build by its identifier and these versions, never by repository id: without them a
         // run can install any other build of the app the project holds.
@@ -2192,6 +2200,21 @@ Nothing was generated; no other app is used in its place.`,
         return { content: [{ type: 'text', text: 'Error: demo: true builds the ExperiBank sample app; it cannot be combined with another app. Leave out demo for the user’s own app.' }], isError: true };
       }
       const demo = demoRequested === true || namesDemo || appIsDemo;
+      // The sample app is installed by its package alone, which takes the project's newest upload: a build demo runs
+      // skip is not taken just because it is the newest (src/api/demo-builds.ts), and a build named by appId is pinned.
+      let demoAppRef: string | undefined;
+      if (demo && !keepAppData && !flowTests && !('digitalai:appReleaseVersion' in extraCaps) && !('digitalai:appBuildVersion' in extraCaps)) {
+        const builds = await buildsForRef(platform, { kind: 'package', id: DEMO_APP.packageName }, activeProject?.id);
+        const pick = chooseDemoBuild(builds, { named: namedDemoBuild, gridProject: detectedAppiumOss === false });
+        if (pick.status === 'named') {
+          if (pick.appRef) demoAppRef = pick.appRef;
+          else {
+            if (pick.use.releaseVersion) extraCaps['digitalai:appReleaseVersion'] = pick.use.releaseVersion;
+            if (pick.use.buildVersion) extraCaps['digitalai:appBuildVersion'] = pick.use.buildVersion;
+          }
+          capNotes.push(pick.note);
+        } else if (pick.status === 'only-avoided') capNotes.push(pick.note);
+      }
       const clearTestBody = !demo;
       const placeholder = clearTestBody && !flowTests;
       const pageObjectsRequested = structure === 'page-objects' && !flowTests;
@@ -2235,6 +2258,7 @@ Nothing was generated; no other app is used in its place.`,
         automotiveProjection: automotive?.applied ? automotive.resolution : undefined,
         reportStatus: reportStatus !== false,
         extraCaps,
+        appRef: demoAppRef,
         keepAppData,
         omitAppActivity,
         versionClause,
@@ -2508,6 +2532,16 @@ Nothing was generated; no other app is used in its place.`,
         for (const note of capNotes) lines.push(`> **Capabilities:** ${note}`, '');
         if (flowTests) {
           lines.push(`> ✅ **Tests from exploration ${mapId}:** one test per flow the user accepted (${flowTests.flows.map((f) => f.title).join('; ')}), steps from verified locators. Test data from: ${envVarsFor(flowTests.flows, flowTests.login).join(', ') || 'none'}.${optionalEnvVarsFor(flowTests.flows).length ? ` Optional (drop-downs keep the value shown unless set to an option's text; optional fields are typed only when set): ${optionalEnvVarsFor(flowTests.flows).join(', ')}.` : ''} Runs carry digitalai:explorationRun = ${mapId}; afterwards app_map_flows lists them.${flowSkipped.length ? ` Skipped: ${flowSkipped.join('; ')}.` : ''}`, '');
+          // The same facts the structured answer carries: the plain-text answer left out where the map went, so the
+          // agent had to list the project folder to find it.
+          const ex = structured.exploration as { map: string; build?: { note: string }; loginNote?: string; buildWarning?: string; next: string } | undefined;
+          if (ex) {
+            lines.push(`> **Map:** ${ex.map}`, '');
+            if (ex.build) lines.push(`> **Build:** ${ex.build.note}`, '');
+            if (ex.buildWarning) lines.push(`> ⚠️ **Build:** ${ex.buildWarning}`, '');
+            if (ex.loginNote) lines.push(`> **Login:** ${ex.loginNote}`, '');
+            lines.push(`> **Next:** ${ex.next}`, '');
+          }
         }
         if (placeholder) {
           lines.push(
@@ -2882,7 +2916,13 @@ Nothing was generated; no other app is used in its place.`,
           `${indent}${c}   start_browser_inspection_session -> get_page_dom / find_web_elements`,
           `${indent}${c} NEVER guess CSS selectors from the page title or URL.`,
           `${indent}${c} NEVER invent credentials: the test reads them from environment variables the user sets (never ask for a password in the chat).`,
+          `${indent}${c} State the intent: keep the two lines below, filled in with what the USER said the test is for, and`,
+          `${indent}${c} comment every step with what it does and what should happen ("Click Pay -> expect: the receipt").`,
+          `${indent}${c} A test broken by a page change is then repaired from its intent, not guessed from an old selector.`,
           `${indent}${c} ============================================================================`,
+          // The same intent lines as the mobile scaffolds.
+          `${indent}${c} Use case: <what the user said this test is for>`,
+          `${indent}${c} Expected outcome: <what the page shows when the test passes>`,
         ].join('\n');
 
         const nav = url ? `"${url}"` : '"[Enter target URL here]"';
@@ -3094,6 +3134,9 @@ Nothing was generated; no other app is used in its place.`,
           `  <groupId>com.example</groupId>`,
           `  <artifactId>selenium-tests</artifactId>`,
           `  <version>1.0</version>`,
+          `  <properties>`,
+          `    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>`,
+          `  </properties>`,
           `  <dependencies>`,
           `    <dependency>`,
           `      <groupId>org.seleniumhq.selenium</groupId>`,
@@ -3264,7 +3307,7 @@ Nothing was generated; no other app is used in its place.`,
         // "MicrosoftEdge" on the wire). Opera has no SeleniumLibrary driver.
         const slBrowser = targetBrowser === 'MicrosoftEdge' ? 'edge' : targetBrowser;
         if (slBrowser === 'opera') {
-          return { content: [{ type: 'text', text: 'Error: SeleniumLibrary cannot drive Opera — choose chrome, firefox, MicrosoftEdge or safari for Robot Framework.' }], isError: true };
+          return { content: [{ type: 'text', text: 'Error: SeleniumLibrary cannot drive Opera. Choose chrome, firefox, edge or safari for Robot Framework (targetBrowser "MicrosoftEdge" is read as "edge": Open Browser takes "edge" and sends browserName "MicrosoftEdge" to the cloud).' }], isError: true };
         }
         const suiteFile = `tests/${testName.replace(/[^\w-]/g, '_')}.robot`;
         const body = webPlaceholderBody(language, '    ', targetUrl);
@@ -3283,7 +3326,7 @@ Nothing was generated; no other app is used in its place.`,
           `\${ACCESS_KEY}     ${ROBOT_KEY_EXPR}`,
           slBrowser
             ? `\${BROWSER}        ${slBrowser}`
-            : `# BROWSER-NEUTRAL: set BROWSER=chrome / firefox / edge / safari (SeleniumLibrary names) at run time.\n\${BROWSER}        %{BROWSER=chrome}`,
+            : `# BROWSER-NEUTRAL: set BROWSER=chrome / firefox / edge / safari (SeleniumLibrary names; edge reaches the cloud as MicrosoftEdge) at run time.\n\${BROWSER}        %{BROWSER=chrome}`,
           `\${TEST_NAME}      ${testName}`,
           ``,
           `*** Test Cases ***`,

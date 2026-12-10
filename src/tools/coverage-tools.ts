@@ -5,6 +5,9 @@ import { getGroupedTests } from '../api/reporting.js';
 import { outputFormatParam, respond } from '../utils/output-format.js';
 import { REPORTER_PROJECT_ID_DESC } from '../api/reporter-projects.js';
 
+/** Untested models named in a coverage answer, the ones with the most devices first. */
+export const UNTESTED_MODELS_SHOWN = 50;
+
 export function registerCoverageTools(server: McpServer): void {
   // ─── get_device_coverage_summary ─────────────────────────────────────────
 
@@ -48,7 +51,10 @@ export function registerCoverageTools(server: McpServer): void {
         const testedModels = new Set(modelTestedRows.map(r => String(r['device.model'] ?? '')).filter(Boolean));
 
         const untestedOs = Object.keys(invByOs).filter(os => !testedOs.has(os));
-        const untestedModels = Object.keys(invByModel).filter(m => !testedModels.has(m));
+        // Untested models are named even when byModel is cut to 20 (most devices first, up to UNTESTED_MODELS_SHOWN).
+        const untestedModels = Object.keys(invByModel).filter(m => !testedModels.has(m))
+          .sort((a, b) => invByModel[b] - invByModel[a] || a.localeCompare(b));
+        const untestedShown = untestedModels.slice(0, UNTESTED_MODELS_SHOWN);
 
         const structured = {
           inventoryTotal: devices.length,
@@ -65,6 +71,8 @@ export function registerCoverageTools(server: McpServer): void {
             .map(([region, count]) => ({ region, count })),
           untestedOsValues: untestedOs,
           untestedModelCount: untestedModels.length,
+          untestedModels: untestedShown.map((model) => ({ model, inventoryCount: invByModel[model] })),
+          ...(untestedModels.length > untestedShown.length ? { untestedModelsTruncated: true } : {}),
           // byModel lists the 20 models with the most devices: say so, so "untested 0" is not read as every model listed.
           modelsTotal: Object.keys(invByModel).length,
           ...(Object.keys(invByModel).length > 20 ? { byModelTruncated: true } : {}),
@@ -97,6 +105,11 @@ export function registerCoverageTools(server: McpServer): void {
           testedModels.size > 0
             ? `   Models with test history: ${testedModels.size} of ${Object.keys(invByModel).length} in farm`
             : '   (device.model grouping unavailable on this deployment)',
+          ...(testedModels.size > 0 && untestedModels.length > 0
+            ? [`⚠️  Models in the farm with no test history (${untestedModels.length}): ` +
+              untestedShown.map((m) => `${m} (${invByModel[m]})`).join(', ') +
+              (untestedModels.length > untestedShown.length ? `, and ${untestedModels.length - untestedShown.length} more` : '')]
+            : []),
         ];
         return respond(outputFormat, structured, lines.join('\n'));
       } catch (e) {
@@ -123,17 +136,19 @@ export function registerCoverageTools(server: McpServer): void {
 
         // Group by region
         const regions: Record<string, {
-          total: number; available: number; offline: number; inUse: number; other: number;
+          total: number; available: number; offline: number; error: number; inUse: number; other: number;
           ios: number; android: number;
         }> = {};
 
         for (const d of devices) {
           const r = d.region || d.agentLocation || 'unknown';
-          if (!regions[r]) regions[r] = { total: 0, available: 0, offline: 0, inUse: 0, other: 0, ios: 0, android: 0 };
+          if (!regions[r]) regions[r] = { total: 0, available: 0, offline: 0, error: 0, inUse: 0, other: 0, ios: 0, android: 0 };
           regions[r].total++;
-          const st = d.displayStatus.toLowerCase();
+          const st = (d.displayStatus ?? '').toLowerCase();
+          // Offline and Error are counted apart, as get_device_health_summary and get_license_utilization count them.
           if (st === 'available') regions[r].available++;
-          else if (st === 'offline' || st === 'error') regions[r].offline++;
+          else if (st === 'offline') regions[r].offline++;
+          else if (st === 'error') regions[r].error++;
           else if (st === 'in use' || st === 'reserved') regions[r].inUse++;
           else regions[r].other++;
           if (d.deviceOs === 'iOS') regions[r].ios++;
@@ -149,6 +164,7 @@ export function registerCoverageTools(server: McpServer): void {
             total: r.total,
             available: r.available,
             offline: r.offline,
+            error: r.error,
             inUse: r.inUse,
             other: r.other,
             ios: r.ios,
@@ -159,11 +175,11 @@ export function registerCoverageTools(server: McpServer): void {
 
         const lines = [
           `🌍 Regional Device Coverage (${devices.length} devices across ${sorted.length} regions)\n`,
-          `  ${'Region'.padEnd(10)} ${'Total'.padStart(6)} ${'Avail'.padStart(6)} ${'In Use'.padStart(7)} ${'Offline'.padStart(8)} ${'iOS'.padStart(5)} ${'Android'.padStart(8)} ${'Avail%'.padStart(7)}`,
-          `  ${'─'.repeat(62)}`,
+          `  ${'Region'.padEnd(10)} ${'Total'.padStart(6)} ${'Avail'.padStart(6)} ${'In Use'.padStart(7)} ${'Offline'.padStart(8)} ${'Error'.padStart(6)} ${'iOS'.padStart(5)} ${'Android'.padStart(8)} ${'Avail%'.padStart(7)}`,
+          `  ${'─'.repeat(69)}`,
           ...sorted.map(([name, r]) => {
             const pct = ((r.available / r.total) * 100).toFixed(0);
-            return `  ${name.padEnd(10)} ${String(r.total).padStart(6)} ${String(r.available).padStart(6)} ${String(r.inUse).padStart(7)} ${String(r.offline).padStart(8)} ${String(r.ios).padStart(5)} ${String(r.android).padStart(8)} ${(pct + '%').padStart(7)}`;
+            return `  ${name.padEnd(10)} ${String(r.total).padStart(6)} ${String(r.available).padStart(6)} ${String(r.inUse).padStart(7)} ${String(r.offline).padStart(8)} ${String(r.error).padStart(6)} ${String(r.ios).padStart(5)} ${String(r.android).padStart(8)} ${(pct + '%').padStart(7)}`;
           }),
         ];
         return respond(outputFormat, structured, lines.join('\n'));

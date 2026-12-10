@@ -24,6 +24,15 @@ export interface ScreenRead {
 /** The "(+N similar rows)" a collapsed list route carries in its label: never part of a screen's title. */
 const SIMILAR_ROWS = / \(\+\d+ similar rows\)$/;
 
+/** A route's label as a screen title: at most 40 characters, cut at a word (a row's label joins its title and subtitle). */
+export function titleFromRoute(label: string): string {
+  const t = label.replace(/\s+/g, ' ').trim();
+  if (t.length <= 40) return t;
+  const cut = t.slice(0, 40);
+  const space = cut.lastIndexOf(' ');
+  return `${(space > 20 ? cut.slice(0, space) : cut).replace(/[\s,;:.(-]+$/, '')}…`;
+}
+
 /** The "(+N similar)" a collapsed run of untapped controls carries in its label. */
 export const SIMILAR_CONTROLS = / \(\+\d+ similar\)$/;
 
@@ -194,8 +203,13 @@ export function createRecorder(o: RecorderOptions): MapRecorder {
     const unvisited = login === 'done' && lp?.submit ? found.unvisited.filter((u) => u.element !== lp.submit) : found.unvisited;
     const assertable = s.els.filter((e) => (e.id || (e.text && e.text.length <= 60)) && !/EditText|TextField/.test(e.type))
       .map((e) => ({ label: labelOf(e), locator: locatorFor(e, p, s.els) })).filter((a): a is { label: string; locator: Locator } => !!a.locator).slice(0, 25);
+    // A screen with no title of its own (a chat whose top bar is a logo) is named after the route that reached it; the
+    // untitled read stays in rawTitle, so it is still matched as an untitled screen.
+    const own = screenTitle(s.els);
+    const routeLabel = path.length ? path[path.length - 1].label.replace(SIMILAR_ROWS, '') : '';
+    const named = own === '(untitled screen)' && routeLabel && !/^(back|go back|close|cancel|done|dismiss)$/i.test(routeLabel.trim()) ? titleFromRoute(routeLabel) : own;
     const screen: ManifestScreen = {
-      signature: s.sig, title: distinctTitle(s.els, screenTitle(s.els), new Set(manifest.screens.map((x) => x.title)), (path.length ? path[path.length - 1].label : taps[0] ? labelOf(taps[0].element) : undefined)?.replace(SIMILAR_ROWS, '')), foreground: s.fg, path, elements: s.els.length, assertable,
+      signature: s.sig, title: distinctTitle(s.els, named, new Set(manifest.screens.map((x) => x.title)), (path.length ? path[path.length - 1].label : taps[0] ? labelOf(taps[0].element) : undefined)?.replace(SIMILAR_ROWS, '')), foreground: s.fg, path, elements: s.els.length, assertable,
       navigation: taps.map((t) => {
         // A row of a list of options, followed because write paths are allowed: marked, so a read-only run of this map
         // does not tap it or the list's other rows.

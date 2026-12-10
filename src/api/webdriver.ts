@@ -2,6 +2,7 @@ import { deviceNameHint } from './device-name-hint.js';
 import { olderSdk, olderSdkAdvice, iosTooOld, iosTooOldAdvice } from '../utils/older-sdk.js';
 import { anyLearnedFor, clearIosMinMemoryForTests, learnedIosMin, learnedMinSdk, learnedMinSdkNote, minVersionClause, rememberIosMin, rememberMinSdk } from '../utils/app-min-sdk.js';
 import { buildInstalledBy, buildsForRef, parseCloudAppRef, pinByVersion } from './app-builds.js';
+import { chooseDemoBuild, isDemoPackage } from './demo-builds.js';
 import axios, { AxiosInstance } from 'axios';
 import type { Application, InspectionSession } from '../types/digital-ai.js';
 import { deleteTests, listTests } from './reporting.js';
@@ -64,6 +65,8 @@ export function screenCommandCount(handle: string): number {
 export interface InspectionSessionOptions {
   platform?: 'android' | 'ios';
   deviceQuery?: string;
+  /** Serial numbers the DEFAULT query leaves out (ignored with deviceQuery). */
+  excludeSerials?: string[];
   region?: string;
   app?: string;
   appPackage?: string;
@@ -212,8 +215,30 @@ export async function createInspectionSession(
   let buildsRead: Application[] | undefined;
   // An Appium Grid start with a version whose build could not be looked up: the Grid then installs the newest upload.
   let gridPinUnread = false;
-  if (ref && ((pinned && appiumServerProject === false) || mayNarrow)) {
+  // The sample app by its package alone: a build demo runs skip (a custom upload under the same package) is not
+  // installed just because it is the newest; the newest other build is named. A version or unique name is the
+  // caller's own choice and is left alone.
+  let demoInstalls: Application | undefined;
+  if (ref?.kind === 'package' && isDemoPackage(ref.id) && !pinned) {
     buildsRead = await buildsForRef(platform, ref, projectId);
+    const choice = chooseDemoBuild(buildsRead, { gridProject: appiumServerProject === false });
+    if (choice.status === 'named') {
+      demoInstalls = choice.use;
+      if (choice.appRef) {
+        app = choice.appRef;
+        appPackage ??= ref.id;
+        appActivity ??= ref.activity;
+      } else {
+        pinRelease = choice.use.releaseVersion || undefined;
+        pinBuild = choice.use.buildVersion || undefined;
+      }
+      startNotes.push(choice.note);
+    } else if (choice.status === 'only-avoided') {
+      startNotes.push(choice.note);
+    }
+  }
+  if (ref && ((pinned && appiumServerProject === false) || mayNarrow)) {
+    buildsRead ??= await buildsForRef(platform, ref, projectId);
     if (pinned) {
       const pin = pinByVersion(ref, buildsRead, { releaseVersion: pinRelease, buildVersion: pinBuild });
       // The Appium Grid ignores the version capabilities: a release version no build has still started a session
@@ -236,6 +261,7 @@ export async function createInspectionSession(
       installs = buildInstalledBy(ref, buildsRead);
     }
   }
+  if (demoInstalls) installs = demoInstalls;
   const learned = mayNarrow && installs ? learnedMinSdk(getActiveUrl(), installs.id) : undefined;
   const learnedClause = learned ? minVersionClause(learned.sdk) : undefined;
   if (learned && learnedClause && !deviceQueryLengthError(`${query} and ${learnedClause}`)) {
@@ -248,6 +274,14 @@ export async function createInspectionSession(
   if (iosMin && !deviceQueryLengthError(`${query} and @version>='${iosMin}'`)) {
     query = `${query} and @version>='${iosMin}'`;
     startNotes.push(`The default device query asks for @version>='${iosMin}': a start on ${iosLearned.learnedAt.slice(0, 10)} was refused on an older iPhone (the Appium version of this project's sessions needs iOS ${iosMin} or newer). Pass deviceQuery to choose the device yourself.`);
+  }
+  // Phones to leave out of the DEFAULT query (a resume avoids the phone an earlier run had trouble on), added after the
+  // learned narrowing so that stays; skipped when the query would pass the platform's length limit.
+  if (!opts.deviceQuery) {
+    for (const serial of opts.excludeSerials ?? []) {
+      const clause = `@serialnumber!='${serial.replace(/'/g, '')}'`;
+      if (!deviceQueryLengthError(`${query} and ${clause}`)) query = `${query} and ${clause}`;
+    }
   }
 
   const desiredCapabilities: Record<string, unknown> = {
@@ -1136,7 +1170,7 @@ export function appSetIdFallback(handle: string, using: string, value: string): 
 /** What an answer says when a bare Android id was found by attribute instead. */
 export function appSetIdNote(value: string, xpath: string): string {
   return `Found by @resource-id: the id strategy does not match ids an app sets itself (no "<package>:id/"), such as ` +
-    `Compose testTags. Use xpath ${xpath}${value.includes('"') ? '' : ` (or -android uiautomator new UiSelector().resourceId("${value}") on Appium Server)`} in tests, not id "${value}".`;
+    `Compose testTags. Use xpath ${xpath} in tests, not id "${value}" (a UiSelector also finds it, but -android uiautomator is deprecated upstream and will eventually stop working).`;
 }
 
 /** An element's rectangle in the session's own coordinates (the map recorder finds the tapped control by it). */

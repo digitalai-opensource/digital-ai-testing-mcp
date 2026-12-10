@@ -205,10 +205,34 @@ function fillWebUser(reports: TestReport[], keys: string[] | undefined): TestRep
   });
 }
 
+/** List records carry the reporter's list columns for attachments, which can lag behind the report itself. */
+export const ATTACHMENT_LAG_NOTE = "attachment_count / attachments_size on list records come from the reporter's list columns and can lag behind the report itself; get_test_report or list_test_attachments give the current numbers.";
+
 /** Default row order of a grouping: by value when every key is a day or a version (they read in order), else most runs first. */
 export function defaultGroupOrder(fields: string[]): 'count' | 'value' {
   const ordered = (k: string) => k === 'date' || /version$/i.test(k);
   return fields.length > 0 && fields.every(ordered) ? 'value' : 'count';
+}
+
+/**
+ * The UTC days a time range covers only in part. The reporter's "date" groups are UTC days, while `days` starts the range
+ * at the server's local midnight, so the first and the last row of a grouping by day can hold part of a day only.
+ */
+export function utcDayCoverage(from: number | undefined, to: number | undefined, now = Date.now()): { note: string; partialDays: Array<{ date: string; covers: string }> } {
+  const DAY = 86_400_000;
+  const day = (t: number) => new Date(t).toISOString().slice(0, 10);
+  const hm = (t: number) => `${new Date(t).toISOString().slice(11, 16)}Z`;
+  const partial = new Map<string, string[]>();
+  const add = (d: string, text: string) => partial.set(d, [...(partial.get(d) ?? []), text]);
+  if (from !== undefined && from % DAY !== 0) add(day(from), `from ${hm(from)}`);
+  if (to === undefined) add(day(now), `until ${hm(now)} (the day is not over)`);
+  // An end at UTC midnight ends the day before it in full.
+  else if (to % DAY !== 0) add(day(to), `before ${hm(to)}`);
+  const partialDays = [...partial].map(([date, parts]) => ({ date, covers: `only runs ${parts.join(' ')}` }));
+  const note = '"date" groups are UTC days.' + (partialDays.length
+    ? ` Partial: ${partialDays.map((p) => `${p.date} (${p.covers})`).join(', ')}; leave ${partialDays.length === 1 ? 'it' : 'them'} out of averages and comparisons.`
+    : '');
+  return { note, partialDays };
 }
 
 export function registerReportingTools(server: McpServer): void {
@@ -447,6 +471,7 @@ ${text}` : text);
     'Scoped to a project if projectId or projectName is provided. ' +
     'NOTE: the list response does NOT include failure diagnostics — the cause, errorCategory, and errorDetail fields are only returned by get_test_report (single-record). ' +
     'To diagnose why a listed test failed, call get_test_report with its test_id, or get_test_log for the full Appium log. ' +
+    ATTACHMENT_LAG_NOTE + ' ' +
     'For "why are my tests failing?" across many failures, use summarize_test_failures — it buckets failures by error classification in one call. ' +
     'SPEED: built-in filters (status, name, test_id, success, test.framework) and project scoping answer in well under a second; ' +
     'a filter on a CUSTOM key (e.g. rca.status, test.run.id, a report key) or searchValue can take 5–40 s on a large reporter ' +
@@ -798,6 +823,7 @@ ${text}` : text);
         // is found by its id and the counts are bounded by ids, so they are exact (see firstTestIdsSince).
         let filter = askedFilter;
         let range: string | undefined;
+        let rangeTimes: { from?: number; to?: number } | undefined;
         // Across every project the bounds are found per project (ids are counted per project), and a project with no run
         // in the range is not asked at all.
         // A bounded web query on a large project is several times faster than an unbounded one; unbounded, eight such
@@ -813,7 +839,8 @@ ${text}` : text);
           if (Number.isNaN(from) || Number.isNaN(to)) return fail('startDate and endDate take ISO 8601, for example "2026-11-18" or "2026-11-18T00:00:00Z".');
           if (from !== undefined && to !== undefined && to <= from) return fail('endDate must be after startDate.');
           const iso = (t: number) => new Date(t).toISOString().replace('.000Z', 'Z');
-          range = `runs started ${from !== undefined ? `from ${iso(from)}` : ''}${from !== undefined && to !== undefined ? ' ' : ''}${to !== undefined ? `before ${iso(to)}` : ''}` +
+          rangeTimes = { from, to };
+          range =`runs started ${from !== undefined ? `from ${iso(from)}` : ''}${from !== undefined && to !== undefined ? ' ' : ''}${to !== undefined ? `before ${iso(to)}` : ''}` +
             `${days !== undefined ? ` (the last ${days} day${days === 1 ? '' : 's'}, in the server's time zone)` : ''}`;
           const times = [from, to].filter((x): x is number => x !== undefined);
           const boundsIn = async (project?: string) => {
@@ -1008,6 +1035,11 @@ ${text}` : text);
         const emptyKeys = (askedGroupBy ?? []).filter((k) => !KNOWN_REPORT_KEYS.includes(k) && rowsOut.length > 0 && rowsOut.every((r) => r[k] == null));
         const keyNote = emptyKeys.length ? `No run has a value for ${emptyKeys.map((k) => `"${k}"`).join(', ')}. Keys the platform groups by: ${REPORT_KEYS_HELP}.` : undefined;
         if (keyNote) userNote = [userNote, keyNote].filter(Boolean).join(' ');
+        // "date" groups are UTC days, while a range of days starts at the server's local midnight: say which days the
+        // range covers only in part, so a short first or last day is not read as a drop.
+        const dayCover = rangeTimes && fields.includes('date') ? utcDayCoverage(rangeTimes.from, rangeTimes.to) : undefined;
+        if (dayCover) userNote = [userNote, dayCover.note].filter(Boolean).join(' ');
+        if (dayCover?.partialDays.length) payload = { ...payload, partialDays: dayCover.partialDays };
         if (userNote) payload = { ...payload, note: userNote };
         if (caseNote) payload = { ...payload, ...caseInfo, caseNote };
         // Named with its way out: a tenant's own column of that name is reached with keysAsWritten.
@@ -1626,7 +1658,11 @@ ${text}` : text);
         if (!result.data || result.data.length === 0) {
           return respond(outputFormat, { found: false }, `No test found matching "${name}".`);
         }
-        return respond(outputFormat, result.data[0], formatTestReport(result.data[0]));
+        const latest = result.data[0];
+        // The list record's attachment columns can lag behind the report itself.
+        const lag = (latest.attachment_count ?? 0) > 0;
+        return respond(outputFormat, lag ? { ...latest, attachmentNote: ATTACHMENT_LAG_NOTE } : latest,
+          formatTestReport(latest) + (lag ? `\n\n${ATTACHMENT_LAG_NOTE}` : ''));
       } catch (e) {
         return { content: [{ type: 'text', text: `Error: ${(e as Error).message}` }], isError: true };
       }
@@ -2291,6 +2327,15 @@ ${text}` : text);
         // A newest-first scan cut by maxRecords stops INSIDE its oldest bucket: that day (or week) holds only its newest
         // runs, so it is marked partial and its counts are not that day's. Unsorted, any bucket may be short.
         const partialKey = scanCapped && lastSorted ? bucketKey(coveredFrom) : null;
+        // The window starts lookbackDays × 24 h back, at that time of day, not at the start of a day (or week): its first
+        // bucket holds only the runs after the cutoff. When the scan was capped that bucket was never read.
+        const cutoffIso = new Date(cutoffTs).toISOString();
+        const startKey = bucketKey(cutoffIso);
+        const startsBucket = startKey !== bucketKey(new Date(cutoffTs - 1).toISOString());
+        const startPartialKey = !scanCapped && !startsBucket && sorted.some(([d]) => d === startKey) ? startKey : null;
+        const startNote = startPartialKey
+          ? `${startPartialKey} is partial: the window starts at ${cutoffIso.slice(0, 16)}Z, inside that ${bucketBy === 'week' ? 'week' : 'day'}. Leave it out of averages and comparisons.`
+          : null;
         const structured = {
           bucketBy,
           lookbackDays,
@@ -2316,8 +2361,9 @@ ${text}` : text);
             error: b.error,
             other: b.other,
             passRate: b.passRate,
-            ...(date === partialKey ? { partial: true } : {}),
+            ...(date === partialKey || date === startPartialKey ? { partial: true } : {}),
           })),
+          ...(startNote ? { windowStartBucket: startPartialKey, windowStartNote: startNote } : {}),
           ...(partialKey ? { partialBucket: partialKey, partialNote: `${partialKey} is partial: the scan stopped at maxRecords inside it, so it holds only that ${bucketBy === 'week' ? 'week' : 'day'}'s newest runs. Leave it out of averages and comparisons.` } : {}),
           ...(scanCapped && !lastSorted ? { partialNote: 'The scan was unsorted and stopped at maxRecords: any bucket may be missing runs.' } : {}),
           passRateBasis: PASS_RATE_BASIS,
@@ -2329,12 +2375,13 @@ ${text}` : text);
           `  ${'─'.repeat(52)}`,
           ...sorted.map(([date, b]) => {
             const pct = b.passRate == null ? '—' : b.passRate.toFixed(1);
-            return `  ${date.padEnd(12)} ${String(b.total).padStart(6)} ${String(b.passed).padStart(7)} ${String(b.failed).padStart(7)} ${String(b.error).padStart(7)} ${pct.padStart(7)}${date === partialKey ? '  (partial)' : ''}`;
+            return `  ${date.padEnd(12)} ${String(b.total).padStart(6)} ${String(b.passed).padStart(7)} ${String(b.failed).padStart(7)} ${String(b.error).padStart(7)} ${pct.padStart(7)}${date === partialKey || date === startPartialKey ? '  (partial)' : ''}`;
           }),
           `\n  Passed includes Healed. Pass% = (Passed+Healed)/(Passed+Healed+Failed+Error).`,
         ];
         if (partialKey) lines.push(`\n  (partial) ${partialKey}: the scan stopped at maxRecords inside it, so it holds only its newest runs. Leave it out of averages and comparisons.`);
         else if (scanCapped && !lastSorted) lines.push('\n  The scan was unsorted and stopped at maxRecords: any bucket may be missing runs.');
+        if (startNote) lines.push(`\n  (partial) ${startNote}`);
         if (scanCapped) {
           lines.push(
             `\n  ⚠️  INCOMPLETE WINDOW: the scan stopped at maxRecords (${maxRecords}) and only covers ${coveredFrom.slice(0, 10)} onward — ` +

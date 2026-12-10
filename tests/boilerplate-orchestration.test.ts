@@ -479,7 +479,9 @@ describe('get_test_boilerplate — appReset, deviceLanguage, autoAcceptAlerts, p
     }
     const pinned = test((await gen({ platform: 'android', language: 'python', appLanguage: 'fr_FR', osVersion: '15', orchestration: 'off' })).json);
     assert.match(pinned, /@version>='15\.0' and @version<'16\.0'/, 'an OS version the caller gave wins');
-    const i = test((await gen({ platform: 'ios', language: 'nodejs', appLanguage: 'ja_JP', orchestration: 'off' })).json);
+    const iGen = await gen({ platform: 'ios', language: 'nodejs', appLanguage: 'ja_JP', orchestration: 'off' });
+    const i = test(iGen.json);
+    assert.match(notes(iGen.json), /on iOS the language \(appium:language \/ appium:locale\) applies to the app only, for that session/);
     assert.match(i, /'appium:language': 'ja'/);
     assert.match(i, /'digitalai:appLanguage': 'ja-JP'/);
     assert.doesNotMatch(i, /set-app-locales/);
@@ -564,6 +566,16 @@ describe('get_web_test_boilerplate — file naming', () => {
     const names = j.files.map((f) => f.filename);
     assert.ok(names.some((n) => /ExampleWebTest.java$/.test(n)), names.join(', '));
     assert.ok(!names.some((n) => /TestTest/.test(n)), names.join(', '));
+  });
+
+  it('the Maven pom sets the source encoding, as the mobile Appium Server poms do', async () => {
+    for (const language of ['java-junit5', 'java-testng']) {
+      const res = await call('get_web_test_boilerplate', { language, outputFormat: 'json' });
+      const j = JSON.parse(res.content.map((c) => c.text ?? '').join('')) as { files: Array<{ filename: string; content: string }> };
+      const pom = j.files.find((f) => /pom\.xml$/.test(f.filename));
+      assert.ok(pom, j.files.map((f) => f.filename).join(', '));
+      assert.match(pom!.content, /<properties>\s*<project\.build\.sourceEncoding>UTF-8<\/project\.build\.sourceEncoding>\s*<\/properties>/);
+    }
   });
 });
 
@@ -725,6 +737,9 @@ describe('a scaffold whose fail-guard was stripped is still refused ("scaffold w
       for (const f of files) {
         assert.deepEqual(await labelsOf(f.content, f.filename), ['scaffold guard present'], `${f.filename} unmodified`);
         assert.deepEqual(await labelsOf(stripGuard(f.content), f.filename), ['scaffold with no steps'], `${f.filename} guard stripped`);
+        // Like the mobile scaffolds, the web ones carry their intent lines, so the server's own check does not call them missing.
+        assert.ok(!detectFabricationIssues(f.content).some((i) => i.label === 'test intent missing'), `${f.filename}: test intent missing`);
+        assert.match(f.content, /Use case: <what the user said this test is for>/);
       }
     });
   }
@@ -947,6 +962,9 @@ describe('get_web_test_boilerplate — fixes found running the templates live', 
     const r = await call('get_web_test_boilerplate', { language: 'robot', targetBrowser: 'opera' });
     assert.equal(r.isError, true);
     assert.match(r.content[0].text ?? '', /cannot drive Opera/);
+    // The Robot keyword takes SeleniumLibrary's name "edge"; "MicrosoftEdge" is the capability it sends.
+    assert.match(r.content[0].text ?? '', /choose chrome, firefox, edge or safari/i);
+    assert.match(source((await webGen({ language: 'robot', targetBrowser: 'MicrosoftEdge' })).json), /\$\{BROWSER\}\s+edge\n/);
   });
 });
 

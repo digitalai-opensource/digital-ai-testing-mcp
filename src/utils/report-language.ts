@@ -314,7 +314,7 @@ export function buildLanguageCoverage(i: LanguageCoverageInput): RecipeResult {
         : { value: pctOf(recordedRuns, all.total), label: 'Of runs recorded a language' },
       sections,
       source: `Source: Digital.ai Testing reporter, the platform's own counts for ${scope}${i.from == null ? ', all dates' : `, ${longDate(i.from)} to ${longDate(i.to)}`} (nothing is sampled), ` +
-        'by the language columns sessions record (appLanguage for an app set to a language, language for mobile sessions, digitalai:language for desktop browser sessions; one per run, in that order), merged by language code;tests by name with run ids and dates removed; ' +
+        'by the language columns sessions record (appLanguage for an app set to a language, language for mobile sessions, digitalai:language for desktop browser sessions; one per run, in that order), merged by language code; tests by name with run ids and dates removed; ' +
         `accessibility by the accessibility_report column; ` +
         (i.perfNotJoined ? `performance transactions NOT counted: ${n(i.perfNotJoined.recordedRuns)} runs recorded a language, over the ${n(i.perfNotJoined.limit)} that can be joined to their transactions run by run; use a shorter range to count them. `
           : 'performance transactions joined to their run. ') +

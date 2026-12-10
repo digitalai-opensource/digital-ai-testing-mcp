@@ -319,6 +319,10 @@ describe('get_test_boilerplate with mapId', () => {
       assert.ok(j.exploration.map.startsWith(`Written to ${file}`), j.exploration.map);
       assert.match(j.exploration.map, /nothing needs copying/);
       assert.ok(!j.files.some((f: { filename: string }) => f.filename.startsWith('exploration/')), 'not inside the answer');
+      // The plain-text answer names the same place (it used to leave it out).
+      const human = (await call({ platform: 'android', language: 'python', mapId: 'explore-bank1', mapOutputDir: project, outputFormat: 'human' })).content[0].text;
+      assert.ok(human.includes(`> **Map:** Written to ${file}`), human.slice(0, 600));
+      assert.match(human, /> \*\*Next:\*\* /);
       // A path that is not absolute is refused before anything is generated or written.
       const bad = await call({ platform: 'android', language: 'python', mapId: 'explore-bank1', mapOutputDir: 'my-tests' });
       assert.equal(bad.isError, true);

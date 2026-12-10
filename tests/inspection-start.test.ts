@@ -428,6 +428,52 @@ describe('start_inspection_session: which build is installed, and the Android it
     assert.equal(api.requests.filter((x) => x.path === '/wd/hub/session').length, before);
   });
 
+  it('the sample app by its package: a skipped newest build is not installed, the newest other one is named', async () => {
+    const demo = (id: number, releaseVersion: string, buildVersion: string, uniqueName: string | null) =>
+      ({ ...shop(id, releaseVersion, buildVersion, uniqueName, 'com.experitest.ExperiBank') });
+    repoApps = [demo(50, '1.013', '1013', 'custom1'), demo(40, '1.3209', '3209', 'oldOne')];
+    const j = await start({ platform: 'android', app: 'cloud:com.experitest.ExperiBank/.LoginActivity' });
+    assert.equal(lastCaps.app, 'cloud:com.experitest.ExperiBank/.LoginActivity');
+    assert.equal(lastCaps['digitalai:appReleaseVersion'], '1.3209');
+    assert.equal(lastCaps['digitalai:appBuildVersion'], '3209');
+    assert.match(JSON.stringify(j.startNotes), /custom.*1\.3209/);
+    // Appium Grid: named by its unique name.
+    gridProject = true;
+    await start({ platform: 'android', app: 'cloud:com.experitest.ExperiBank/.LoginActivity' });
+    assert.equal(lastCaps.app, 'cloud:uniqueName=oldOne');
+    assert.equal(lastCaps['digitalai:appReleaseVersion'], undefined);
+    // The caller's own version is their choice.
+    gridProject = false;
+    await start({ platform: 'android', app: 'cloud:com.experitest.ExperiBank/.LoginActivity', appReleaseVersion: '1.013' });
+    assert.equal(lastCaps['digitalai:appReleaseVersion'], '1.013');
+  });
+
+  it('excludeSerials leaves phones out of the default query, after the learned minimums; a caller query is untouched', async () => {
+    const { createInspectionSession } = await import('../src/api/webdriver.js');
+    setAccessLevelOverrideForTests('cloud-admin');
+    const s = await createInspectionSession({ platform: 'android', excludeSerials: ["BA'D1"] });
+    handles.push(s.handle);
+    assert.match(String(lastCaps['digitalai:deviceQuery']), /^@os='android' and @category='PHONE'.* and @serialnumber!='BAD1'$/);
+    const t = await createInspectionSession({ platform: 'android', deviceQuery: "@os='android'", excludeSerials: ['BAD1'] });
+    handles.push(t.handle);
+    assert.equal(lastCaps['digitalai:deviceQuery'], "@os='android'");
+  });
+
+  it('Appium Grid: a version no build has is refused before a busy pinned device is looked at', async () => {
+    gridProject = true;
+    deviceCategory = 'PHONE'; // the device list answers: Pixel 7 US-1 is In Use
+    repoApps = [shop(30, '3.0', '300', 'shop-3'), shop(20, '2.0', '200', 'shop-2')];
+    setAccessLevelOverrideForTests('cloud-admin');
+    try {
+      const r = await tools.call('start_inspection_session', { platform: 'android', device: 'Pixel 7 US-1', app: 'cloud:com.example.shop/.Main', appReleaseVersion: '9.9' });
+      assert.equal(r.res.isError, true);
+      assert.match(r.text, /No build of com\.example\.shop in this project has release version 9\.9/);
+      assert.doesNotMatch(r.text, /In Use/);
+    } finally {
+      deviceCategory = null;
+    }
+  });
+
   it('Appium Server: the version capabilities are sent as before and the repository is not read', async () => {
     repoApps = [shop(30, '3.0', '300', 'shop-3'), shop(20, '2.0', '200', 'shop-2')];
     const before = api.requests.filter((r) => r.path === '/api/v1/applications').length;

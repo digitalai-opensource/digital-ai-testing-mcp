@@ -13,7 +13,7 @@
 import { describe, it, beforeAll, afterAll, afterEach } from 'vitest';
 import assert from 'node:assert/strict';
 import AdmZip from 'adm-zip';
-import { registerReportingTools, mergeReportLists, webUserTwin, defaultGroupOrder } from '../src/tools/reporting-tools.js';
+import { registerReportingTools, mergeReportLists, webUserTwin, defaultGroupOrder, utcDayCoverage } from '../src/tools/reporting-tools.js';
 import type { TestReport } from '../src/types/digital-ai.js';
 import { clearReporterProjectNameCacheForTests } from '../src/api/reporter-projects.js';
 import { formatGroupedTestReports } from '../src/utils/response-formatter.js';
@@ -132,6 +132,9 @@ beforeAll(async () => {
       if (userProp === 'digitalai:user') {
         const keys: string[] = req.json.keys ?? [];
         return { count: 1, data: [{ test_id: 62, name: 'web', status: 'Failed', start_time: new Date(NOW).toISOString(), ...(keys.includes('user') && { user: null }), ...(keys.includes('digitalai:user') && { 'digitalai:user': 'me@x.io' }) }] };
+      }
+      if (req.json.searchValue === 'with_files') {
+        return { count: 1, data: [{ test_id: 70, name: 'with_files', status: 'Passed', start_time: new Date(NOW).toISOString(), attachment_count: 4, attachments_size: 30_400_000 }] };
       }
       if ((req.json.filter ?? []).some((f: { operator: string }) => f.operator === '>')) {
         return reply(400, { status: 'ERROR', message: 'Failed to retrieve data. Please check log for details.' });
@@ -473,6 +476,30 @@ describe('get_daily_execution_trend partial bucket', () => {
     assert.match((await tools.call('get_daily_execution_trend', { lookbackDays: 14, maxRecords: 100, outputFormat: 'human' })).text, /\(partial\) \d{4}-\d\d-\d\d: the scan stopped at maxRecords inside it/);
     const full = await tools.callJson('get_daily_execution_trend', { lookbackDays: 2, maxRecords: 5000 });
     assert.equal(full.partialBucket, undefined);
+    // The window starts 48 h back at this time of day, so its first day holds only the runs after that moment.
+    const fullBuckets = full.buckets as Array<{ date: string; partial?: boolean }>;
+    assert.equal(full.windowStartBucket, fullBuckets[0].date);
+    assert.equal(fullBuckets[0].partial, true);
+    assert.ok(fullBuckets.slice(1).every((b) => !b.partial));
+    assert.match(String(full.windowStartNote), /is partial: the window starts at \d{4}-\d\d-\d\dT\d\d:\d\dZ, inside that day/);
+  });
+
+  it('find_latest_test_for_name says list attachment counts can lag and names the tools with the current ones', async () => {
+    const r = await tools.callJson('find_latest_test_for_name', { name: 'with_files' });
+    assert.equal(r.attachment_count, 4);
+    assert.match(String(r.attachmentNote), /can lag behind the report itself; get_test_report or list_test_attachments give the current numbers/);
+    const { text } = await tools.call('find_latest_test_for_name', { name: 'with_files', outputFormat: 'human' });
+    assert.match(text, /can lag behind the report itself/);
+    const tool = (await tools.client.listTools()).tools.find((t) => t.name === 'list_test_reports')!;
+    assert.match(String(tool.description), /attachment_count \/ attachments_size on list records .* can lag/);
+  });
+
+  it('utcDayCoverage names the first and last UTC days a range covers in part', () => {
+    const now = Date.parse('2026-12-09T17:33:00Z');
+    assert.deepEqual(utcDayCoverage(Date.parse('2026-12-02T05:00:00Z'), undefined, now).partialDays, [
+      { date: '2026-12-02', covers: 'only runs from 05:00Z' }, { date: '2026-12-09', covers: 'only runs until 17:33Z (the day is not over)' }]);
+    assert.deepEqual(utcDayCoverage(Date.parse('2026-12-02T00:00:00Z'), Date.parse('2026-12-05T00:00:00Z'), now).partialDays, []);
+    assert.equal(utcDayCoverage(Date.parse('2026-12-02T00:00:00Z'), Date.parse('2026-12-05T00:00:00Z'), now).note, '"date" groups are UTC days.');
   });
 });
 
@@ -833,6 +860,16 @@ describe('get_grouped_test_reports for a time range (the reporter cannot filter 
     assert.match(JSON.parse(r.text).range, /^runs started from .* before .*Z$/);
     await t.call('get_grouped_test_reports', { groupBy: ['device.os'], startDate: from, endDate: new Date(NOW + 24 * HOUR).toISOString() });
     assert.deepEqual(grouped().at(-1)!.filter!.map((f) => f.operator), ['>=']);
+  });
+
+  it('a grouping by date says the days are UTC days and names the ones the range covers in part', async () => {
+    const r = await t.call('get_grouped_test_reports', { groupBy: ['date'], startDate: '2026-11-01T19:52:00Z', endDate: '2026-11-08T00:00:00Z', outputFormat: 'json' });
+    assert.notEqual(r.res.isError, true, r.text);
+    const out = JSON.parse(r.text);
+    assert.deepEqual(out.partialDays, [{ date: '2026-11-01', covers: 'only runs from 19:52Z' }], 'an end at UTC midnight ends the day before it in full');
+    assert.match(out.note, /"date" groups are UTC days\. Partial: 2026-11-01 \(only runs from 19:52Z\)/);
+    const other = await t.call('get_grouped_test_reports', { groupBy: ['device.os'], days: 2, outputFormat: 'json' });
+    assert.equal(JSON.parse(other.text).partialDays, undefined, 'only a grouping by date');
   });
 
   it('a range with no run answers with zero and asks the platform for no counts; the other calls are refused with the reason', async () => {

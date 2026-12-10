@@ -187,9 +187,11 @@ export function progressMilestone(progress: string): string {
 /**
  * Waits until the run ends, or a new screen is recorded once at least `minMs` has passed, or `ms` passes. A new screen
  * alone used to end the wait, so a 40-screen crawl took 54 status calls, several in the same minute; the end of the
- * run still answers at once. `minMs` defaults to half the wait, at most 30 s. `stepMs` is a test seam.
+ * run still answers at once. `minMs` defaults to 80% of the wait, at most MILESTONE_MIN_WAIT_MS (with 30 s, a busy
+ * 30-minute crawl still took 43 calls of 60 s). `stepMs` is a test seam.
  */
-export async function waitForMilestone(job: () => { status: string; progress: string }, ms: number, stepMs = 1000, minMs = Math.min(ms / 2, 30_000)): Promise<void> {
+export const MILESTONE_MIN_WAIT_MS = 48_000;
+export async function waitForMilestone(job: () => { status: string; progress: string }, ms: number, stepMs = 1000, minMs = Math.min(ms * 0.8, MILESTONE_MIN_WAIT_MS)): Promise<void> {
   const was = progressMilestone(job().progress);
   const started = Date.now();
   const until = started + ms;
@@ -629,7 +631,7 @@ export function registerExplorationTools(server: McpServer): void {
       cancel: z.boolean().optional().describe('Stop the exploration.'),
       detail: z.enum(['summary', 'full']).optional().describe('When done: summary (default) cuts long lists per screen and says how many were left out; full = the whole map (can be very large).'),
       screen: z.string().optional().describe('With jobId: ONE screen in full (routes, checks, locators, what was not tapped and why), by its title; a part of the title works when it names one screen. Use it instead of detail: "full" on a large map.'),
-      waitSeconds: z.number().int().min(1).max(60).optional().describe('While it runs: wait up to this many seconds before answering: the end of the run answers at once, a new screen only after half the wait (one call instead of many quick checks; tap counts alone do not end the wait).'),
+      waitSeconds: z.number().int().min(1).max(60).optional().describe('While it runs: wait up to this many seconds before answering: the end of the run answers at once, a new screen only after most of the wait (one call instead of many quick checks; tap counts alone do not end the wait).'),
       outputFormat: outputFormatParam,
     },
     async ({ jobId, app, cancel, detail, screen, waitSeconds, outputFormat }) => {

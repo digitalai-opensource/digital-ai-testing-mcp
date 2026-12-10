@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { pinByVersion } from '../api/app-builds.js';
+import { getMyAccountInfo } from '../api/users.js';
 import { caseInsensitiveEnum } from '../utils/schema.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { secondsSinceReleased,
@@ -99,7 +101,8 @@ import { recommendLocators, formatRecommendation } from '../utils/locator-recomm
 // Server only: the Appium Grid rejects it ("Locator Strategy '-ios predicate string' is not supported for this
 // session") — use xpath or accessibility id there.
 // '-android uiautomator' is UiAutomator2's UiSelector locator (e.g. 'new UiSelector().resourceIdMatches(".*login")') —
-// regex / partial matches xpath can't express cheaply. Android on Appium Server only.
+// regex / partial matches xpath can't express cheaply. Android on Appium Server only. Deprecated upstream (the driver
+// warns and says it will eventually stop working), so it is accepted but described as a last resort.
 const LOCATOR_STRATEGIES = ['xpath', 'id', 'accessibility id', 'class name', '-ios predicate string', '-android uiautomator', 'css selector'] as const;
 type LocatorStrategy = (typeof LOCATOR_STRATEGIES)[number];
 
@@ -527,6 +530,17 @@ export function registerInspectionTools(server: McpServer): void {
         return { content: [{ type: 'text' as const, text: `Error: automotiveProjection runs on phones only, and this deviceQuery asks for @category='${queryCategory}'. Use @category='PHONE' (a foldable is category FOLDABLE, not PHONE).` }], isError: true };
       }
       try {
+        // Appium Grid: a version no build of the app has is refused before any device is looked at (otherwise a busy
+        // pinned device answered first and the real reason came only on the retry). Appium Server reads the version
+        // capabilities itself and refuses at once, so the repository is not read there.
+        const versionRef = args.appReleaseVersion || args.appBuildVersion ? parseCloudAppRef(args.app) : undefined;
+        if (versionRef?.kind === 'package') {
+          const project = await getMyAccountInfo().then((a) => a.project).catch(() => undefined);
+          if (project?.isAppiumOss === false) {
+            const pin = pinByVersion(versionRef, await buildsForRef(args.platform ?? 'android', versionRef, project.id), { releaseVersion: args.appReleaseVersion, buildVersion: args.appBuildVersion });
+            if (pin.status === 'no-match' || pin.status === 'no-unique-name') return { content: [{ type: 'text' as const, text: `Error: ${pin.message}` }], isError: true };
+          }
+        }
         // Device pinning: resolve to the serial and use an exact @serialNumber query
         // (routes to the requested device). Fail fast when the
         // device is not Available instead of burning a 120 s allocation timeout.
@@ -1007,7 +1021,8 @@ export function registerInspectionTools(server: McpServer): void {
     'works on the Grid too), "-ios predicate string" (iOS on Appium Server projects only — NSPredicate such as ' +
     '"type == \'XCUIElementTypeButton\' AND label == \'Login\'"; the Appium Grid rejects it), "-android uiautomator" ' +
     '(Android on Appium Server — a UiSelector such as \'new UiSelector().resourceIdMatches(".*login")\' or ' +
-    '\'new UiSelector().textContains("Pay")\', for partial / regex matches), "class name" (by widget ' +
+    '\'new UiSelector().textContains("Pay")\', for partial / regex matches; deprecated upstream and will eventually stop ' +
+    'working, so prefer xpath contains() in new tests), "class name" (by widget ' +
     'type, often returns many), "xpath" (most flexible, slowest — attribute matches only, never positional [1]/[2]), ' +
     '"css selector" (ONLY inside a WEBVIEW context — see webview_context). ' +
     'Prefer them in that order and copy the strategy you used into the generated test. Attributes are fetched for the first ' +

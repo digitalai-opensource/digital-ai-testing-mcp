@@ -187,3 +187,22 @@ describe('collapseAlike: untapped controls that differ only by a number are one 
     assert.deepEqual(collapseAlike(list).map((n) => n.label), list.map((n) => n.label));
   });
 });
+
+describe('a screen with no title of its own', () => {
+  it('is named after the route that reached it, and still recognised as the untitled screen it is', async () => {
+    const { titleFromRoute } = await import('../src/api/map-recorder.js');
+    const m = fresh();
+    const rec = createRecorder({ manifest: m, platform: 'android', allowWritePaths: false, domains: null, inApp: () => true });
+    // Only control texts on it: a chip (a clickable container with its text in a child) and a Back button.
+    const chip = (t: string, id: string) => `<android.view.View class="android.view.View" package="com.example.app" resource-id="com.example.app:id/${id}" bounds="[20,1800][400,1900]" clickable="true" enabled="true"><android.widget.TextView class="android.widget.TextView" package="com.example.app" text="${t}" bounds="[40,1820][380,1880]" clickable="false" enabled="true"/></android.view.View>`;
+    const chat = read(A(chip('Check my orders', 'chip.orders') + button('Back', 'back', 80)));
+    const step = { label: 'Chat with us Our assistant, available every day', locator: { using: 'id' as const, value: 'com.example.app:id/help.chat' } };
+    const s = rec.record(chat, [step]);
+    assert.equal(s.title, 'Chat with us Our assistant, available…');
+    assert.equal(s.rawTitle, '(untitled screen)');
+    assert.equal(rec.known(chat), s);
+    assert.equal(titleFromRoute('Short label'), 'Short label');
+    // At the start screen there is no route: it stays untitled.
+    assert.equal(createRecorder({ manifest: fresh(), platform: 'android', allowWritePaths: false, domains: null, inApp: () => true }).record(chat, []).title, '(untitled screen)');
+  });
+});

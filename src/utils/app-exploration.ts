@@ -77,6 +77,10 @@ export interface ScreenElement {
   selected?: true;
   /** What an iOS text field holds (its value attribute): its label stays when its content changes. */
   value?: string;
+  /** Inside a tappable element: the words of a chip, a button or a field, never a screen's title when another text is. */
+  inTappable?: true;
+  /** Marked as a heading (Android heading="true", iOS traits holding Header): the screen's own name. */
+  heading?: true;
 }
 
 /** An XML attribute value as the app shows it: entities decoded, numeric references too (iOS writes line breaks as &#13;). */
@@ -183,6 +187,12 @@ export function parseScreen(xml: string, platform: ExplorePlatform, opts: { keep
     for (const s of stack) s.desc.add(short);
     const scroller = [...stack].reverse().find((s) => s.scroll);
     if (scroller) el.inScroll = true;
+    // A control, not a clickable screen-sized container (some apps make a whole page clickable): its texts are still
+    // the page's.
+    const area = (b: ScreenElement['bounds']) => (b ? Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]) : 0);
+    const screenArea = area(out[0]?.bounds ?? null);
+    if (stack.some((s) => s.el?.clickable && !(screenArea && area(s.el.bounds) >= screenArea * 0.4))) el.inTappable = true;
+    if (platform === 'android' ? attr(attrs, 'heading') === 'true' : /\bHeader\b/.test(attr(attrs, 'traits') ?? '')) el.heading = true;
     if (visible) shape.set(el, { parent: stack[stack.length - 1], scroller });
     if (visible && selectedMark(platform, type, attrs)) {
       if (el.clickable) el.selected = true;
@@ -1282,12 +1292,27 @@ export function distinctTitle(elements: ScreenElement[], title: string, taken: S
   for (let n = 2; ; n++) if (!taken.has(`${title} (${n})`)) return `${title} (${n})`;
 }
 
+/** A text that is only an e-mail address: the signed-in account shown on a screen, never the screen's name. */
+const ONLY_EMAIL = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+
+/**
+ * A screen's title, in this order: the navigation bar's title; a text marked as a heading; the first short text that is
+ * not part of a tappable element; and only when the screen has no such text, the first short text of a list row (an iOS
+ * table drawn without its navigation bar). The words of a chip, a button or a field are a control's, not the screen's:
+ * a chat screen whose top bar shows only a logo was titled after its first suggestion chip ("Check my balances"). Such
+ * a screen is untitled here; the map names it after the route that reached it. A text that is only an e-mail address
+ * is never a title (an account screen was titled with the signed-in user's address).
+ */
 export function screenTitle(elements: ScreenElement[]): string {
-  const nav = elements.find((e) => e.inNavigation === 'navbar' && e.text && /StaticText|TextView|Title/.test(e.type));
   // A row's accessory image name is no part of a title ("Controls chevron" on iOS 26).
   const clean = (s: string) => s.replace(ACCESSORY, '').trim() || s;
+  const usable = (t: string | null | undefined): t is string => !!t && !ONLY_EMAIL.test(t.trim());
+  const nav = elements.find((e) => e.inNavigation === 'navbar' && usable(e.text) && /StaticText|TextView|Title/.test(e.type));
   if (nav?.text) return clean(nav.text);
-  const text = elements.find((e) => e.text && e.text.length >= 2 && e.text.length <= 40 && !e.clickable && !/EditText|TextField/.test(e.type));
+  const heading = elements.find((e) => e.heading && usable(e.text) && e.text!.length <= 60 && !/EditText|TextField/.test(e.type));
+  if (heading?.text) return clean(heading.text);
+  const short = (e: ScreenElement) => usable(e.text) && e.text!.length >= 2 && e.text!.length <= 40 && !e.clickable && !/EditText|TextField/.test(e.type);
+  const text = elements.find((e) => short(e) && !e.inTappable) ?? elements.find((e) => short(e) && (e.inList || !!e.row));
   return text?.text ? clean(text.text) : '(untitled screen)';
 }
 

@@ -28,6 +28,13 @@ export interface Recommendation {
   alternatives?: Array<{ strategy: string; selector: string; note?: string }>;
 }
 
+/**
+ * UiSelector (-android uiautomator) is deprecated upstream: the UiAutomator2 driver warns once per session and says these
+ * locators will eventually stop working, because the classes behind them are being removed from Android. It still
+ * works on this cloud's Appium versions, so it is accepted and kept as a last resort, never the first suggestion.
+ */
+export const UISELECTOR_DEPRECATED = 'Deprecated upstream (it will eventually stop working): prefer the XPath above in new tests.';
+
 /** XPath string literal, or null when the value holds both quote kinds (no XPath 1.0 literal can express it). */
 export function xpathLiteral(v: string): string | null {
   if (!v.includes("'")) return `'${v}'`;
@@ -69,7 +76,7 @@ export function recommendLocators(elements: LocatorElement[], platform: 'android
       const l = androidIdLocator(e.resourceId);
       const r: Recommendation = { strategy: l.using === 'id' ? 'id' : 'xpath', selector: l.value, matches: ids.get(e.resourceId) ?? 1 };
       if (l.using !== 'id' && !e.resourceId.includes('"')) {
-        r.alternatives = [{ strategy: '-android uiautomator', selector: `new UiSelector().resourceId("${e.resourceId}")` }];
+        r.alternatives = [{ strategy: '-android uiautomator', selector: `new UiSelector().resourceId("${e.resourceId}")`, note: UISELECTOR_DEPRECATED }];
       }
       rungs.push(r);
     }

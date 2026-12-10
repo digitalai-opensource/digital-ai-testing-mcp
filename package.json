@@ -52,6 +52,7 @@
     "test:device-tools": "vitest run tests/device-tools.test.ts",
     "test:log-view": "vitest run tests/log-view.test.ts",
     "test:device-health": "vitest run tests/device-health.test.ts",
+    "test:coverage-tools": "vitest run tests/coverage-tools.test.ts",
     "test:audio": "vitest run tests/audio.test.ts",
     "test:repository-tools": "vitest run tests/repository-tools.test.ts",
     "test:device-groups": "vitest run tests/api/device-groups.test.ts",

@@ -4,7 +4,7 @@
  */
 import { describe, it } from 'vitest';
 import assert from 'node:assert/strict';
-import { recommendLocators, formatRecommendation, xpathLiteral } from '../src/utils/locator-recommend.js';
+import { recommendLocators, formatRecommendation, xpathLiteral, UISELECTOR_DEPRECATED } from '../src/utils/locator-recommend.js';
 
 describe('recommendLocators — Android', () => {
   it('prefers a unique resource-id, then content-desc, then text', () => {
@@ -30,11 +30,11 @@ describe('recommendLocators — Android', () => {
     assert.match(formatRecommendation(r[2]), /matches 2 elements here — narrow it/);
   });
 
-  it('an id the app sets itself (no "<package>:id/") is recommended by @resource-id xpath, never id:, with UiSelector beside it', () => {
+  it('an id the app sets itself (no "<package>:id/") is recommended by @resource-id xpath, never id:, with UiSelector beside it marked deprecated', () => {
     const r = recommendLocators([{ resourceId: 'login.username', text: '' }, { resourceId: 'com.x:id/ok' }], 'android');
     assert.equal(r[0]?.strategy, 'xpath');
     assert.equal(r[0]?.selector, "//*[@resource-id='login.username']");
-    assert.deepEqual(r[0]?.alternatives, [{ strategy: '-android uiautomator', selector: 'new UiSelector().resourceId("login.username")' }]);
+    assert.deepEqual(r[0]?.alternatives, [{ strategy: '-android uiautomator', selector: 'new UiSelector().resourceId("login.username")', note: UISELECTOR_DEPRECATED }]);
     assert.match(formatRecommendation(r[0]), /xpath: \/\/\*\[@resource-id='login\.username'\]\n.*or: -android uiautomator: new UiSelector\(\)\.resourceId\("login\.username"\)/);
     assert.deepEqual(r[1], { strategy: 'id', selector: 'com.x:id/ok', matches: 1 });
   });

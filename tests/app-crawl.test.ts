@@ -1418,7 +1418,8 @@ describe('crawl order: cards that show a value come after the screen’s own but
 
 describe('progress text never shows an e-mail address', () => {
   it('a screen titled with the signed-in address is masked in every progress line and the stop reason', async () => {
-    const xml = home.replace('text="Home"', 'text="pat@example.com"');
+    // A text that is only the address is never a title (screenTitle); one that holds it can be.
+    const xml = home.replace('text="Home"', 'text="Signed in as pat@example.com"');
     phone.reads = 0; phone.failAfter = Infinity; phone.ios = false;
     phone.script = { source: () => xml, tap: () => undefined, back: () => undefined };
     const ticks: string[] = [];
@@ -1514,4 +1515,135 @@ describe('a list of options with one selected (a preferences screen): choosing a
     assert.ok((m.dataChanges ?? []).some((d) => d.route === first.label && /selection moved/.test(d.change)), JSON.stringify(m.dataChanges));
     assert.ok(m.taps >= 1);
   }, 120_000);
+});
+
+describe('a route already followed from a screen of the same kind is covered, not followed again', async () => {
+  const { coveredByKind, judgeStored, resumableRoutes } = await import('../src/api/app-crawl.js');
+  const A = (inner: string) => `<hierarchy><android.widget.FrameLayout class="android.widget.FrameLayout" package="com.example.app" bounds="[0,0][1080,2340]" clickable="false" enabled="true">${inner}</android.widget.FrameLayout></hierarchy>`;
+  const t = (x: string) => `<android.widget.TextView class="android.widget.TextView" package="com.example.app" text="${x}" bounds="[40,100][600,180]" clickable="false" enabled="true"/>`;
+  const b = (x: string, id: string, y: number) => `<android.widget.Button class="android.widget.Button" package="com.example.app" text="${x}" resource-id="com.example.app:id/${id}" bounds="[40,${y}][1040,${y + 100}]" clickable="true" enabled="true"/>`;
+
+  it('two accounts of one template: the second account’s Details and Statements are noted as covered, not left as routes', async () => {
+    // A made-up shop app: two order screens of one template, each with "Details" (a sheet) and "Track".
+    const pages: Record<string, string> = {
+      home: A(t('Your orders') + b('Order for Alex', 'order_alex', 400) + b('Order for Sam', 'order_sam', 600)),
+      alex: A(t('Order for Alex') + b('Details', 'details', 400) + b('Track', 'track', 600)),
+      sam: A(t('Order for Sam') + b('Details', 'details', 400) + b('Track', 'track', 600)),
+      details: A(t('Order details') + '<android.widget.ImageView class="android.widget.ImageView" package="com.example.app" bounds="[40,300][600,900]" clickable="false" enabled="true"/>'),
+      track: A(t('Tracking') + '<android.widget.ImageView class="android.widget.ImageView" package="com.example.app" bounds="[40,300][700,900]" clickable="false" enabled="true"/>'),
+    };
+    const stack = ['home'];
+    const taps: string[] = [];
+    phone.reads = 0; phone.failAfter = Infinity; phone.ios = false;
+    phone.script = {
+      source: () => pages[stack[stack.length - 1]],
+      tap: (loc) => { taps.push(loc); const to = /order_alex/.test(loc) ? 'alex' : /order_sam/.test(loc) ? 'sam' : /details/.test(loc) ? 'details' : /track/.test(loc) ? 'track' : undefined; if (to) stack.push(to); },
+      back: () => { if (stack.length > 1) stack.pop(); },
+    };
+    try {
+      const m = await exploreApp({ platform: 'android', appId: 'com.example.app', installed: true }, { maxScreens: 10, maxMinutes: 5, maxDepth: 3, allowWritePaths: true }, () => undefined, new AbortController().signal);
+      assert.deepEqual(m.screens.map((s) => s.title).sort(), ['Order details', 'Order for Alex', 'Order for Sam', 'Tracking', 'Your orders']);
+      const sam = m.screens.find((s) => s.title === 'Order for Sam')!;
+      assert.equal(sam.navigation.find((n) => n.label === 'Details')?.note, 'same as on "Order for Alex": leads to "Order details"');
+      assert.equal(sam.navigation.find((n) => n.label === 'Track')?.note, 'same as on "Order for Alex": leads to "Tracking"');
+      assert.equal(taps.filter((x) => /details/.test(x)).length, 1, 'Details was tapped once, from the first order');
+      assert.equal(m.frontier, undefined);
+      assert.deepEqual(resumableRoutes(m), []);
+      assert.match(m.stoppedBecause, /^finished/);
+    } finally { phone.script = undefined; }
+  }, 60_000);
+
+  // A stored map shaped like a run that ran out of time: the same route left open on four detail screens of one kind.
+  const route = (label: string, value: string, extra: Record<string, unknown> = {}) => ({ label, locator: { using: 'id', value }, ...extra });
+  const detail = (title: string, followed: boolean, pending = false) => ({
+    title, signature: `sig-${title}`, foreground: '.Main', elements: 35, path: [route(title, `row.${title}`)],
+    navigation: [route('Questions about this order?', 'detail.questions', followed ? { leadsTo: 'Help chat' } : {}), route('Back', 'topBar.back', { note: 'the way back' })],
+    notVisited: pending ? [{ label: 'Pending', kind: 'unknown', reason: 'a control whose effect is not known' }] : [],
+  });
+  const stored = () => ({
+    app: { platform: 'android', appId: 'com.example.app' }, device: { name: 'Phone', os: 'Android', version: '14' }, startedAt: '', taps: 0, notes: [],
+    stoppedBecause: 'the time budget (30 min) was reached', settings: { allowWritePaths: true, maxDepth: 4 },
+    screens: [
+      { title: 'Home', signature: 'home', foreground: '.Main', elements: 50, path: [], navigation: [], notVisited: [] },
+      detail('Coffee Shop', true, true), detail('Pizza Place', true),
+      { title: 'Help chat', signature: 'chat', foreground: '.Main', elements: 30, path: [], navigation: [], notVisited: [] },
+      detail('Book Store', false), detail('Grocer', false, true), detail('Bakery', false), detail('Taxi', false),
+      // Another kind of screen with the same label: not covered by the detail screens.
+      { title: 'Settings', signature: 'settings', foreground: '.Main', elements: 80, path: [], navigation: [route('Questions about this order?', 'settings.q'), route('Language', 'settings.lang'), route('Privacy', 'settings.privacy')], notVisited: [{ label: 'Name', kind: 'input', reason: 'a text field' }] },
+    ],
+    frontier: ['Book Store', 'Grocer', 'Bakery', 'Taxi'].map((screen) => ({ screen, label: 'Questions about this order?' })),
+  });
+
+  it('judgeStored marks a saved map’s covered routes, so they are no routes left (4 left at the time limit before)', () => {
+    const m = judgeStored(stored() as never);
+    for (const name of ['Book Store', 'Grocer', 'Bakery', 'Taxi']) {
+      const s = m.screens.find((x) => x.title === name)!;
+      assert.equal(s.navigation[0].note, 'same as on "Coffee Shop": leads to "Help chat"', name);
+    }
+    assert.deepEqual([...new Set(resumableRoutes(m).map((r) => r.screen))], ['Settings'], 'another kind of screen keeps its routes');
+    assert.match(m.stoppedBecause, /stopped short: 3 route\(s\) left .*\(the run listed 4; 4 were already followed from a screen of the same kind\)/);
+  });
+
+  it('list rows, tabs, the way back and a route that reached no mapped screen are never covered', () => {
+    const m = stored() as never as Parameters<typeof coveredByKind>[0];
+    const s = m.screens.find((x) => x.title === 'Book Store')!;
+    assert.equal(coveredByKind(m, s, { ...s.navigation[0], template: 'row:x' }), undefined);
+    assert.equal(coveredByKind(m, s, { ...s.navigation[0], tab: true }), undefined);
+    assert.equal(coveredByKind(m, s, s.navigation[1]), undefined);
+    m.screens = m.screens.filter((x) => x.title !== 'Help chat');
+    assert.equal(coveredByKind(m, s, s.navigation[0]), undefined);
+  });
+});
+
+describe('a resume after a run that ended on a troubled phone', async () => {
+  const { createInspectionSession } = await import('../src/api/webdriver.js');
+  beforeEach(() => { phone.reads = 0; phone.failAfter = Infinity; phone.ios = false; phone.script = undefined; vi.mocked(createInspectionSession).mockClear(); });
+  const earlier = () => ({
+    app: { platform: 'android', appId: 'com.example.app', source: 'installed' }, device: { name: 'Old Phone', os: 'Android', version: '13', serial: 'BAD1' },
+    startedAt: '', taps: 0, stoppedBecause: 'the phone did not respond after 1 screen(s)', screens: [],
+    notes: ['The run ended early on Old Phone: timeout. The phone did not respond; a resume uses another phone.'],
+  });
+
+  it('says it waits for another phone (not the earlier one first) and leaves that phone out of the query', async () => {
+    const said: string[] = [];
+    await exploreApp({ platform: 'android', appId: 'com.example.app', installed: true }, { maxScreens: 1, maxMinutes: 5, maxDepth: 1, allowWritePaths: false, resume: earlier() as never }, (x) => said.push(x), new AbortController().signal);
+    const start = said.find((l) => /starting a session/.test(l)) ?? '';
+    assert.notMatch(start, /the earlier run's Old Phone first/);
+    assert.match(start, /any free Android phone \(not the earlier run's Old Phone/);
+    const asked = vi.mocked(createInspectionSession).mock.calls[0][0] as { deviceQuery?: string; excludeSerials?: string[] };
+    assert.equal(asked.deviceQuery, undefined, 'the default query, so the learned OS minimums still apply');
+    assert.deepEqual(asked.excludeSerials, ['BAD1']);
+  }, 60_000);
+
+  it('the earlier phone is asked for first when it was not the trouble', async () => {
+    const said: string[] = [];
+    await exploreApp({ platform: 'android', appId: 'com.example.app', installed: true }, { maxScreens: 1, maxMinutes: 5, maxDepth: 1, allowWritePaths: false, resume: { ...earlier(), notes: [] } as never }, (x) => said.push(x), new AbortController().signal);
+    assert.ok(said.some((l) => /\(the earlier run's Old Phone first\)/.test(l)), said.join(' | '));
+    assert.equal((vi.mocked(createInspectionSession).mock.calls[0][0] as { deviceQuery?: string }).deviceQuery, "@serialnumber='BAD1'");
+  }, 60_000);
+
+  it('a start without the troubled phone that cannot be made falls back to any phone', async () => {
+    vi.mocked(createInspectionSession).mockRejectedValueOnce(new Error('Session creation failed: HTTP 500: No available device matching the query'));
+    const m = await exploreApp({ platform: 'android', appId: 'com.example.app', installed: true }, { maxScreens: 1, maxMinutes: 5, maxDepth: 1, allowWritePaths: false, resume: earlier() as never }, () => undefined, new AbortController().signal);
+    assert.equal((vi.mocked(createInspectionSession).mock.calls[1][0] as { deviceQuery?: string }).deviceQuery, undefined);
+    assert.ok(m.notes.some((n) => /A phone other than the earlier run's Old Phone could not be started/.test(n)), m.notes.join(' | '));
+    assert.equal((vi.mocked(createInspectionSession).mock.calls[1][0] as { excludeSerials?: string[] }).excludeSerials, undefined);
+  }, 60_000);
+});
+
+describe('progress never ends with a bare colon', () => {
+  it('a tap before any activity is named (the login submit) prints the counts alone', async () => {
+    const A = (inner: string) => `<hierarchy><android.widget.FrameLayout class="android.widget.FrameLayout" package="com.example.app" bounds="[0,0][1080,2340]" clickable="false" enabled="true">${inner}</android.widget.FrameLayout></hierarchy>`;
+    const login = A(`<android.widget.TextView class="android.widget.TextView" package="com.example.app" text="Banking" bounds="[40,100][600,180]" clickable="false" enabled="true"/><android.widget.EditText class="android.widget.EditText" package="com.example.app" resource-id="com.example.app:id/user" text="Username" bounds="[40,300][1040,400]" clickable="true" enabled="true"/><android.widget.EditText class="android.widget.EditText" package="com.example.app" resource-id="com.example.app:id/pass" text="Password" password="true" bounds="[40,450][1040,550]" clickable="true" enabled="true"/><android.widget.Button class="android.widget.Button" package="com.example.app" resource-id="com.example.app:id/signin" text="Sign In" bounds="[40,600][1040,700]" clickable="true" enabled="true"/>`);
+    const home = A(`<android.widget.TextView class="android.widget.TextView" package="com.example.app" text="Accounts" bounds="[40,100][600,180]" clickable="false" enabled="true"/>`);
+    let at = 'login';
+    const lines: string[] = [];
+    phone.reads = 0; phone.failAfter = Infinity; phone.ios = false;
+    phone.script = { source: () => (at === 'login' ? login : home), tap: (loc) => { if (/signin/.test(loc)) at = 'home'; }, back: () => undefined };
+    try {
+      await exploreApp({ platform: 'android', appId: 'com.example.app', installed: true }, { maxScreens: 5, maxMinutes: 5, maxDepth: 1, allowWritePaths: false, login: { username: 'u', password: 'p', source: 'the saved test login t' } }, (x) => lines.push(x), new AbortController().signal);
+    } finally { phone.script = undefined; }
+    assert.ok(lines.some((l) => /^\d+ screen\(s\), 1 tap\(s\)$/.test(l)), lines.join(' | '));
+    assert.ok(!lines.some((l) => /:\s*$/.test(l)), lines.join(' | '));
+  }, 60_000);
 });
