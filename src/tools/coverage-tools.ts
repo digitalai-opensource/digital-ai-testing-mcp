@@ -71,8 +71,11 @@ export function registerCoverageTools(server: McpServer): void {
             .map(([region, count]) => ({ region, count })),
           untestedOsValues: untestedOs,
           untestedModelCount: untestedModels.length,
-          untestedModels: untestedShown.map((model) => ({ model, inventoryCount: invByModel[model] })),
-          ...(untestedModels.length > untestedShown.length ? { untestedModelsTruncated: true } : {}),
+          // Only when the model grouping answered: without it every model would be listed as untested.
+          ...(testedModels.size > 0 ? {
+            untestedModels: untestedShown.map((model) => ({ model, inventoryCount: invByModel[model] })),
+            ...(untestedModels.length > untestedShown.length ? { untestedModelsTruncated: true } : {}),
+          } : {}),
           // byModel lists the 20 models with the most devices: say so, so "untested 0" is not read as every model listed.
           modelsTotal: Object.keys(invByModel).length,
           ...(Object.keys(invByModel).length > 20 ? { byModelTruncated: true } : {}),

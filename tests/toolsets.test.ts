@@ -226,6 +226,28 @@ describe('MCP_TOOLSETS=reporting → placeholders that load themselves', () => {
     assert.deepEqual(parseToolsetSelection('core,internal').unknown, [], '"internal" is a valid toolset name');
   });
 
+  it('create_poc: web sessions are turned off by a tool step; the Appium version, virtual and shared devices are console steps for the operator', async () => {
+    const { client } = await boot('all,internal');
+    const base = { customerName: 'Acme', region: 'US2', salesforceUrl: 'https://example.com/opp', endDate: '2027-01-31',
+      users: [{ email: 'a@example.com', firstName: 'A', lastName: 'B', role: 'User' }] };
+    const call = async (args: Record<string, unknown>) => {
+      const r = (await client.callTool({ name: 'create_poc', arguments: { ...base, ...args } })) as { isError?: boolean; content: Array<{ text?: string }> };
+      return { isError: r.isError, text: r.content[0].text ?? '' };
+    };
+    const all = await call({ appiumServerVersion: '3.5.2', disableFeatures: ['web-sessions', 'virtual-devices', 'shared-devices'] });
+    assert.notEqual(all.isError, true, all.text.slice(0, 300));
+    assert.match(all.text, /Automation Type  : Appium Server \(appiumOSS: true\), default version 3\.5\.2/);
+    assert.match(all.text, /STEP 11 — Turn off web \(browser\) sessions[\s\S]*maxConcurrentBrowserSessions: 0/);
+    assert.match(all.text, /STEP 12 — Settings only the web console can change[\s\S]*Default Appium Server version: 3\.5\.2[\s\S]*Virtual devices[\s\S]*Shared devices/);
+    const plain = await call({});
+    assert.doesNotMatch(plain.text, /STEP 11|STEP 12/, 'no extra steps unless asked');
+    const consoleOnly = await call({ disableFeatures: ['shared-devices'] });
+    assert.match(consoleOnly.text, /STEP 11 — Settings only the web console can change/);
+    const grid = await call({ automationType: 'appium-grid', appiumServerVersion: '3.5.2' });
+    assert.equal(grid.isError, true);
+    assert.match(grid.text, /appiumServerVersion is for Appium Server projects/);
+  });
+
   it('the project workflows find their tools on the real server (2.5.2 refused every one: "16 required tools are not registered")', async () => {
     const { client } = await boot(undefined);
     const r = (await client.callTool({ name: 'setup_project', arguments: { projectName: 'Team A' } })) as { isError?: boolean; content: Array<{ text?: string }> };

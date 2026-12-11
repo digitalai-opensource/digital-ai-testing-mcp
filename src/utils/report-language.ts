@@ -115,6 +115,8 @@ interface Lang {
   runIds: Set<number>;
   perf: Set<string>;
   perfCount: number;
+  /** Whether a stored value of this language was read test by test (at most MAX_LANGUAGE_VALUES are). */
+  read: boolean;
 }
 
 type Standing = 'Baseline' | 'At parity' | 'Partial' | 'Gap' | 'Not known';
@@ -128,7 +130,7 @@ export function buildLanguageCoverage(i: LanguageCoverageInput): RecipeResult {
   const langs = new Map<string, Lang>();
   const lang = (code: string): Lang => {
     let l = langs.get(code);
-    if (!l) { l = { code, spellings: new Set(), counts: emptyCounts(), layers: new Map(), scanRuns: 0, tests: new Set(), scanned: new Set(), runIds: new Set(), perf: new Set(), perfCount: 0 }; langs.set(code, l); }
+    if (!l) { l = { code, spellings: new Set(), counts: emptyCounts(), layers: new Map(), scanRuns: 0, tests: new Set(), scanned: new Set(), runIds: new Set(), perf: new Set(), perfCount: 0, read: false }; langs.set(code, l); }
     return l;
   };
 
@@ -153,6 +155,7 @@ export function buildLanguageCoverage(i: LanguageCoverageInput): RecipeResult {
     if (!code) continue;
     const l = lang(code);
     l.spellings.add(v.value);
+    l.read = true;
     for (const r of v.rows) {
       if (!r.counts.total) continue;
       const name = r.values[0] == null ? '(no name)' : testFamily(r.values[0]);
@@ -182,7 +185,9 @@ export function buildLanguageCoverage(i: LanguageCoverageInput): RecipeResult {
 
   const covered = (mine: Set<string>, theirs: Set<string>) => [...theirs].filter((x) => mine.has(x)).length;
   const cell = (l: Lang, k: (typeof KINDS)[number]): number | null => {
-    if (!base) return null;
+    // A language none of whose stored values was read test by test (over MAX_LANGUAGE_VALUES) has no tests to compare:
+    // not known, never a gap.
+    if (!base || !l.read) return null;
     const [mine, theirs] = k === 'Function tests' ? [l.tests, base.tests] : k === 'Accessibility scans' ? [l.scanned, base.scanned] : [l.perf, base.perf];
     return theirs.size ? share(covered(mine, theirs), theirs.size) : null;
   };

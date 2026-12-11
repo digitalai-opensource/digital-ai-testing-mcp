@@ -137,6 +137,7 @@ export function registerDebugTools(server: McpServer): void {
       rdbPath: z.string().optional().describe(
         'Absolute path to the directory containing the rdb binary — the folder rdb extracts to ' +
         '(e.g. C:/tools/rdb/SeeTestRemoteDebugging on Windows, ~/tools/rdb/SeeTestRemoteDebugging on macOS). ' +
+        'Without it the macOS script also looks in /Applications/SeeTestRemoteDebugging (Digital.ai\'s Mac installer) and on PATH. ' +
         'If provided, the download/extract guide is skipped. Use this for returning users who already have rdb installed.'
       ),
       outputFormat: outputFormatParam,
@@ -278,7 +279,16 @@ export function registerDebugTools(server: McpServer): void {
               'fi',
             ] : []),
             `if [ -z "$KEY" ]; then echo "${noKey}" >&2; exit 1; fi`,
-            `"${scriptBinaryPath}" start-remote-debug \\`,
+            ...(rdbPath ? [`RDB="${scriptBinaryPath}"`] : [
+              "# rdb from the zip (~/tools/rdb), from Digital.ai's Mac installer (/Applications), else from PATH.",
+              'RDB=""',
+              'for c in "$HOME/tools/rdb/SeeTestRemoteDebugging/rdb" "/Applications/SeeTestRemoteDebugging/rdb"; do',
+              '    if [ -x "$c" ]; then RDB="$c"; break; fi',
+              'done',
+              'if [ -z "$RDB" ]; then RDB=$(command -v rdb 2>/dev/null); fi',
+              'if [ -z "$RDB" ]; then echo "rdb was not found in ~/tools/rdb/SeeTestRemoteDebugging, /Applications/SeeTestRemoteDebugging or on PATH. Ask for the script again with rdbPath set to the folder that holds rdb." >&2; exit 1; fi',
+            ]),
+            '"$RDB" start-remote-debug \\',
             `    --url ${baseUrl} \\`,
             '    --access-key "$KEY" \\',
             `    --serial-number ${serial}`,
@@ -328,7 +338,7 @@ export function registerDebugTools(server: McpServer): void {
             lines.push('  # 3. Check the project root (for teams that vendor the binary)');
             lines.push('  Test-Path ".\\rdb.exe"');
           } else {
-            lines.push('  which rdb 2>/dev/null || find ~/tools /usr/local/bin -name "rdb" 2>/dev/null | head -3');
+            lines.push('  which rdb 2>/dev/null || find ~/tools /Applications/SeeTestRemoteDebugging /usr/local/bin -name "rdb" 2>/dev/null | head -3');
           }
           lines.push('');
           lines.push('If you do not have local shell access, ask the user:');
@@ -359,6 +369,7 @@ export function registerDebugTools(server: McpServer): void {
             lines.push('Suggested location: ~/tools/rdb/');
             lines.push('After extracting, you should have: ~/tools/rdb/SeeTestRemoteDebugging/');
             lines.push('  (SeeTestRemoteDebugging is the Digital.ai Remote Debug Bridge folder — the name is set by the installer)');
+            lines.push('If you used Digital.ai\'s Mac installer instead, rdb is in /Applications/SeeTestRemoteDebugging: the script finds it there too.');
           }
           lines.push('');
 

@@ -43,6 +43,16 @@ describe('buildLanguageCoverage', () => {
     transactions: [],
   };
 
+  it('a language none of whose stored values was read test by test is "Not known", never a gap', () => {
+    const r = buildLanguageCoverage({ ...base, bySerial: [], valuesNotRead: 1,
+      byLanguage: [lrow(['en', null, 'Android', 'false'], 10), lrow(['ja', null, 'Android', 'false'], 1)],
+      runs: [{ key: 'language', value: 'en', rows: [row(['Login', 'false', '1'], 5), row(['Pay', 'false', '2'], 5)] }],
+    });
+    const langs = section(r.spec, /^Languages$/).blocks[0] as unknown as Table;
+    assert.equal(langs.rows.find((x) => String(x.language).includes('(ja)'))?.standing, 'Not known');
+    assert.doesNotMatch(r.highlights.join(' '), /a gap in/);
+  });
+
   it('measures each language against English and keeps device defaults apart', () => {
     const r = buildLanguageCoverage({ ...base,
       byLanguage: [

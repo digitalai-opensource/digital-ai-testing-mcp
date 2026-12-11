@@ -11,7 +11,11 @@ import { describe, it, beforeAll, afterAll } from 'vitest';
 import assert from 'node:assert/strict';
 import { registerDeviceTools } from '../src/tools/device-tools.js';
 import { normalizeVirtualDevice, disambiguateByVersion } from '../src/api/virtual-devices.js';
-import { startStubApi, connectTools, accountInfo, type StubApi, type ToolClient } from './helpers/offline.js';
+import { startStubApi, connectTools, accountInfo, reply, type StubApi, type ToolClient, type StubRequest } from './helpers/offline.js';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { readCertificate } from '../src/tools/device-tools.js';
 import { rememberMinSdk, clearMinSdkMemoryForTests } from '../src/utils/app-min-sdk.js';
 
 const TEMPLATES = [
@@ -29,12 +33,14 @@ let devicesFixture: unknown[] = [];
 let runningFixture: unknown[] | 'fail' = [];
 let reservationsFixture: unknown[] = [];
 let sessionsFixture: unknown = [];
+let extraHandler: ((req: StubRequest) => unknown) | null = null;
 
 let api: StubApi;
 let tools: ToolClient;
 
 beforeAll(async () => {
   api = await startStubApi((req) => {
+    if (extraHandler) { const r = extraHandler(req); if (r !== undefined) return r; }
     if (req.path === '/api/v1/users/my-account-info') return accountInfo('User', 'Default');
     if (req.path === '/api/v2/virtual-devices/load') {
       if (ignoreSkip) return { data: FULL_PAGE };
@@ -284,5 +290,97 @@ describe('get_device_health_summary — the status buckets add up to the total',
     const h = await tools.call('get_device_health_summary', { outputFormat: 'human' });
     assert.match(h.text, /In Use: +1/);
     assert.match(h.text, /Other: +2 \(error 1, unauthorized 1\)/);
+  });
+});
+
+/**
+ * device_maintenance, as the platform answers (Cloud Admin): install-certs takes multipart field `file`;
+ * UIAutomator?disable=true makes session starts fail until disable=false; the cleanup route takes the UDID and the
+ * device shows "Cleanup" for ~15 s. Project roles get 403 on all three.
+ */
+describe('device_maintenance', () => {
+  const PEM = '-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUQ\n-----END CERTIFICATE-----';
+  let certs: string[] = [];
+  let statuses: string[] = [];
+  let os = 'Android';
+  let udid = 'LAB-01-UDID';
+  beforeAll(() => {
+    process.env.DEVICE_CLEANUP_WATCH_MS = '600';
+    extraHandler = (req) => {
+      if (req.path === '/api/v1/devices/42' && req.method === 'GET') {
+        const status = statuses.length > 1 ? statuses.shift()! : (statuses[0] ?? 'Available');
+        return { status: 'SUCCESS', data: { id: '42', deviceName: 'Pixel Test', deviceOs: os, udid, displayStatus: status, currentUser: 'None' }, code: 'OK' };
+      }
+      if (req.path === '/api/v1/devices/42/cacerts') return { status: 'SUCCESS', data: certs, code: 'OK' };
+      if (req.path === '/api/v1/devices/42/install-certs') {
+        if (!/name="file"; filename="[^"]+\.crt"/.test(req.raw)) return reply(400, { status: 'ERROR', message: 'no file' });
+        certs = [...certs, 'Test CA', 'Test CA'];
+        return { status: 'SUCCESS', code: 'OK' };
+      }
+      if (req.path === '/api/v1/devices/42/UIAutomator') return { status: 'SUCCESS', code: 'OK' };
+      if (req.path === `/api/v1/devices/${udid}/cleanup`) { statuses = ['Cleanup', 'Cleanup', 'Available']; return { status: 'SUCCESS', code: 'OK' }; }
+      return undefined;
+    };
+  });
+  afterAll(() => { extraHandler = null; delete process.env.DEVICE_CLEANUP_WATCH_MS; });
+  const posts = () => api.requests.filter((r) => r.method === 'POST').map((r) => r.url);
+
+  it('previews every change and sends nothing without confirmChange', async () => {
+    api.requests.length = 0;
+    for (const action of ['install_ca_certificate', 'disable_uiautomator', 'start_cleanup']) {
+      const r = await tools.call('device_maintenance', { deviceId: '42', action, certificatePem: action === 'install_ca_certificate' ? PEM : undefined });
+      assert.notEqual(r.res.isError, true, r.text);
+      assert.match(r.text, /Safety guard triggered\. No change was made/);
+      assert.doesNotMatch(r.text, /used by None/, 'the platform writes None for a free device');
+    }
+    assert.deepEqual(posts(), []);
+  });
+
+  it('installs a certificate as multipart field "file" and names what is new on the device', async () => {
+    certs = ['System CA'];
+    const r = await tools.call('device_maintenance', { deviceId: '42', action: 'install_ca_certificate', certificatePem: PEM, confirmChange: true });
+    assert.notEqual(r.res.isError, true, r.text);
+    assert.match(r.text, /installed on Pixel Test/);
+    assert.match(r.text, /New on the device: Test CA\./, 'listed twice by the platform, named once');
+    assert.match(r.text, /removes every user-installed certificate/);
+  });
+
+  it('refuses a private key, a non-certificate and an iOS device', () => {
+    assert.match((readCertificate(undefined, `-----BEGIN PRIVATE KEY-----
+abc
+-----END PRIVATE KEY-----
+${PEM}`) as { error: string }).error, /PRIVATE KEY/);
+    assert.match((readCertificate(undefined, 'hello') as { error: string }).error, /not a certificate/);
+    assert.match((readCertificate(undefined, undefined) as { error: string }).error, /exactly one/);
+    const dir = mkdtempSync(join(tmpdir(), 'cert-'));
+    writeFileSync(join(dir, 'proxy.pem'), PEM);
+    assert.equal((readCertificate(join(dir, 'proxy.pem'), undefined) as { fileName: string }).fileName, 'proxy.pem');
+  });
+
+  it('install and UIAutomator are Android only', async () => {
+    os = 'iOS';
+    try {
+      const r = await tools.call('device_maintenance', { deviceId: '42', action: 'disable_uiautomator', confirmChange: true });
+      assert.equal(r.res.isError, true);
+      assert.match(r.text, /Android devices only/);
+    } finally { os = 'Android'; }
+  });
+
+  it('UIAutomator: disable sends disable=true and says how to give it back; enable needs no confirmation', async () => {
+    api.requests.length = 0;
+    const off = await tools.call('device_maintenance', { deviceId: '42', action: 'disable_uiautomator', confirmChange: true });
+    assert.match(off.text, /enable_uiautomator/);
+    const on = await tools.call('device_maintenance', { deviceId: '42', action: 'enable_uiautomator' });
+    assert.match(on.text, /back with the platform/);
+    assert.deepEqual(posts(), ['/api/v1/devices/42/UIAutomator?disable=true', '/api/v1/devices/42/UIAutomator?disable=false']);
+  });
+
+  it('cleanup is started by UDID and the status change is reported', async () => {
+    statuses = ['Available'];
+    const r = await tools.call('device_maintenance', { deviceId: '42', action: 'start_cleanup', confirmChange: true });
+    assert.notEqual(r.res.isError, true, r.text);
+    assert.ok(posts().includes(`/api/v1/devices/${udid}/cleanup`));
+    assert.match(r.text, /Available \(0 s\) → Cleanup .* → Available/);
+    assert.match(r.text, /cleanup ran and the device is back/);
   });
 });

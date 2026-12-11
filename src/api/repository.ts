@@ -2,7 +2,7 @@ import { createReadStream } from 'fs';
 import { writeDownloadFile } from '../utils/write-download.js';
 import FormData from 'form-data';
 import { createHash } from 'crypto';
-import { apiGet, apiDelete, apiPostForm, apiDownload, getActiveUrl, getActiveAccessKey } from './client.js';
+import { apiGet, apiDelete, apiPostForm, apiPatchForm, apiDownload, getActiveUrl, getActiveAccessKey } from './client.js';
 import type { ApiResponse, RepositoryFile, RepositoryFileFilters } from '../types/digital-ai.js';
 
 /**
@@ -141,7 +141,7 @@ export async function updateFile(
     if (params.uniqueName) form.append('uniqueName', params.uniqueName);
     if (params.description) form.append('description', params.description);
 
-    await apiPostForm(`/api/v1/files/${fileId}`, form);
+    await apiPatchForm(`/api/v1/files/${fileId}`, form);
     invalidateRepositoryCache();
   } catch (e) {
     throw new Error(`updateFile failed: ${(e as Error).message}`);

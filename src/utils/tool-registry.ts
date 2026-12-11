@@ -9,6 +9,7 @@ export const WORKFLOW_DEPS: Record<string, { read: string[]; write: string[] }> 
       'get_devices_in_group',
       'list_projects',
       'list_applications',
+      'get_project_admin_settings',
     ],
     write: [
       'create_device_group',
@@ -22,6 +23,7 @@ export const WORKFLOW_DEPS: Record<string, { read: string[]; write: string[] }> 
       'remove_user_from_project',
       'set_user_tags',
       'assign_app_to_project',
+      'update_project_settings',
     ],
   },
   close_poc: {

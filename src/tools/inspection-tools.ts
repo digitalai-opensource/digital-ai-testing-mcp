@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { pinByVersion } from '../api/app-builds.js';
 import { getMyAccountInfo } from '../api/users.js';
 import { caseInsensitiveEnum } from '../utils/schema.js';
+import { diffRows, diffIsSmaller, summarizeScreen, formatScreenSummary, type RowDiff } from '../utils/element-diff.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { secondsSinceReleased,
   createInspectionSession,
@@ -280,12 +281,13 @@ function parseElementTree(
 }
 
 /** The locator ladder applied to this screen — one recommended selector per listed element (src/utils/locator-recommend.ts). */
-function recommendationLines(all: ParsedElement[], shown: ParsedElement[], platform: 'android' | 'ios'): string[] {
+function recommendationLines(all: ParsedElement[], shown: ParsedElement[], platform: 'android' | 'ios', short = false): string[] {
   const recs = recommendLocators(all, platform);
   const byElement = new Map(all.map((e, i) => [e, recs[i]] as const));
   const MAX = 40;
   const lines = [
     '',
+    short ? 'Recommended locators (unique on this screen):' :
     `Recommended locator per element (${platform === 'ios' ? 'accessibility id → @label xpath' : 'resource-id (an id the app sets itself, with no "<package>:id/", by @resource-id xpath: the id strategy misses it) → accessibility id → @text xpath'}; unique on this screen — copy these into find_elements and the test):`,
   ];
   for (const e of shown.slice(0, MAX)) {
@@ -296,6 +298,145 @@ function recommendationLines(all: ParsedElement[], shown: ParsedElement[], platf
   }
   if (shown.length > MAX) lines.push(`  … ${shown.length - MAX} more — use find_elements to narrow.`);
   return lines;
+}
+
+/** The elements the table lists: the ones with at least one locator attribute. */
+function tableElements(elements: ParsedElement[], platform: 'android' | 'ios'): ParsedElement[] {
+  return platform === 'ios'
+    ? elements.filter((e) => e.name || e.label || e.value)
+    : elements.filter((e) => e.resourceId || e.contentDesc || e.text);
+}
+
+/** The page source once the screen stops changing after an action: read until two reads match, at most 4 reads. */
+async function settledSource(handle: string, pauseMs = 600): Promise<string> {
+  let prev = await getPageSource(handle);
+  for (let i = 0; i < 3; i++) {
+    await new Promise((r) => setTimeout(r, pauseMs));
+    const next = await getPageSource(handle);
+    if (next === prev) return next;
+    prev = next;
+  }
+  return prev;
+}
+
+/** The screen reached after a tap, as a title and its controls; also the baseline for get_element_tree changedOnly. */
+async function tapScreenSummary(handle: string): Promise<string> {
+  try {
+    const sess = requireSession(handle);
+    // In a web context the page source is HTML, not a native tree: no summary, and no baseline for changedOnly.
+    if (isWebviewContext(sess)) return `The session is in web context ${sess.currentContext}: no screen summary. Use find_elements(strategy: "css selector") or take_inspection_screenshot.`;
+    const platform = sess.platform as 'android' | 'ios';
+    const xml = await settledSource(handle);
+    const change = rememberTreeRows(handle, parseElementTree(xml, platform).elements, platform);
+    return formatScreenSummary(summarizeScreen(xml, platform), change);
+  } catch (e) {
+    return `Screen summary unavailable (${(e as Error).message}): take_inspection_screenshot or get_element_tree.`;
+  }
+}
+
+/** The cells of one table row, as shown: type, id (resource-id / name), content-desc / label, text / value, ✓. */
+function tableCells(e: ParsedElement, platform: 'android' | 'ios'): string[] {
+  if (platform === 'ios') {
+    return [shortClass(e.className).replace(/^XCUIElementType/, ''), (e.name ?? '-').slice(0, 24), (e.label ?? '-').slice(0, 24),
+      (e.value ?? '-').slice(0, 16), e.clickable ? '✓' : ''];
+  }
+  return [shortClass(e.className), e.resourceId ? shortId(e.resourceId) : '-', (e.contentDesc ?? '-').slice(0, 20),
+    (e.text ?? '-').slice(0, 20), e.clickable ? '✓' : ''];
+}
+
+const COLUMN_WIDTHS = { android: [18, 28, 22, 22, 1], ios: [22, 26, 26, 18, 1] } as const;
+const COLUMN_NAMES = { android: ['type', 'resource-id', 'content-desc', 'text', 'clickable'], ios: ['type', 'name', 'label', 'value', 'visible'] } as const;
+
+/** One row of the element table (no geometry: a scroll that only moves a row does not change it). */
+function tableRow(e: ParsedElement, platform: 'android' | 'ios'): string {
+  const cells = tableCells(e, platform);
+  const w = COLUMN_WIDTHS[platform];
+  return `${cells.slice(0, 4).map((c, i) => c.padEnd(w[i])).join(' ')} ${cells[4] || ' '}`;
+}
+
+/**
+ * The cells of a row string (fixed widths, one space between). Only for a baseline kept without its cells: a type or
+ * an id longer than its column shifts the rest, which the cells kept with each row (rememberTreeRows) do not.
+ */
+function rowCells(row: string, platform: 'android' | 'ios'): string[] {
+  const cells: string[] = [];
+  let at = 0;
+  for (const w of COLUMN_WIDTHS[platform]) { cells.push(row.slice(at, at + w).trim()); at += w + 1; }
+  return cells;
+}
+
+/** A read of the screen kept as a baseline: its rows, and each row's cells (a long type or id shifts a row's columns). */
+type TreeRows = { rows: string[]; at: number; cells?: Map<string, string[]> };
+
+/** The rows of the session's last element tree or screen summary, for changedOnly. Forgotten when the session stops. */
+const lastTreeRows = new Map<string, TreeRows>();
+export function forgetTreeRows(handle: string): void { lastTreeRows.delete(handle); }
+
+/** Keep this read of the screen as the session's baseline; returns the change from the previous one, if any. */
+function rememberTreeRows(handle: string, elements: ParsedElement[], platform: 'android' | 'ios'): RowDiff | undefined {
+  const shown = tableElements(elements, platform);
+  const rows = shown.map((e) => tableRow(e, platform));
+  const cells = new Map(shown.map((e, i) => [rows[i], tableCells(e, platform)] as const));
+  const prev = lastTreeRows.get(handle);
+  lastTreeRows.set(handle, { rows, at: Date.now(), cells });
+  return prev ? diffRows(prev.rows, rows) : undefined;
+}
+
+/**
+ * Rows added and removed since the previous read of this session's screen. Null when there is no previous read, or when
+ * the screen changed throughout (the diff would be longer than the table).
+ */
+function formatChangedRows(prev: TreeRows | undefined, elements: ParsedElement[], platform: 'android' | 'ios', now = Date.now()): string | null {
+  if (!prev) return null;
+  const shown = tableElements(elements, platform);
+  const rows = shown.map((e) => tableRow(e, platform));
+  const nowCells = new Map(shown.map((e, i) => [rows[i], tableCells(e, platform)] as const));
+  const cellsOf = (r: string) => nowCells.get(r) ?? prev.cells?.get(r) ?? rowCells(r, platform);
+  const d = diffRows(prev.rows, rows);
+  const age = Math.max(0, Math.round((now - prev.at) / 1000));
+  if (!d.added.length && !d.removed.length) {
+    return `No change since the last element tree (${age} s ago): the same ${rows.length} element${rows.length === 1 ? '' : 's'}. ` +
+      'If you expected a change, the action may not have worked or the screen is still loading: take_inspection_screenshot, or call again.';
+  }
+  if (!diffIsSmaller(d, rows.length)) return null;
+  const header = platform === 'ios'
+    ? `  ${'Type'.padEnd(22)} ${'name'.padEnd(26)} ${'label'.padEnd(26)} ${'value'.padEnd(18)} Vis`
+    : `  ${'Type'.padEnd(18)} ${'resource-id'.padEnd(28)} ${'content-desc'.padEnd(22)} ${'text'.padEnd(22)} Clk`;
+  // A row whose type and id stay but whose other columns change (a typed field, a new value) is one changed element:
+  // shown once as "~ <new row>" with what it was, not as a removed row and an added row. Only when that type and id
+  // single out one row on each side: list rows share an id, and a scroll that swaps "Recent 0" for "Recent 12" is a
+  // row removed and a row added, not one row whose text changed.
+  const keyOf = (r: string) => { const [type, id] = cellsOf(r); return id && id !== '-' ? `${type}\u0000${id}` : null; };
+  const tally = (list: string[]) => { const m = new Map<string, number>(); for (const r of list) { const k = keyOf(r); if (k) m.set(k, (m.get(k) ?? 0) + 1); } return m; };
+  // Counted over the whole screen, before and after: one row of a list leaving and one arriving would each be single.
+  const addedKeys = tally(rows), removedKeys = tally(prev.rows);
+  const removedLeft = [...d.removed];
+  const changed: string[] = [];
+  const added: string[] = [];
+  for (const r of d.added) {
+    const k = keyOf(r);
+    const single = !!k && addedKeys.get(k) === 1 && removedKeys.get(k) === 1;
+    const i = single ? removedLeft.findIndex((x) => keyOf(x) === k) : -1;
+    if (i >= 0) {
+      const was = cellsOf(removedLeft[i]), now = cellsOf(r);
+      const diff = COLUMN_NAMES[platform].map((name, c) => (was[c] !== now[c] ? `${name} "${was[c]}"` : '')).filter(Boolean).join(', ');
+      changed.push(`~ ${r}   (was: ${diff})`);
+      removedLeft.splice(i, 1);
+    }
+    else added.push(`+ ${r}`);
+  }
+  const addedSet = new Set(d.added);
+  const counts = [changed.length && `${changed.length} changed`, added.length && `${added.length} added`, removedLeft.length && `${removedLeft.length} removed`]
+    .filter(Boolean).join(', ');
+  const lines = [
+    `Changed since the last element tree (${age} s ago): ${counts}; ${d.unchanged} unchanged (not shown; changedOnly: false gives the whole table).`,
+    '', header, '─'.repeat(platform === 'ios' ? 100 : 98),
+    ...changed, ...added,
+    ...removedLeft.map((r) => `- ${r}`),
+  ];
+  const addedElements = shown.filter((e) => addedSet.has(tableRow(e, platform)));
+  if (addedElements.length) lines.push(...recommendationLines(elements, addedElements, platform, true));
+  return lines.join('\n');
 }
 
 function formatElementTable(
@@ -311,14 +452,7 @@ function formatElementTable(
       `${'Type'.padEnd(22)} ${'name'.padEnd(26)} ${'label'.padEnd(26)} ${'value'.padEnd(18)} Vis`,
       '─'.repeat(98),
     ];
-    for (const e of interesting) {
-      const t = shortClass(e.className).replace(/^XCUIElementType/, '').padEnd(22);
-      const n = (e.name ?? '-').slice(0, 24).padEnd(26);
-      const l = (e.label ?? '-').slice(0, 24).padEnd(26);
-      const v = (e.value ?? '-').slice(0, 16).padEnd(18);
-      const vis = e.clickable ? '✓' : ' ';
-      lines.push(`${t} ${n} ${l} ${v} ${vis}`);
-    }
+    for (const e of interesting) lines.push(tableRow(e, 'ios'));
     if (interesting.length === 0) {
       lines.push('  (no elements with name, label, or value found on this screen)');
     } else {
@@ -340,14 +474,7 @@ function formatElementTable(
     '─'.repeat(96),
   ];
 
-  for (const e of interesting) {
-    const t = shortClass(e.className).padEnd(18);
-    const rid = (e.resourceId ? shortId(e.resourceId) : '-').padEnd(28);
-    const desc = (e.contentDesc ?? '-').slice(0, 20).padEnd(22);
-    const txt = (e.text ?? '-').slice(0, 20).padEnd(22);
-    const clk = e.clickable ? '✓' : ' ';
-    lines.push(`${t} ${rid} ${desc} ${txt} ${clk}`);
-  }
+  for (const e of interesting) lines.push(tableRow(e, 'android'));
 
   if (interesting.length === 0) {
     lines.push('  (no elements with resource-id, content-desc, or text found on this screen)');
@@ -366,7 +493,7 @@ function formatElementTable(
 }
 
 /** Test seam: the element-table pipeline get_element_tree uses. */
-export const __elementTreeForTests = { parseElementTree, formatElementTable };
+export const __elementTreeForTests = { parseElementTree, formatElementTable, formatChangedRows, tableElements, tableRow, tableCells };
 
 // ─── Tool registration ────────────────────────────────────────────────────────
 
@@ -774,6 +901,8 @@ export function registerInspectionTools(server: McpServer): void {
       try {
         // The map recorder may still be reading the last screen: let it finish before the session goes.
         await inspectionMapIdle(args.handle);
+        // The baseline of changedOnly goes with the session, also when the quit below fails.
+        forgetTreeRows(args.handle);
         const { reportDeleted, reportKept, canDeleteReport, reportTestId, reportUrl, reportDeleteError, geolocationReset } =
           await quitInspectionSession(args.handle, args.keepReport ?? false);
         const geoNote = geolocationReset === true
@@ -968,7 +1097,9 @@ export function registerInspectionTools(server: McpServer): void {
     'Get the UI element hierarchy from the current screen. ' +
     'Returns a table of the elements that have locator attributes (resource-id, ' +
     'content-desc or visible text). Pass includeRawXml: true for the page source as well (cut at 8,000 characters). ' +
-    'Use this to discover element IDs for use with find_elements, tap_element, and type_into_element.',
+    'Use this to discover element IDs for use with find_elements, tap_element, and type_into_element. ' +
+    'After an action on a screen you have already read, pass changedOnly: true: only the rows added and removed since the ' +
+    'last tree of this session (the whole table when there is no earlier tree or the screen changed throughout).',
     {
       handle: z
         .string()
@@ -978,6 +1109,11 @@ export function registerInspectionTools(server: McpServer): void {
         .optional()
         .default(false)
         .describe('Include the raw XML page source in the response. Default false (summary only).'),
+      changedOnly: z
+        .boolean()
+        .optional()
+        .default(false)
+        .describe('Only the rows added and removed since the last element tree (or tap summary) of this session.'),
     },
     async (args) => {
       const mobileErr = requireMobileSession(args.handle, 'get_element_tree');
@@ -991,7 +1127,12 @@ export function registerInspectionTools(server: McpServer): void {
           return { content: [{ type: 'text' as const, text: `Session is in web context ${sess.currentContext} — the page source is HTML (${xml.length} chars), not a native tree. Locate with find_elements(strategy: "css selector") or xpath; switch back with webview_context(action: "native").\n\n${html}` }] };
         }
         const { elements, totalNodes } = parseElementTree(xml, platform);
-        const table = formatElementTable(elements, totalNodes, platform);
+        const prev = lastTreeRows.get(args.handle);
+        rememberTreeRows(args.handle, elements, platform);
+        const changed = args.changedOnly ? formatChangedRows(prev, elements, platform) : null;
+        const table = changed ?? ((args.changedOnly
+          ? (prev ? 'The screen changed throughout since the last tree: the whole table.\n\n' : 'No earlier element tree in this session: the whole table.\n\n')
+          : '') + formatElementTable(elements, totalNodes, platform));
 
         // An iOS system alert is not in the app's page source: say it is there and how to press its buttons.
         const alert = await openSystemAlert(args.handle);
@@ -1209,11 +1350,13 @@ export function registerInspectionTools(server: McpServer): void {
     'or pass an elementId from a previous find_elements call. ' +
     'x + y (instead of an element) tap a screen point — only for what has no element (a map, a canvas, a game); ' +
     'coordinates break across screen sizes, so never put them in a generated test when an element exists. ' +
-    'After tapping, call take_inspection_screenshot to verify the result.',
+    'After tapping, call take_inspection_screenshot to verify the result, or pass screenSummary: true to get the screen ' +
+    'reached in the same answer (its title and controls with a locator each), which saves a get_element_tree call.',
     {
       ...targetParams,
       x: z.number().int().min(0).optional().describe('Tap a screen point instead of an element: X in the session\'s own coordinates (see take_inspection_screenshot / the window size).'),
       y: z.number().int().min(0).optional().describe('Y of the screen point (with x).'),
+      screenSummary: z.boolean().optional().describe('After the tap, wait for the screen to settle and add its title and controls (with locators) to the answer.'),
     },
     async (args) => {
       try {
@@ -1223,7 +1366,8 @@ export function registerInspectionTools(server: McpServer): void {
           await tapAt(args.handle, args.x, args.y);
           // A point is never a route in the map: only the screen reached is recorded.
           const pointMap = recordAfterAction(args.handle, null, undefined, `tap at (${args.x}, ${args.y})`);
-          return { content: [{ type: 'text' as const, text: `✅ Tapped the point (${args.x}, ${args.y}).${pointMap ? `\n${pointMap}` : ''}\n\nCall take_inspection_screenshot to verify the result.` }] };
+          const after = args.screenSummary ? await tapScreenSummary(args.handle) : 'Call take_inspection_screenshot to verify the result.';
+          return { content: [{ type: 'text' as const, text: `✅ Tapped the point (${args.x}, ${args.y}).${pointMap ? `\n${pointMap}` : ''}\n\n${after}` }] };
         }
         const target = await resolveTargetElement(args);
         if ('error' in target) {
@@ -1234,11 +1378,12 @@ export function registerInspectionTools(server: McpServer): void {
         // The screen reached is read in the background: the answer does not wait for it.
         const via = args.elementId ? `element ${args.elementId}` : `${args.strategy}: "${args.selector}"`;
         const mapLine = recordAfterAction(args.handle, step, undefined, `tap (${args.selector ? `"${args.selector}"` : via})`);
+        const after = args.screenSummary ? await tapScreenSummary(args.handle) : 'Call take_inspection_screenshot to verify the result.';
         return {
           content: [
             {
               type: 'text' as const,
-              text: `✅ Tapped ${via}.${target.note ? `\n${target.note}` : ''}${mapLine ? `\n${mapLine}` : ''}\n\nCall take_inspection_screenshot to verify the result.`,
+              text: `✅ Tapped ${via}.${target.note ? `\n${target.note}` : ''}${mapLine ? `\n${mapLine}` : ''}\n\n${after}`,
             },
           ],
         };

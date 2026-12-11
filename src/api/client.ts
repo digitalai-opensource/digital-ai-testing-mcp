@@ -258,6 +258,17 @@ export async function apiPostForm<T>(path: string, form: FormData): Promise<T> {
   return res.data;
 }
 
+/** Multipart PATCH: the repository file update (`/api/v1/files/{id}`) takes only PATCH (POST answers 405). */
+export async function apiPatchForm<T>(path: string, form: FormData): Promise<T> {
+  const res = await getClient().patch<T>(path, form, {
+    headers: form.getHeaders(),
+    timeout: Number(process.env.UPLOAD_TIMEOUT_MS ?? 120000),
+    maxBodyLength: Infinity,
+    maxContentLength: Infinity,
+  });
+  return res.data;
+}
+
 export async function apiPutForm<T>(path: string, form: FormData): Promise<T> {
   const res = await getClient().put<T>(path, form, {
     headers: form.getHeaders(),

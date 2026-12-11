@@ -7,7 +7,6 @@
  * its unique name): the newest OTHER build of the project is named instead, and the answer says why.
  */
 import type { Application } from '../types/digital-ai.js';
-import { pinByVersion, type CloudAppRef } from './app-builds.js';
 
 export const DEMO_PACKAGE = 'com.experitest.ExperiBank';
 
@@ -55,10 +54,13 @@ export function chooseDemoBuild(builds: Application[] | undefined, opts: { named
     ? `the build you named, ${label(use)}, is not the newest upload of the sample app in this project (${label(newest)}), which the app reference alone would install`
     : `the newest upload of the sample app in this project, ${label(newest)}, is ${newestWhy}, so the newest other build, ${label(use)}, is named instead. To run on ${newest.releaseVersion ?? 'that build'} on purpose, pass its appId`;
   if (opts.gridProject) {
-    const ref: CloudAppRef = { kind: 'package', id: (use.osType === 'IOS' ? use.bundleIdentifier : use.packageName) ?? DEMO_PACKAGE };
-    const pin = pinByVersion(ref, builds, { releaseVersion: use.releaseVersion ?? undefined, buildVersion: use.buildVersion ?? undefined });
-    if (pin.status === 'by-name') return { status: 'named', use, appRef: pin.appRef, note: `Build: ${why} (an Appium Grid project selects a build by its unique name: ${pin.appRef}).` };
-    if (pin.status === 'newest') return { status: 'as-is' };
+    // `use` is named by ITS OWN unique name. Looking it up by its versions could find another build with the same
+    // versions (a twin, or a build with no build version of its own), even a skipped one, while the note named `use`.
+    const own = use.uniqueName?.trim();
+    if (own && !builds.some((b) => b.id !== use.id && b.uniqueName?.trim() === own)) {
+      const appRef = `cloud:uniqueName=${own}`;
+      return { status: 'named', use, appRef, note: `Build: ${why} (an Appium Grid project selects a build by its unique name: ${appRef}).` };
+    }
     return { status: 'only-avoided', note: `Build: ${why}, but this Appium Grid project cannot select that build (it has no unique name of its own), so the run installs the newest upload.` };
   }
   return { status: 'named', use, note: `Build: ${why} (digitalai:appReleaseVersion / appBuildVersion).` };

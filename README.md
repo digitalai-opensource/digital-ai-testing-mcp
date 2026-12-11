@@ -8,7 +8,7 @@
 
 Talk to your Digital.ai Testing device farm from your AI assistant. This MCP (Model Context Protocol) server connects AI clients such as Claude, GitHub Copilot and Cursor to Digital.ai Testing, so you can ask in plain language to find devices, install apps, explore an app on a real device, generate tests, run test suites, investigate failures and compare performance.
 
-It provides **236 tools**, **3 resources** and **6 prompts** across 28 capability areas: device management, test execution (including Espresso, XCUITest, Maestro and Playwright test runs), app lifecycle, reporting and root-cause analysis, analytics, performance, project administration, interactive mobile inspection, interactive browser inspection, and more.
+It provides **237 tools**, **3 resources** and **6 prompts** across 28 capability areas: device management, test execution (including Espresso, XCUITest, Maestro and Playwright test runs), app lifecycle, reporting and root-cause analysis, analytics, performance, project administration, interactive mobile inspection, interactive browser inspection, and more.
 
 ---
 
@@ -685,7 +685,7 @@ Every tool definition the server lists is read by the AI before it does anything
 | `inspection,authoring` | about 241,000 characters (roughly 60K tokens) | 58% |
 | `core` | about 134,000 characters (roughly 34K tokens) | 32% |
 
-Measured with all 236 tools. Tokens are estimated at about four characters each; the exact count depends on the AI model. The server's instructions add about 6,000 characters whatever the setting.
+Measured with all 237 tools. Tokens are estimated at about four characters each; the exact count depends on the AI model. The server's instructions add about 6,000 characters whatever the setting.
 
 Nothing becomes unavailable. Tools outside the chosen toolsets are still listed, with a one-line description. When the AI calls one, the server loads that whole toolset and replies with the tool's full description and parameter guidance, then the AI calls it again — so it always sees the detailed usage guidance before the tool runs. That first call executes nothing (it is marked read-only for clients that honour tool annotations). The report tools named after one report are the exception: their first call builds the report when its arguments are valid, so a report is one call under any setting. The AI can also load toolsets up front with `enable_toolset`, whose reply lists a typed signature for every tool it loaded — so even a client that never refreshes its tool list has the exact parameter names and types. Leave `MCP_TOOLSETS` unset (the default) to load everything in full.
 
@@ -763,11 +763,11 @@ The server follows the work as it happens: find a device, **explore** an app or 
 
 ### All capability areas
 
-236 tools across 28 capability areas. The complete per-tool reference — descriptions, filters, access requirements and usage notes — is in **[docs/tools.md](docs/tools.md)**.
+237 tools across 28 capability areas. The complete per-tool reference — descriptions, filters, access requirements and usage notes — is in **[docs/tools.md](docs/tools.md)**.
 
 | Area | Tools | Highlights |
 |---|---|---|
-| [Devices](docs/tools.md#devices) | 21 | List/query devices, find available (incl. devices with an audio line), release, reboot, tags, Mobile Studio, emulator/simulator templates, devices that make tests fail |
+| [Devices](docs/tools.md#devices) | 22 | List/query devices, find available (incl. devices with an audio line), release, reboot, tags, CA certificates, device cleanup, Mobile Studio, emulator/simulator templates, devices that make tests fail |
 | [Device Groups](docs/tools.md#device-groups) | 9 | Create groups, move devices, control project access |
 | [Reservations](docs/tools.md#reservations) | 5 | Reserve devices, check availability windows |
 | [Applications](docs/tools.md#applications) | 15 | Upload, generate local upload/download commands, install/uninstall, find the latest build |
@@ -1276,7 +1276,7 @@ On Windows with Docker, this usually means the `--env-file` path was stored with
 Run this sequence:
 
 ```
-1. get_server_info           — confirm tool count (expect 236) and active profile
+1. get_server_info           — confirm tool count (expect 237) and active profile
 2. check_workflow_readiness  — which dependency tools are present or missing
 3. check_connectivity        — confirm the backend API is reachable
 ```
@@ -1286,7 +1286,7 @@ Run this sequence:
 ```json
 {
   "allWorkflowsReady": true,
-  "registeredToolCount": 236,
+  "registeredToolCount": 237,
   "workflows": {
     "setup_project":           { "ready": true, "missingRead": [], "missingWrite": [] },
     "close_project_resources": { "ready": true, "missingRead": [], "missingWrite": [] }

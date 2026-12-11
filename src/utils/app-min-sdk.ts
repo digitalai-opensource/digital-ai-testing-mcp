@@ -91,18 +91,26 @@ export function rememberMinSdk(baseUrl: string, applicationId: number | string, 
 /** Remembers the iOS minimum of a project's sessions. Never throws. */
 export function rememberIosMin(baseUrl: string, projectName: string | undefined, needs: string, env: NodeJS.ProcessEnv = process.env): void {
   if (!baseUrl || !/^\d+(\.\d+)*$/.test(needs)) return;
+  const entry = { needs, learnedAt: new Date().toISOString() };
   try {
     const file = read(env);
     const cloud = ((file.ios ??= {})[cloudKey(baseUrl)] ??= {});
-    cloud[projectName ?? ''] = { needs, learnedAt: new Date().toISOString() };
+    cloud[projectName ?? ''] = entry;
     write(file, env);
-  } catch { /* the next refused start teaches it again */ }
+  } catch {
+    // A data folder that cannot be written still keeps it for this server run (as before it was kept on disk).
+    try { ((memory.ios ??= {})[cloudKey(baseUrl)] ??= {})[projectName ?? ''] = entry; } catch { /* nothing to keep */ }
+  }
 }
 
 /** The iOS minimum learned for a project within IOS_MIN_TTL_MS, or undefined. */
 export function learnedIosMin(baseUrl: string, projectName: string | undefined, env: NodeJS.ProcessEnv = process.env, now = Date.now()): LearnedIosMin | undefined {
   if (!baseUrl) return undefined;
-  const e = read(env).ios?.[cloudKey(baseUrl)]?.[projectName ?? ''];
+  // The newer of the file's entry and this run's memory: a file that could not be written can still hold an older entry.
+  const onDisk = read(env).ios?.[cloudKey(baseUrl)]?.[projectName ?? ''];
+  const inMemory = memory.ios?.[cloudKey(baseUrl)]?.[projectName ?? ''];
+  const time = (x: LearnedIosMin | undefined) => (x ? Date.parse(x.learnedAt) || 0 : -1);
+  const e = time(inMemory) > time(onDisk) ? inMemory : onDisk;
   if (!e || !/^\d+(\.\d+)*$/.test(String(e.needs))) return undefined;
   const at = Date.parse(e.learnedAt);
   return Number.isFinite(at) && now - at <= IOS_MIN_TTL_MS ? e : undefined;

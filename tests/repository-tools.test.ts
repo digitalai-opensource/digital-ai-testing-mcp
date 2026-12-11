@@ -7,7 +7,7 @@ import { describe, it, beforeAll, afterAll } from 'vitest';
 import assert from 'node:assert/strict';
 import { registerRepositoryTools } from '../src/tools/repository-tools.js';
 import { invalidateRepositoryCache, filterRepositoryFiles } from '../src/api/repository.js';
-import { startStubApi, connectTools, accountInfo, type StubApi, type ToolClient } from './helpers/offline.js';
+import { startStubApi, connectTools, accountInfo, reply, type StubApi, type ToolClient } from './helpers/offline.js';
 
 const file = (id: number, uniqueName: string, projectName: string) => ({
   id, uniqueName, projectName, description: null, extension: 'mp3', size: 1, uploadedBySystem: false,
@@ -15,6 +15,7 @@ const file = (id: number, uniqueName: string, projectName: string) => ({
 });
 let FILES = [file(1, 'hello', 'Default'), file(2, 'Hello', 'POC'), file(3, 'other', 'POC')];
 
+const PATCHED: string[] = [];
 let api: StubApi;
 let tools: ToolClient;
 
@@ -25,6 +26,14 @@ beforeAll(async () => {
     if (req.path === '/api/v1/files') return { status: 'SUCCESS', data: FILES, code: 'OK' };
     if (/^\/api\/v1\/files\/\d+$/.test(req.path) && req.method === 'DELETE') {
       FILES = FILES.filter((f) => String(f.id) !== req.path.split('/').pop());
+      return { status: 'SUCCESS', data: null, code: 'OK' };
+    }
+    // Like the platform: the update route takes PATCH only; POST answers 405.
+    if (/^\/api\/v1\/files\/\d+$/.test(req.path) && req.method === 'POST') {
+      return reply(405, { title: 'Method Not Allowed', status: 405, detail: "Method 'POST' is not supported." });
+    }
+    if (/^\/api\/v1\/files\/\d+$/.test(req.path) && req.method === 'PATCH') {
+      PATCHED.push(req.path);
       return { status: 'SUCCESS', data: null, code: 'OK' };
     }
     if (req.path === '/api/v1/projects') return [{ id: 7, name: 'POC' }, { id: 2, name: 'Default' }];
@@ -95,5 +104,13 @@ describe('repository list cache (30 s per credential; backlog "Cache the reposit
     assert.notEqual(del.res.isError, true, del.text);
     assert.deepEqual(ids(await tools.callJson('list_repository_files', {})), [1, 2, 3]);
     assert.equal(fetches() - start, 4);
+  });
+});
+
+describe('update_repository_file', () => {
+  it('sends PATCH (the platform answers POST on this route with 405)', async () => {
+    const { res, text } = await tools.call('update_repository_file', { fileId: 1, description: 'new text' });
+    assert.notEqual(res.isError, true, text);
+    assert.deepEqual(PATCHED, ['/api/v1/files/1']);
   });
 });

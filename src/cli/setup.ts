@@ -1193,7 +1193,10 @@ function removeFolder(io: SetupIO, p: string): boolean {
     io.err(`  ${p} is in use and was left as it is (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}): close your AI clients and run uninstall again.`);
     return false;
   }
-  try { rmSync(moved, { recursive: true, force: true }); } catch (e) { io.err(`  ${moved} could not be removed in full: ${(e as Error).message}`); }
+  try { rmSync(moved, { recursive: true, force: true }); } catch (e) {
+    io.err(`  ${moved} could not be removed in full: ${(e as Error).message}`);
+    return false;
+  }
   io.out(`  removed ${p}`);
   return true;
 }
@@ -1243,20 +1246,32 @@ async function cmdUninstall(io: SetupIO, flags: Flags) {
   // 1. AI client entries.
   const entry = buildLaunchEntry(ctx);
   const clientTargets = knownClients(ctx).filter((t) => !t.choices && clientStatus(t, entry).hasEntry);
+  // A client with several candidate config files (Claude Desktop on Windows): `clients remove` leaves it alone until one
+  // is picked, so each candidate that holds the entry is removed here, file by file.
+  const candidateTargets = knownClients(ctx).filter((t) => t.choices)
+    .flatMap((t) => t.choices!.map((file) => ({ ...t, file, choices: undefined })))
+    .filter((t) => clientStatus(t, entry).hasEntry);
   const agents = [claudeCodeAgent(ctx), xcodeAgent(ctx)].filter((a): a is ClaudeAgent => !!a && !!a.cli && clientStatus(a.target, claudeCodeEntry(entry, ctx.platform)).hasEntry);
   // setup's backups of client files (`<file>.digital-ai-testing.bak`): an older entry in one can hold an access key.
-  const backups = [...new Set(knownClients(ctx).flatMap((t) => [t.file, ...(t.choices ?? [])]))]
+  const backupFiles = () => [...new Set(knownClients(ctx).flatMap((t) => [t.file, ...(t.choices ?? [])]))]
     .map((f) => f + BACKUP_SUFFIX).filter((f) => existsSync(f));
+  const backups = backupFiles();
   const clientsPart: UninstallPart = {
     title: `The "${SERVER_ENTRY_NAME}" entry in your AI clients`,
-    found: [...clientTargets.map((t) => `${t.label} — ${t.file}`), ...agents.map((a) => `${a.label} (${a.scope})`),
+    found: [...[...clientTargets, ...candidateTargets].map((t) => `${t.label} — ${t.file}`), ...agents.map((a) => `${a.label} (${a.scope})`),
       ...backups.map((b) => `${b} (setup's backup of that file; an older entry in it can hold an access key)`)],
     remove: async () => {
       let ok = true;
       if (clientTargets.length || agents.length) {
         try { await cmdClients(io, 'remove', [], { yes: true } as Flags); } catch (e) { io.err(`  ${(e as Error).message}`); ok = false; }
       }
-      for (const b of backups) { try { rmSync(b, { force: true }); io.out(`  removed ${b}`); } catch (e) { io.err(`  ${b} could not be removed: ${(e as Error).message}`); ok = false; } }
+      for (const t of candidateTargets) {
+        const r = removeClientEntry(t);
+        if (r.ok) io.out(`  ${t.label}: removed from ${t.file}`);
+        else { io.err(`  ${t.label} (${t.file}): not changed — ${r.error}`); ok = false; }
+      }
+      // Read again: removing an entry backs its file up first, and that new backup holds the entry just removed.
+      for (const b of backupFiles()) { try { rmSync(b, { force: true }); io.out(`  removed ${b}`); } catch (e) { io.err(`  ${b} could not be removed: ${(e as Error).message}`); ok = false; } }
       return ok;
     },
   };

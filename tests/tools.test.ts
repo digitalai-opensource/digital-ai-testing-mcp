@@ -757,6 +757,20 @@ describe('get_remote_debug_command never puts the access key in its answer', () 
       } finally { storeProfiles.value = null; }
     });
   }
+
+  it('macos: without rdbPath the script finds rdb in ~/tools/rdb, the Mac installer folder or PATH, and says so when it is nowhere', async () => {
+    actAs('cloud-admin');
+    const r = await callTool('get_remote_debug_command', { serialNumber: 'TESTSERIAL01', localPlatform: 'macos', outputFormat: 'json' });
+    const { scriptContent } = JSON.parse(textOf(r)) as { scriptContent: string };
+    assert.ok(scriptContent.includes('"$HOME/tools/rdb/SeeTestRemoteDebugging/rdb" "/Applications/SeeTestRemoteDebugging/rdb"'), scriptContent);
+    assert.match(scriptContent, /command -v rdb/);
+    assert.match(scriptContent, /rdb was not found .* rdbPath/);
+    assert.match(scriptContent, /^"\$RDB" start-remote-debug/m);
+    const pinned = await callTool('get_remote_debug_command', { serialNumber: 'TESTSERIAL01', localPlatform: 'macos', rdbPath: '/opt/rdb', outputFormat: 'json' });
+    const { scriptContent: own } = JSON.parse(textOf(pinned)) as { scriptContent: string };
+    assert.match(own, /^RDB="\/opt\/rdb\/rdb"$/m);
+    assert.doesNotMatch(own, /Applications/);
+  });
 });
 
 describe('Cloud Admin gating is independent of key format', () => {

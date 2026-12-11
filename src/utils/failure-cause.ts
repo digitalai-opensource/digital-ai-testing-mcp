@@ -46,13 +46,13 @@ export function causeText(cause: string | null | undefined): string {
   return /Original error:\s*(\S.*)$/i.exec(flat)?.[1]?.trim() ?? flat;
 }
 
+/** An iPhone UDID in its dashed form: 8 hex digits, a dash, 16 hex digits. */
+const IOS_UDID_RE = /\b[0-9a-f]{8}-[0-9a-f]{16}\b/gi;
+
 /**
  * The cause as a group key: its informative part with run-specific values replaced, so two causes that differ only in
  * a session id, a UUID, a timestamp or a long number count as one.
  */
-/** An iPhone UDID in its dashed form: 8 hex digits, a dash, 16 hex digits. */
-const IOS_UDID_RE = /\b[0-9a-f]{8}-[0-9a-f]{16}\b/gi;
-
 export function causeGroupKey(cause: string | null | undefined): string {
   const t = causeText(cause);
   if (!t) return '(no cause recorded)';
