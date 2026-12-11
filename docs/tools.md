@@ -159,11 +159,11 @@ Combine with `and`: `@os='android' and @category='PHONE' and @version>'13.0' and
 |---|---|---|
 | `list_repository_files` | List files in the repository. `uniqueName` / `projectName` / `projectId` / `nameContains` (part of the name) / `extension` (one or a list, e.g. `["jpg","jpeg","png"]` for camera images) filter after fetching. The list is cached for 30 s per credential and cleared when this server uploads, updates or deletes a file; a `uniqueName` that is not found is re-checked, and `refresh: true` skips the cache. | Any |
 | `get_repository_file_info` | Get file details by ID | Any |
-| `upload_repository_file` | Upload a file (reads from the MCP server's filesystem) | Any |
+| `upload_repository_file` | Upload a file (reads from the MCP server's filesystem). The file's unique name (`cloud:<name>`) is its file name, or `uniqueName` when given; it cannot be changed later. The answer gives the name the platform stored. | Any |
 | `get_repository_upload_command` | Generate a curl/PowerShell command to upload a file from the user's local machine — use when the server runs in Docker/remote and cannot read the local file | Any |
 | `download_repository_file` | Download a file by ID (writes to the MCP server's filesystem; the target folder is created when it does not exist) | Any |
 | `get_repository_file_download_command` | Generate a curl/PowerShell command to download a repository file to the user's local machine — use when the server is Docker/remote | Any |
-| `update_repository_file` | Replace file content in-place | Any |
+| `update_repository_file` | Replace file content and/or description in place, keeping the ID and unique name. A new `uniqueName` is refused: upload under the new name and delete the old file. | Any |
 | `delete_repository_file` | Delete a file. Requires `confirmDeletion: true`. | Any |
 
 [↑ Back to top](#tool-reference)
@@ -549,8 +549,63 @@ Test statuses: the reporter has six — Passed, Failed, Error, Incomplete, Skipp
 | `delete_test_reports` | Permanently delete test records by ID list. With `projectId`/`projectName` the preview reads each record from that project (the same ID is a different report in another project) | Cloud Admin † |
 | `delete_test_reports_before_date` | Delete all test records started before a given date | Cloud Admin † |
 | `delete_test_reports_by_name` | Find and delete test records matching an exact name or a name substring. The preview lists the newest matches first and states the exact total that `confirmDeletion: true` would delete | Cloud Admin † |
+| `plan_test_report_prune` | Plans a clean-up of test reports by rules and saves the plan; deletes nothing. Counts are exact (reporter counts per project and calendar month) and include totals per project and per rule, the storage each project uses, an estimate of what is freed and example groups (which report ids are kept and deleted). See [Cleaning up test reports by rules](#cleaning-up-test-reports-by-rules) | Any (counts what the key sees) |
+| `start_test_report_prune` | Deletes the reports a plan selects, as a background job. Needs `confirm: "DELETE <total> REPORTS"` (the plan states it); `maxDeletes`, `projects`, `chunkSize` (default 500, at most 1000), `pauseMs` (default 250). Calling it again with the same plan resumes from the checkpoint | Cloud Admin † |
+| `get_test_report_prune_status` | A plan and its job: deleted, skipped (protected, gone, newer than the plan, holding a performance transaction), failed, rate, time left, recent errors, storage before and after. Without `planId`: the plans on this machine | Any |
+| `control_test_report_prune` | Pause, resume or cancel a running clean-up job (also one running in a terminal); it stops after the chunk in flight | Any |
 
 > † Cloud Admin can always delete; Project Admins and Project Users only when the project's `allowUsersDeleteTests` setting is on. See the note under [Mobile Inspection Sessions](#mobile-inspection-sessions) and [limitation 16](limitations.md#16-deleting-test-reports-depends-on-a-per-project-setting).
+
+#### Cleaning up test reports by rules
+
+For a reporter that holds years of runs, `plan_test_report_prune` and `start_test_report_prune` delete old reports by rules you set, keep a sample of each test, and never touch what you protect.
+
+**How each report is decided**, in this order:
+
+1. `protect`: conditions on any report column. A report that meets one is never deleted. Nothing is protected unless you list it. Examples: `{"key": "status", "value": "Healed"}`, `{"key": "rca.status", "op": "exists"}`, `{"key": "digitalai:release", "value": ["4.2", "4.3"]}`. Operators: `is` (default), `isNot`, `in`, `notIn`, `glob`, `regex`, `exists`, `missing`; letter case is ignored.
+2. `keep`: report ids and test-name patterns that are kept (also from a `decisionsFile`, a JSON file `{"keep": {"ids": [...], "testNames": [...]}}`).
+3. The first rule whose `match` holds (`project`, `user`, `testName` as glob or `/regex/` patterns, `status`, and `keys` conditions). A report that no rule matches is kept.
+4. That rule: `action` `keepAll` or `deleteAll`; reports newer than `keepAllNewerThanDays` are kept; reports at least `deleteOlderThanDays` old are deleted (default 0: no age cut-off unless you set one); in between, `samplePerGroup` reports (default 10) are kept per group and the rest deleted. A group is `groupBy` (default project + test name + month; also day, week, year, user, status or any column). Run ids, dates and device serials are taken off test names first (`normalizeTestNames: false` turns that off). `keepAtLeast` keeps some reports of a status first (`{"Failed": 3}`); `sampleOrder` is `newest` (default), `oldest` or `spread`.
+
+**Running it.** The plan is saved on the machine the server runs on (`prune/<planId>/` in the server's data folder, or `MCP_PRUNE_DIR`). The job:
+
+- works one project and month at a time, reads that month's reports and applies the same rules; a month that now selects more reports than the plan counted is left untouched;
+- before each chunk, reads the chunk's reports again and skips any that are now protected or already gone; reports created after the plan are never deleted;
+- retries a busy or timed-out platform with backoff, re-checking which reports still exist, then tries smaller chunks; a report that holds a performance transaction cannot be deleted and is skipped; a permission refusal stops the job;
+- writes every report it handles to `audit.csv` (report id, project, test name, month, status, rule, result, time) and each month's list to `units/`;
+- saves a checkpoint after every chunk: `start_test_report_prune` with the same plan resumes after a pause, a cancel, `maxDeletes` or a restart.
+
+Plans older than 72 hours are refused unless `allowStalePlan: true` (`MCP_PRUNE_PLAN_MAX_AGE_HOURS` changes the limit). One job runs per cloud at a time.
+
+A job started by the tool runs inside the MCP server and stops when the client closes it. For a long clean-up, run the same plan in a terminal:
+
+```
+npx -y digital-ai-testing-mcp setup prune run <planId> --confirm "DELETE <total> REPORTS" [--max-deletes 1000] [--projects A,B]
+npx -y digital-ai-testing-mcp setup prune status <planId>
+npx -y digital-ai-testing-mcp setup prune pause|resume|cancel <planId>
+```
+
+Start with a small run (`maxDeletes: 1000` on one project), check the audit file and the status, then run the rest.
+
+**A list of report ids from another tool** (`idsFile`). When another tool or script has already chosen the reports, give its list instead of rules:
+
+```json
+{
+  "project": "Default",
+  "cloud": "<host>",
+  "rules": { "protect": [ … ], "rules": [ … ] },
+  "reports": [ { "reportId": 123456, "decision": "delete", "rule": "older than a year" },
+               { "reportId": 123999, "decision": "keep", "rule": "newest 10 of the group" } ]
+}
+```
+
+(`{"project": "…", "ids": [ … ]}` is the short form: every id to delete.) The plan:
+
+- reads every listed report; ids the project does not hold are named and left alone;
+- applies `protect` (the list's and the call's): a protected report is never deleted, listed or not;
+- when the list states its rules in the format above, runs them over every report of each month the list touches and compares each listed decision with its own. A difference is shown, and `start_test_report_prune` refuses until it is settled (or `acceptDisagreements: true`).
+
+The job deletes exactly the listed reports. Before the first deletion it saves every report id in the id ranges it will work in; at the end it compares the reporter with that snapshot and reports the result: every listed report gone, no other report in those ranges gone, every `keep` entry (control) still there, and the audit file agreeing with the reporter. `get_test_report_prune_status` with `verify: true` (or `setup prune verify <planId>`) runs the comparison again.
 
 #### Test reporting schema
 

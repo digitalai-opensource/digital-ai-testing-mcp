@@ -303,7 +303,7 @@ describe('device_maintenance', () => {
   let certs: string[] = [];
   let statuses: string[] = [];
   let os = 'Android';
-  let udid = 'LAB-01-UDID';
+  const udid = 'LAB-01-UDID';
   beforeAll(() => {
     process.env.DEVICE_CLEANUP_WATCH_MS = '600';
     extraHandler = (req) => {

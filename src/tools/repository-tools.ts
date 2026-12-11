@@ -109,10 +109,10 @@ export function registerRepositoryTools(server: McpServer): void {
 
   server.tool(
     'upload_repository_file',
-    'Uploads a file to the repository. You can assign it a unique name for easy reference in test scripts. Returns the numeric file ID — save this for future updates or downloads.' + serverFsUploadNotice(),
+    'Uploads a file to the repository. Its unique name (what tests use as cloud:<name>) is the file\'s name, or uniqueName when given; it cannot be changed later. Returns the numeric file ID and the stored unique name — save the ID for future updates or downloads.' + serverFsUploadNotice(),
     {
       localFilePath: z.string().describe('Absolute path to the local file to upload. ' + serverFsInputParam()),
-      uniqueName: z.string().optional().describe('A short unique alias for this file.'),
+      uniqueName: z.string().optional().describe('The name to store the file under, in place of the local file name. Keep the extension (e.g. data.csv). Cannot be changed after the upload.'),
       description: z
         .string()
         .max(255)
@@ -131,6 +131,19 @@ export function registerRepositoryTools(server: McpServer): void {
           projectId,
           projectName,
         });
+        // Report the name the platform STORED, never the one asked for (it used to echo a name that was not kept).
+        let storedName: string | undefined;
+        try {
+          storedName = (await getFileInfo(fileId)).uniqueName;
+        } catch {
+          storedName = undefined;
+        }
+        const nameLine = storedName
+          ? `Unique Name: ${storedName} (use it as cloud:${storedName})` +
+            (uniqueName && storedName !== uniqueName ? ` — the platform did not keep the requested name "${uniqueName}".` : '')
+          : uniqueName
+            ? `Unique Name: could not be read back; check it with get_repository_file_info ${fileId}.`
+            : '';
         return {
           content: [
             {
@@ -138,7 +151,7 @@ export function registerRepositoryTools(server: McpServer): void {
               text: [
                 `✅ File uploaded to repository.`,
                 `File ID: ${fileId}`,
-                uniqueName ? `Unique Name: ${uniqueName}` : '',
+                nameLine,
                 `Keep this ID to download or update the file later.`,
               ]
                 .filter(Boolean)
@@ -159,7 +172,7 @@ export function registerRepositoryTools(server: McpServer): void {
     'WARNING: The generated command embeds the active access key in plaintext. Instruct the user to run it immediately and not save or share the output.',
     {
       localFilePath: z.string().describe('Full path to the file on the user\'s local machine, used verbatim in the command.'),
-      uniqueName: z.string().optional().describe('A short unique alias for this file.'),
+      uniqueName: z.string().optional().describe('The name to store the file under, in place of the local file name. Keep the extension. Cannot be changed after the upload.'),
       description: z.string().max(255).optional().describe('Description of the file (max 255 characters).'),
       projectId: z.string().optional().describe('Project ID to associate with.'),
       projectName: z.string().optional().describe('Project name to associate with.'),
@@ -168,17 +181,24 @@ export function registerRepositoryTools(server: McpServer): void {
     },
     async ({ localFilePath, uniqueName, description, projectId, projectName, localPlatform, outputFormat }) => {
       const fields: Array<[string, string]> = [];
-      if (uniqueName) fields.push(['uniqueName', uniqueName]);
       if (description) fields.push(['description', description]);
       if (projectId) fields.push(['projectId', projectId]);
       if (projectName) fields.push(['projectName', projectName]);
+      // The platform takes the unique name from the uploaded file's name (a uniqueName field is ignored).
+      const nameNote = uniqueName
+        ? `The repository stores the file under the name it is uploaded with. The curl command sends it as "${uniqueName}".` +
+          (localPlatform === 'windows'
+            ? ` PowerShell sends the file's own name: copy or rename the file to "${uniqueName}" before running the PowerShell command.`
+            : '')
+        : undefined;
       const result = buildUploadCommand({
         path: '/api/v1/files',
-        files: [['file', localFilePath]],
+        files: [uniqueName ? ['file', localFilePath, uniqueName] : ['file', localFilePath]],
         fields,
         localPlatform,
+        notes: nameNote ? [nameNote] : undefined,
       });
-      return respond(outputFormat, commandPayload(result), result.humanText);
+      return respond(outputFormat, { ...commandPayload(result), ...(nameNote ? { uniqueNameNote: nameNote } : {}) }, result.humanText);
     }
   );
 
@@ -222,20 +242,35 @@ export function registerRepositoryTools(server: McpServer): void {
 
   server.tool(
     'update_repository_file',
-    "Replaces a file's content in-place while keeping the same numeric ID. Useful for updating test data files that your test scripts already reference by ID. You can also update the unique name or description.",
+    "Replaces a file's content in-place while keeping the same numeric ID and unique name. Useful for updating test data files that your test scripts already reference. The description can change too; the unique name cannot (to rename, upload under the new name and delete the old file).",
     {
       fileId: z.number().describe('The numeric file ID to update.'),
       localFilePath: z.string().optional().describe('New file path (replaces file content). ' + serverFsInputParam()),
-      uniqueName: z.string().optional().describe('New unique name alias.'),
+      uniqueName: z.string().optional().describe('Not supported: the platform keeps a file\'s unique name. Passing it is refused.'),
       description: z.string().optional().describe('New description.'),
     },
     async ({ fileId, localFilePath, uniqueName, description }) => {
+      if (uniqueName !== undefined) {
+        return {
+          content: [{
+            type: 'text',
+            text:
+              `Error: a repository file's unique name cannot be changed (the platform keeps the name the file was uploaded with). ` +
+              `Nothing was updated. To rename: upload_repository_file with uniqueName "${uniqueName}", point the tests at it, then delete_repository_file ${fileId}.` +
+              (localFilePath || description ? ' Call again without uniqueName to update the content or description.' : ''),
+          }],
+          isError: true,
+        };
+      }
+      if (!localFilePath && !description) {
+        return { content: [{ type: 'text', text: 'Error: nothing to update. Pass localFilePath (new content) and/or description.' }], isError: true };
+      }
       if (localFilePath) {
         const inputErr = validateInputPath(localFilePath);
         if (inputErr) return { content: [{ type: 'text', text: `Error: ${inputErr}` }], isError: true };
       }
       try {
-        await updateFile(fileId, { localPath: localFilePath, uniqueName, description });
+        await updateFile(fileId, { localPath: localFilePath, description });
         return {
           content: [{ type: 'text', text: `✅ File ${fileId} updated successfully.` }],
         };

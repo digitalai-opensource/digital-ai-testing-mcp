@@ -83,6 +83,7 @@
     "test:remediation": "vitest run tests/remediation.test.ts",
     "test:report-render": "vitest run tests/report-render.test.ts",
     "test:report-recipes": "vitest run tests/report-recipes.test.ts",
+    "test:report-prune": "vitest run tests/report-prune.test.ts",
     "test:report-jobs": "vitest run tests/report-jobs.test.ts",
     "test:failure-cause": "vitest run tests/failure-cause.test.ts",
     "test:report-case": "vitest run tests/report-case.test.ts",

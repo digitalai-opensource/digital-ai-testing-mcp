@@ -33,6 +33,7 @@ import { registerTestDebugTools } from './tools/test-debug-tools.js';
 import { registerWebInspectionTools } from './tools/web-inspection-tools.js';
 import { registerPerformanceTools } from './tools/performance-tools.js';
 import { registerUsageReportTools } from './tools/usage-report-tools.js';
+import { registerReportPruneTools } from './tools/report-prune-tools.js';
 import { registerTestRunTools } from './tools/test-run-tools.js';
 import { registerRemediationTools } from './tools/remediation-tools.js';
 import { registerReportTools, setReportRootsProvider, setLocalClientProvider } from './tools/report-tools.js';
@@ -177,6 +178,7 @@ const modules: Array<[string, RegisterFn]> = [
   ['web-inspection', registerWebInspectionTools],
   ['performance', registerPerformanceTools],
   ['usage-reports', registerUsageReportTools],
+  ['report-retention', registerReportPruneTools],
   ['test-runs', registerTestRunTools],
   ['remediation', registerRemediationTools], // set_feedback_reporting, record_feedback_note (records only while feedback reporting is on)
   ['report', registerReportTools], // render_report — core: reports come from every toolset

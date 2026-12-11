@@ -139,6 +139,7 @@ export const REGISTERED_TOOLS = [
   'detect_performance_outliers', 'performance_transaction_control',
   // Usage reports (v2, Cloud Admin only)
   'download_usage_report', 'get_usage_report_download_command', 'summarize_usage_report',
+  'plan_test_report_prune', 'start_test_report_prune', 'get_test_report_prune_status', 'control_test_report_prune',
   // Test runs — Espresso / XCUITest / Maestro executed by the platform
   'execute_test_run', 'get_test_run_status', 'cancel_test_run', 'get_test_run_command', 'generate_maestro_flow',
   'execute_playwright_run',

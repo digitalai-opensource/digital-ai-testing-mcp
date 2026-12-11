@@ -693,6 +693,10 @@ describe('long lists are scrolled: rows below the fold are mapped and reached ag
     const page = (name: string) => A(`<android.widget.TextView class="android.widget.TextView" package="com.example.app" text="Price" bounds="[40,100][600,180]" clickable="false" enabled="true"/><android.widget.TextView class="android.widget.TextView" package="com.example.app" text="${name}" bounds="[40,300][600,380]" clickable="false" enabled="true"/>`);
     const m = await run(names, page);
     assert.equal(m.screens.length, 2, m.screens.map((s) => s.title).join(', '));
+    // Two pages of only more rows of that list, 10 rows read: the rest is not read (a run read two such lists 8 pages deep).
+    const home = m.screens.find((s) => s.title === 'Home')!;
+    assert.equal(home.pages, 2);
+    assert.ok(m.notes.some((n) => /"Home": its list goes on with more rows like "Item1" \(10 read by page 2\)/.test(n)), m.notes.join(' | '));
   }, 120_000);
 });
 
@@ -1581,7 +1585,47 @@ describe('a route already followed from a screen of the same kind is covered, no
       assert.equal(s.navigation[0].note, 'same as on "Coffee Shop": leads to "Help chat"', name);
     }
     assert.deepEqual([...new Set(resumableRoutes(m).map((r) => r.screen))], ['Settings'], 'another kind of screen keeps its routes');
-    assert.match(m.stoppedBecause, /stopped short: 3 route\(s\) left .*\(the run listed 4; 4 were already followed from a screen of the same kind\)/);
+    assert.match(m.stoppedBecause, /stopped short: 3 route\(s\) left .*\(the run listed 4; 4 were already followed from a screen of the same kind or under another label\)/);
+  });
+
+  it('the same route open on four screens of one kind, none followed yet, is ONE route left (a run listed four)', () => {
+    const m = stored() as never as Parameters<typeof coveredByKind>[0];
+    for (const x of m.screens) for (const n of x.navigation) delete (n as { leadsTo?: string }).leadsTo;
+    // As the run listed it: the route on every detail screen, and the other screen's three.
+    m.frontier = [...['Coffee Shop', 'Pizza Place', 'Book Store', 'Grocer', 'Bakery', 'Taxi'].map((screen) => ({ screen, label: 'Questions about this order?' })),
+      ...['Questions about this order?', 'Language', 'Privacy'].map((label) => ({ screen: 'Settings', label }))];
+    const open = resumableRoutes(judgeStored(m)).filter((r) => r.label === 'Questions about this order?');
+    assert.deepEqual(open.map((r) => r.screen), ['Coffee Shop', 'Settings'], 'one for the detail screens, one for the other kind');
+    assert.match(m.stoppedBecause, /stopped short: 4 route\(s\) left .*the run listed 9; 5 are the same route as one still open \(followed once\)/);
+  });
+
+  it('a control read in two states, and one list row shown on two screens, are covered by the followed one', async () => {
+    const { sameControlFollowed } = await import('../src/api/app-crawl.js');
+    const rowXpath = "//*[starts-with(@resource-id,'com.example.app:id/tx.')][.//*[@text='Coffee' or @content-desc='Coffee']]";
+    const m = {
+      app: { platform: 'android', appId: 'com.example.app' }, device: { name: 'Phone', os: 'Android', version: '14' }, startedAt: '', taps: 0, notes: [],
+      stoppedBecause: 'the time budget (30 min) was reached', settings: { allowWritePaths: false, maxDepth: 4 },
+      screens: [
+        { title: 'Home', signature: 'home', foreground: '.Main', elements: 50, path: [], notVisited: [], navigation: [
+          route('Card ••4097 Balance $412.37', 'home.card', { leadsTo: 'Card' }),
+          route('Card ••4097 Balance $••••••', 'home.card'),
+          { label: 'Coffee Pending -$6.45', locator: { using: 'xpath', value: rowXpath } },
+        ] },
+        { title: 'Card', signature: 'card', foreground: '.Main', elements: 50, path: [route('Card', 'home.card')], notVisited: [], navigation: [
+          { label: 'Coffee Pending -$6.45 $1,000.00 (+4 similar rows)', locator: { using: 'xpath', value: rowXpath }, template: 'row:tx', leadsTo: 'Coffee' },
+          route('Details', 'account.details'),
+        ] },
+        { title: 'Coffee', signature: 'coffee', foreground: '.Main', elements: 30, path: [], navigation: [], notVisited: [] },
+        { title: 'Savings', signature: 'savings', foreground: '.Main', elements: 50, path: [], notVisited: [], navigation: [route('Details', 'account.details')] },
+      ],
+    } as never as Parameters<typeof coveredByKind>[0];
+    const home = m.screens[0];
+    assert.deepEqual(sameControlFollowed(m, home, home.navigation[1]), { on: 'Home', leadsTo: 'Card' }, 'the masked state of the card row');
+    assert.deepEqual(sameControlFollowed(m, home, home.navigation[2]), { on: 'Card', leadsTo: 'Coffee' }, 'the same row on another screen');
+    // An id alone across screens is not the same control: each account's Details opens its own details.
+    assert.equal(sameControlFollowed(m, m.screens[3], m.screens[3].navigation[0]), undefined);
+    // Left open: Details, once (two accounts' screens are of one kind: following it on one covers the other).
+    assert.deepEqual(resumableRoutes(m).map((r) => `${r.screen}: ${r.label}`), ['Card: Details']);
   });
 
   it('list rows, tabs, the way back and a route that reached no mapped screen are never covered', () => {

@@ -163,6 +163,8 @@ const SETTLE_UNCHANGED_MS = 2_000;
 const LOADER_STABLE_MS = 2_500;
 /** Pages of a long list read below the first (each one swipe). */
 const MAX_SCROLL_PAGES = 8;
+/** Rows of one collapsed list read below the fold before the rest of it is left (with two pages of only its rows). */
+export const LONG_LIST_ROWS = 10;
 
 /** Notes that describe how a run ended, not the app: a resume drops them and adds its own. */
 /** The app stayed behind another screen (the phone's launcher) after two launches: a phone problem, not a route's. */
@@ -196,14 +198,17 @@ const UNREACHED_NOTE = 'its screen could not be reached again by the stored rout
  * skipped as unreachable must still be resumable.
  */
 export function resumableRoutes(m: Manifest, allowWritePaths = m.settings?.allowWritePaths ?? false): Array<{ screen: string; label: string }> {
-  return m.screens.filter((x) => !x.login && !x.noRoute).flatMap((x) => {
+  const open = m.screens.filter((x) => !x.login && !x.noRoute).flatMap((x) => {
     const sheet = storedSystemPicker(x.navigation.map((n) => n.locator?.value), m.app.platform);
     if (sheet || unsafePath(m, x, allowWritePaths)) return [];
     return x.navigation
       // A way back (Back, Close, Cancel) leads to a screen already mapped: it is no route left to explore.
       .filter((n) => n.locator && !n.leadsTo && (!n.note || n.note === UNREACHED_NOTE) && !isBackRoute(n.label, n.locator.value) && !unsafeStep({ label: n.label, locator: n.locator }, x, allowWritePaths))
-      .map((n) => ({ screen: x.title, label: n.label }));
+      // The same control already followed (another state of it, or the same row on another screen) is no route left.
+      .filter((n) => !sameControlFollowed(m, x, n))
+      .map((n) => ({ screen: x, nav: n }));
   });
+  return oneEach(open).map((r) => ({ screen: r.screen.title, label: r.nav.label }));
 }
 
 /**
@@ -224,7 +229,7 @@ export function judgeStored(m: Manifest, allowWritePaths = m.settings?.allowWrit
       const unsafe = sheet ? `inside the system ${sheet}: not mapped` : unsafeRoute ? `its screen is ${unsafeRoute}` : unsafeStep({ label: n.label, locator: n.locator }, x, allowWritePaths);
       if (unsafe) { n.note = `not tapped: ${unsafe}`; continue; }
       // A map saved before the rule: a route already followed from a screen of the same kind is no route left.
-      const same = !x.login && !x.noRoute ? coveredByKind(m, x, n) : undefined;
+      const same = !x.login && !x.noRoute ? coveredByKind(m, x, n) ?? sameControlFollowed(m, x, n) : undefined;
       if (same) { n.note = coveredNote(same); covered++; }
     }
   }
@@ -236,11 +241,15 @@ export function judgeStored(m: Manifest, allowWritePaths = m.settings?.allowWrit
     // The routes the run listed that are no longer open, and of those, the ones a screen of the same kind covers.
     const openNow = new Set(open.map((r) => `${r.screen}|${r.label}`));
     const gone = listed.filter((r) => !openNow.has(`${r.screen}|${r.label}`));
-    const same = covered ? gone.filter((r) => m.screens.find((x) => x.title === r.screen)?.navigation.some((n) => n.label === r.label && n.note?.startsWith('same as on '))).length : 0;
-    const forbidden = gone.length - same;
+    const noteOf = (r: { screen: string; label: string }) => m.screens.find((x) => x.title === r.screen)?.navigation.find((n) => n.label === r.label)?.note;
+    const same = covered ? gone.filter((r) => noteOf(r)?.startsWith('same as on ')).length : 0;
+    // Still open, but one route with another listed one (the same row on two screens, the same control on screens of one kind).
+    const merged = gone.filter((r) => { const n = noteOf(r); return !n || n === UNREACHED_NOTE; }).length;
+    const forbidden = gone.length - same - merged;
     const why = [
-      ...(forbidden ? [`${open.length ? 'the others are' : 'they are'} ones an exploration does not tap under today's rules (${FORBIDDEN_KINDS})`] : []),
-      ...(same ? [`${same} ${same === 1 ? 'was' : 'were'} already followed from a screen of the same kind`] : []),
+      ...(forbidden ? [`${forbidden} ${forbidden === 1 ? 'is one' : 'are ones'} an exploration does not tap under today's rules (${FORBIDDEN_KINDS})`] : []),
+      ...(same ? [`${same} ${same === 1 ? 'was' : 'were'} already followed from a screen of the same kind or under another label`] : []),
+      ...(merged ? [`${merged} ${merged === 1 ? 'is' : 'are'} the same route as one still open (followed once)`] : []),
     ].join('; ');
     m.stoppedBecause = open.length
       ? `stopped short: ${open.length} route(s) left to follow under today's rules (the run listed ${before}${why ? `; ${why}` : ''}); they are listed in frontier, and resumeFrom follows them`
@@ -307,6 +316,57 @@ export function coveredByKind(m: Manifest, screen: ManifestScreen, nav: Manifest
 
 /** The note a covered route carries (it is no route left to follow). */
 export const coveredNote = (c: { on: string; leadsTo: string }) => `same as on "${c.on}": leads to "${c.leadsTo}"`;
+
+/** A locator that names the control by its text (a list row located by its merchant): the same locator is the same row. */
+const namesText = (value: string) => /@(text|label|name|content-desc)\s*=\s*['"][^'"]+['"]/.test(value);
+
+/**
+ * The same control already followed under another label or from another screen. (1) The same locator on THIS screen that
+ * was followed: one control read in two states (DAI Bank's card row "Balance $412.37" and, after "Hide balances",
+ * "Balance $••••••" — the masked one was left as a route). (2) The same locator naming the control's text, followed from
+ * ANOTHER screen to a mapped screen: one list row shown on two screens (a transaction on the home screen and in the
+ * account's list). An id alone is not enough across screens: "Details" on two accounts opens two accounts' details.
+ */
+export function sameControlFollowed(m: Manifest, screen: ManifestScreen, nav: ManifestScreen['navigation'][number]): { on: string; leadsTo: string } | undefined {
+  const value = nav.locator?.value;
+  if (!value || nav.leadsTo) return undefined;
+  const mapped = (t?: string) => !!t && m.screens.some((x) => x.title === t);
+  const here = screen.navigation.find((n) => n !== nav && n.locator?.value === value && n.leadsTo && n.leadsTo !== screen.title && mapped(n.leadsTo));
+  if (here) return { on: screen.title, leadsTo: here.leadsTo! };
+  if (!namesText(value)) return undefined;
+  for (const other of m.screens) {
+    if (other === screen || other.login || other.noRoute) continue;
+    const done = other.navigation.find((n) => n.locator?.value === value && n.leadsTo && n.leadsTo !== other.title && mapped(n.leadsTo));
+    if (done) return { on: other.title, leadsTo: done.leadsTo! };
+  }
+  return undefined;
+}
+
+/**
+ * Open routes that are one route: the same text-naming locator on two screens (one row shown on the home screen and in a
+ * list), or the same label on screens of one kind (four transaction screens, each with "Questions about this
+ * transaction?"). Following the first covers the others (sameControlFollowed / coveredByKind skip them then), so they
+ * are listed once: a run that ran out of time listed 8 routes left where 4 needed a tap.
+ */
+function oneEach<T extends { screen: ManifestScreen; nav: ManifestScreen['navigation'][number] }>(open: T[]): T[] {
+  const kept: T[] = [];
+  for (const r of open) {
+    const value = r.nav.locator?.value ?? '';
+    const dup = kept.some((k) => {
+      if (k.screen === r.screen) return k.nav.locator?.value === value && !!value;
+      if (namesText(value) && k.nav.locator?.value === value) return true;
+      const isRow = (n: typeof r.nav) => !!(n.template || n.rowProbe || n.menuOf || n.tab);
+      if (isRow(r.nav) || isRow(k.nav)) return false;
+      const label = baseLabel(r.nav.label).trim();
+      return !!label && baseLabel(k.nav.label).trim() === label && sameKindOfScreen(
+        { ...k.screen, navigation: k.screen.navigation.filter((n) => !n.tab) },
+        { ...r.screen, navigation: r.screen.navigation.filter((n) => !n.tab) },
+      );
+    });
+    if (!dup) kept.push(r);
+  }
+  return kept;
+}
 
 const samePath = (a: ManifestStep[], b: ManifestStep[]) => a.length === b.length && a.every((st, i) => st.label === b[i].label && st.locator.value === b[i].locator.value);
 
@@ -791,7 +851,12 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
    */
   // What the screen SHOWS (its texts): the signature leaves text out, so two pages of one list have the same signature.
   const shows = (r: { els: ScreenElement[] }) => r.els.map((e) => `${e.text ?? ''}|${e.description ?? ''}`).join('\n');
-  const scanBelow = async (screen: ManifestScreen) => {
+  // Screens whose list scan stopped at LONG_LIST_ROWS, and those of them whose list then proved to be a menu (read again
+  // to the end, the new rows followed as rows of that menu).
+  const listCut = new Map<ManifestScreen, number>();
+  const rescanAsMenu = new Map<ManifestScreen, { menuOf: string; readTo: number }>();
+  /** `menuOf`: the list is a menu read again after a cut; its first `readTo` pages were read before (nothing new there). */
+  const scanBelow = async (screen: ManifestScreen, menuOf?: string, readTo = 0) => {
     if (!screen.scrollArea || screen.pages !== undefined) return;
     const area = screen.scrollArea;
     const seen = new Set([...screen.navigation.flatMap((n) => [n.label, ...(n.rows ?? []).map((r) => r.label)]), ...screen.notVisited.map((n) => n.label)].map((l) => (l.replace(/ \(\+\d+ similar rows\)$/, '').replace(SIMILAR_CONTROLS, ''))));
@@ -803,6 +868,7 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
     if (!isScreen(prev, screen)) return;
     let pages = 0;
     let quiet = 0;
+    let oneListPages = 0;
     // What the advertisements read so far say: a sponsored card cut by a page is still known by its words on the next.
     let ads = candidateTaps(prev.els, opts.allowWritePaths).ads;
     for (let page = 1; page <= MAX_SCROLL_PAGES && !overBudget(); page++) {
@@ -818,6 +884,9 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
       const optionsBelow = choiceRows(cur.els);
       let added = 0;
       let routes = 0;
+      // Routes of this page that joined a list already on the screen (more rows of one collapsed template).
+      let joined = 0;
+      const joinedTo = new Set<ManifestScreen['navigation'][number]>();
       for (const e of taps.flatMap((t) => [t.element, ...(t.siblings ?? [])])) {
         const label = labelOf(e);
         const locator = label ? locatorFor(e, p, cur.els) : null;
@@ -833,7 +902,9 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
         seen.add(label); kinds.add(baseLabel(label)); added++; routes++;
         const tpl = e.inList || e.row ? rowTemplate(e) : undefined;
         const group = tpl ? screen.navigation.find((n) => n.template === tpl) : undefined;
-        if (group) (group.rows ??= []).push({ label, locator, scrollPage: page });
+        // A list already judged a menu: every row is a route of that menu.
+        if (group && menuOf) screen.navigation.push({ label, locator, scrollPage: page, menuOf });
+        else if (group) { (group.rows ??= []).push({ label, locator, scrollPage: page }); joined++; joinedTo.add(group); }
         else screen.navigation.push({ label, locator, scrollPage: page, ...(tpl ? { template: tpl } : {}), ...(hasWords(e) ? {} : { unlabeled: true as const }), ...(optionsBelow.has(e) ? { selects: true as const } : {}) });
       }
       const fresh: ManifestScreen['notVisited'] = [];
@@ -869,8 +940,22 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
         a.entry.label = a.entry.label.replace(/ \(\+(\d+) similar\)$/, (_m, c: string) => ` (+${Number(c) + 1} similar)`);
       }
       for (const n of fresh) { seen.add(n.label); kinds.add(baseLabel(n.label)); added++; screen.notVisited.push(n); }
+      // Two pages in a row that only add rows to a list already collapsed, once that list holds LONG_LIST_ROWS rows: a long
+      // list of one kind (transactions, products). Its rows lead to one kind of screen, and two of them are probed; the
+      // rest is not read (DAI Bank's Checking and card lists were read 8 pages deep, ~50 s each, and the 30-minute run
+      // ended with routes left). A list the probe finds to be a menu keeps the rows read so far.
+      const onlyRows = joined > 0 && joined === routes && fresh.length === 0;
+      oneListPages = onlyRows ? oneListPages + 1 : 0;
+      const longest = Math.max(0, ...[...joinedTo].map((g) => (g.rows?.length ?? 0) + 1));
+      if (!menuOf && oneListPages >= 2 && longest >= LONG_LIST_ROWS) {
+        const g = [...joinedTo][0];
+        manifest.notes.push(`"${screen.title}": its list goes on with more rows like "${g.label.replace(/ \(\+\d+ similar rows\)$/, '')}" (${longest} read by page ${page}): rows of one list, not read further.`);
+        listCut.set(screen, page);
+        pages = page;
+        break;
+      }
       // Two pages with nothing new: the rest of the list repeats what was seen (an endless feed).
-      quiet = added ? 0 : quiet + 1;
+      quiet = added || page <= readTo ? 0 : quiet + 1;
       if (quiet >= 2) break;
       prev = cur;
     }
@@ -946,7 +1031,7 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
       const unsafe = unsafeStep({ label: nav.label, locator: nav.locator }, screen, opts.allowWritePaths);
       if (unsafe) { nav.note = `not tapped: ${unsafe}`; continue; }
       // Followed already from a screen of the same kind, and it reached a mapped screen: nothing new behind it.
-      const covered = coveredByKind(manifest, screen, nav);
+      const covered = coveredByKind(manifest, screen, nav) ?? sameControlFollowed(manifest, screen, nav);
       if (covered) { nav.note = coveredNote(covered); continue; }
       let here: Awaited<ReturnType<typeof read>> = await read();
       // Back up the navigation stack first (cheap, and on iOS a relaunch can restore the app's last screen instead of the
@@ -1115,6 +1200,15 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
         }
         if (!stop) expandMenu(nav, screen);
         if (!stop) menuOfOneKind(nav, screen);
+        const asMenu = rescanAsMenu.get(screen);
+        if (asMenu !== undefined && !stop && !(stop = overBudget())) {
+          rescanAsMenu.delete(screen);
+          // The "not read further" note no longer holds: the list is read to its end now.
+          manifest.notes = manifest.notes.filter((t) => !t.startsWith(`"${screen.title}": its list goes on with more rows like `));
+          delete screen.pages;
+          // Inside the route's finally: a failure here must not hide the route's own error.
+          try { await toScreen(screen); await scanBelow(screen, asMenu.menuOf, asMenu.readTo); } catch { screen.pages ??= 0; }
+        }
         if (!stop) tick(`"${nav.label.slice(0, 60)}" on "${screen.title}": ${nav.leadsTo ? `leads to "${nav.leadsTo}"` : nav.note ?? 'followed'}`);
       }
     }
@@ -1158,6 +1252,9 @@ export async function exploreApp(target: ExploreTarget, opts: ExploreOptions, re
       if (nav.leadsTo && nav.leadsTo !== first && rest.length && !sameKind) {
         screen.navigation.splice(at + 1, 0, ...rest.map((r) => ({ label: r.label, locator: r.locator, ...(r.scrollPage ? { scrollPage: r.scrollPage } : {}), ...(nav.selects ? { selects: true as const } : {}), menuOf: first || nav.label })));
         manifest.notes.push(`"${screen.title}": its list is a menu ("${nav.label}" leads elsewhere than the first row): every row is followed.`);
+        // Its scan stopped as at a long list of one kind: the rest of the menu is read now.
+        const cutAt = listCut.get(screen);
+        if (cutAt !== undefined) { listCut.delete(screen); rescanAsMenu.set(screen, { menuOf: first || nav.label, readTo: cutAt }); }
       }
     }
   };

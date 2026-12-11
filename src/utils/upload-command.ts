@@ -9,8 +9,9 @@ import { getActiveAccessKey, getActiveUrl, getActiveAuthScheme } from '../api/cl
 export interface UploadCommandSpec {
   /** Full endpoint URL is built from the active base URL + this path (leading slash). */
   path: string;
-  /** Multipart file fields: [formFieldName, localFilePath]. */
-  files: Array<[string, string]>;
+  /** Multipart file fields: [formFieldName, localFilePath, nameSentForTheFile?]. curl sends the third as the part's
+   *  filename; PowerShell's -Form always sends the file's own name (the caller adds a note saying so). */
+  files: Array<[string, string] | [string, string, string]>;
   /** Multipart scalar fields: [formFieldName, value]. */
   fields: Array<[string, string]>;
   /** Platform of the machine that will RUN the command (cannot be inferred — under Docker/remote the server's OS is not the caller's). */
@@ -42,8 +43,9 @@ export function buildUploadCommand(spec: UploadCommandSpec): UploadCommandResult
     curlLines.push(`  -H "X-API-KEY: ${accessKey}" \\`);
     curlLines.push(`  -H "Authorization: Bearer ${accessKey}" \\`);
   }
-  for (const [field, filePath] of spec.files) {
-    curlLines.push(`  -F "${field}=@${filePath.replace(/\\/g, '/')}" \\`);
+  for (const [field, filePath, sentName] of spec.files) {
+    const nameSuffix = sentName ? `;filename=${sentName}` : '';
+    curlLines.push(`  -F "${field}=@${filePath.replace(/\\/g, '/')}${nameSuffix}" \\`);
   }
   for (const [k, v] of spec.fields) curlLines.push(`  -F "${k}=${v}" \\`);
   curlLines.push(`  "${endpoint}"`);

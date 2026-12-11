@@ -115,6 +115,7 @@ Commands:
   test [name]         Check one profile, or all, against the API
   doctor              A report for support: install, profiles, keychain and AI clients (never a key)
   path                Show where the profiles file is
+  prune …             Run a test report clean-up plan in this terminal (setup prune help)
   reports [off]       Show where reports are saved (the data folder's reports/), or clear a report folder from before 3.0
   app-login [name [remove]]  Save a test login for App Exploration (password in the OS keychain), list or remove one
   options [name [value|default]]  Show or set server options (a smaller tool list, the report pointer, feedback reporting, …)
@@ -2110,6 +2111,14 @@ export async function runSetupCli(argv: string[], io: SetupIO = terminalIO()): P
           offline: { type: 'boolean' },
           migrate: { type: 'boolean' },
           'data-dir': { type: 'string' },
+          confirm: { type: 'string' },
+          'max-deletes': { type: 'string' },
+          projects: { type: 'string' },
+          'chunk-size': { type: 'string' },
+          'pause-ms': { type: 'string' },
+          profile: { type: 'string' },
+          'allow-stale': { type: 'boolean' },
+          'accept-disagreements': { type: 'boolean' },
           yes: { type: 'boolean', short: 'y' },
           help: { type: 'boolean', short: 'h' },
         },
@@ -2130,6 +2139,10 @@ export async function runSetupCli(argv: string[], io: SetupIO = terminalIO()): P
     if (command === 'options' || command === 'option') {
       cmdOptions(io, name, extra);
       return 0;
+    }
+    if (command === 'prune') {
+      const { cmdPrune } = await import('./prune.js');
+      return await cmdPrune(io, name, extra[0], flags as never);
     }
     if (command === 'app-login' || command === 'app-logins') {
       await cmdAppLogin(io, name, extra, flags);

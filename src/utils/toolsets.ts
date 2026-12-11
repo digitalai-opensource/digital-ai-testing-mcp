@@ -104,7 +104,7 @@ export const TOOLSETS: Record<string, { modules: string[]; description: string }
   inspection: { modules: ['inspection', 'web-inspection', 'debug', 'exploration'], description: 'live device and browser inspection sessions, app exploration, Android Auto/CarPlay, remote debug' },
   authoring: { modules: ['boilerplate', 'test-runs'], description: 'test boilerplate, Espresso/XCUITest/Maestro test runs' },
   browsers: { modules: ['browsers'], description: 'browser listing and Selenium sessions' },
-  admin: { modules: ['users', 'projects', 'backup', 'usage-reports', 'workflows'], description: 'users, projects, backups, usage reports, usage, utilization and license reports, project setup workflows' },
+  admin: { modules: ['users', 'projects', 'backup', 'usage-reports', 'workflows', 'report-retention'], description: 'users, projects, backups, usage reports, test report clean-up, usage, utilization and license reports, project setup workflows' },
 };
 
 /** Always loaded in full: connection/environment basics, toolset control, and the test-delivery backstop. */

@@ -8,7 +8,7 @@
 
 Talk to your Digital.ai Testing device farm from your AI assistant. This MCP (Model Context Protocol) server connects AI clients such as Claude, GitHub Copilot and Cursor to Digital.ai Testing, so you can ask in plain language to find devices, install apps, explore an app on a real device, generate tests, run test suites, investigate failures and compare performance.
 
-It provides **237 tools**, **3 resources** and **6 prompts** across 28 capability areas: device management, test execution (including Espresso, XCUITest, Maestro and Playwright test runs), app lifecycle, reporting and root-cause analysis, analytics, performance, project administration, interactive mobile inspection, interactive browser inspection, and more.
+It provides **241 tools**, **3 resources** and **6 prompts** across 28 capability areas: device management, test execution (including Espresso, XCUITest, Maestro and Playwright test runs), app lifecycle, reporting and root-cause analysis, analytics, performance, project administration, interactive mobile inspection, interactive browser inspection, and more.
 
 ---
 
@@ -685,7 +685,7 @@ Every tool definition the server lists is read by the AI before it does anything
 | `inspection,authoring` | about 241,000 characters (roughly 60K tokens) | 58% |
 | `core` | about 134,000 characters (roughly 34K tokens) | 32% |
 
-Measured with all 237 tools. Tokens are estimated at about four characters each; the exact count depends on the AI model. The server's instructions add about 6,000 characters whatever the setting.
+Measured with all 241 tools. Tokens are estimated at about four characters each; the exact count depends on the AI model. The server's instructions add about 6,000 characters whatever the setting.
 
 Nothing becomes unavailable. Tools outside the chosen toolsets are still listed, with a one-line description. When the AI calls one, the server loads that whole toolset and replies with the tool's full description and parameter guidance, then the AI calls it again — so it always sees the detailed usage guidance before the tool runs. That first call executes nothing (it is marked read-only for clients that honour tool annotations). The report tools named after one report are the exception: their first call builds the report when its arguments are valid, so a report is one call under any setting. The AI can also load toolsets up front with `enable_toolset`, whose reply lists a typed signature for every tool it loaded — so even a client that never refreshes its tool list has the exact parameter names and types. Leave `MCP_TOOLSETS` unset (the default) to load everything in full.
 
@@ -698,7 +698,7 @@ Nothing becomes unavailable. Tools outside the chosen toolsets are still listed,
 | `inspection` | Live device and browser inspection, Android Auto / CarPlay, remote debug |
 | `authoring` | Test boilerplate, Espresso / XCUITest / Maestro / Playwright test runs |
 | `browsers` | Browser listing and Selenium sessions |
-| `admin` | Users, projects, backups, usage reports, the usage summary, device utilization and license usage reports, project workflows |
+| `admin` | Users, projects, backups, test report clean-up, usage reports, the usage summary, device utilization and license usage reports, project workflows |
 
 Set it without editing a configuration file: `setup options toolsets reporting` (see [the setup command](#the-setup-command)).
 
@@ -763,7 +763,7 @@ The server follows the work as it happens: find a device, **explore** an app or 
 
 ### All capability areas
 
-237 tools across 28 capability areas. The complete per-tool reference — descriptions, filters, access requirements and usage notes — is in **[docs/tools.md](docs/tools.md)**.
+241 tools across 28 capability areas. The complete per-tool reference — descriptions, filters, access requirements and usage notes — is in **[docs/tools.md](docs/tools.md)**.
 
 | Area | Tools | Highlights |
 |---|---|---|
@@ -779,7 +779,7 @@ The server follows the work as it happens: find a device, **explore** an app or 
 | [Backup](docs/tools.md#backup) | 1 | Trigger a system backup |
 | [Health & Diagnostics](docs/tools.md#health--diagnostics) | 7 | Farm snapshot, iOS readiness, agent status, active sessions, reporter storage, license limits and utilization |
 | [Coverage Analytics](docs/tools.md#coverage-analytics) | 2 | Tested-vs-available device gap analysis |
-| [Reporting](docs/tools.md#reporting) | 25 | Search/filter test reports, root-cause analysis, failure summarization, stability, trends, logs, video download (byte ranges), share links, attachment download command, cleanup |
+| [Reporting](docs/tools.md#reporting) | 29 | Search/filter test reports, root-cause analysis, failure summarization, stability, trends, logs, video download (byte ranges), share links, attachment download command, cleanup, rule-based clean-up of old reports at scale (plan, then a resumable background job) |
 | [Test Runs](docs/tools.md#test-runs-espresso--xcuitest--maestro) | 6 | Run Espresso, XCUITest, Maestro and Playwright suites on the platform; status, cancel, local command; generate Maestro flows |
 | [Test Views](docs/tools.md#test-views) | 7 | Dashboard view groups |
 | [Transactions & Performance](docs/tools.md#transactions--performance) | 4 | CPU/memory/battery/Speed Index analytics |

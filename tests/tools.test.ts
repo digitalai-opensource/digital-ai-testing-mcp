@@ -378,8 +378,9 @@ describe('Upload-command tools emit a runnable command without any API call', ()
     assert.notEqual(res.isError, true);
     assert.match(text, /curl -X POST/);
     assert.match(text, /api\/v1\/files/);
-    assert.match(text, /-F "file=@\/home\/me\/data\.csv"/);
-    assert.match(text, /-F "uniqueName=mydata"/);
+    // The platform names the file by the uploaded file name; a uniqueName field is ignored.
+    assert.match(text, /-F "file=@\/home\/me\/data\.csv;filename=mydata"/);
+    assert.doesNotMatch(text, /-F "uniqueName=/);
     // Short (non-JWT) key → Bearer plus X-API-KEY
     assert.match(text, /X-API-KEY/);
   });

@@ -107,9 +107,11 @@ export async function uploadFile(
   }
 ): Promise<number> {
   try {
+    // The platform names a repository file by the uploaded part's FILE NAME and ignores a `uniqueName` field (and the
+    // other spellings tried: unique_name, alias, fileName, a query parameter). So a chosen unique name is sent as the
+    // part's file name.
     const form = new FormData();
-    form.append('file', createReadStream(localPath));
-    if (params?.uniqueName) form.append('uniqueName', params.uniqueName);
+    form.append('file', createReadStream(localPath), params?.uniqueName ? { filename: params.uniqueName } : undefined);
     if (params?.description) form.append('description', params.description);
     if (params?.projectId) form.append('projectId', params.projectId);
     if (params?.projectName) form.append('projectName', params.projectName);
@@ -131,14 +133,15 @@ export async function downloadFile(fileId: number, localPath: string): Promise<v
   }
 }
 
+/** A file's unique name cannot be changed: PATCH ignores a `uniqueName` field and the new content's file name alike.
+ *  Only the content and the description change. */
 export async function updateFile(
   fileId: number,
-  params: { localPath?: string; uniqueName?: string; description?: string }
+  params: { localPath?: string; description?: string }
 ): Promise<void> {
   try {
     const form = new FormData();
     if (params.localPath) form.append('file', createReadStream(params.localPath));
-    if (params.uniqueName) form.append('uniqueName', params.uniqueName);
     if (params.description) form.append('description', params.description);
 
     await apiPatchForm(`/api/v1/files/${fileId}`, form);
