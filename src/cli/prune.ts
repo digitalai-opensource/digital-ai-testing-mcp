@@ -84,7 +84,7 @@ export async function cmdPrune(io: PruneIO, sub: string | undefined, planId: str
   const projects = flags.projects?.split(',').map((s) => s.trim()).filter(Boolean);
   const problem = await startProblem(plan, { confirm: flags.confirm ?? '', allowStalePlan: flags['allow-stale'], projects, acceptDisagreements: flags['accept-disagreements'] });
   if (problem) {
-    io.err(flags.confirm ? problem : `This deletes ${plan.totals.delete} test reports and cannot be undone. Add --confirm "${confirmString(plan)}".`);
+    io.err(flags.confirm || !problem.startsWith('confirm must be') ? problem : `This deletes ${plan.totals.delete} test reports and cannot be undone. Add --confirm "${confirmString(plan)}".`);
     return 1;
   }
   let stopping = false;

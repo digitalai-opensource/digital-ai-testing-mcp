@@ -42,7 +42,7 @@ import { getCurrentAndFutureReservations } from '../api/reservations.js';
 import { getActiveSessions } from '../api/sessions.js';
 
 export { DO_NOT_USE_RE, isDoNotUse } from '../utils/do-not-use.js';
-import { isDoNotUse } from '../utils/do-not-use.js';
+import { skipReason } from '../utils/do-not-use.js';
 
 // Region affinity by cloud hostname — used as the preferRegions default so callers
 // get server-proximate devices without passing the param explicitly.
@@ -787,6 +787,7 @@ export function registerDeviceTools(server: McpServer): void {
         }
 
         if (action === 'enable_uiautomator') {
+          if (notAndroid) return notAndroid;
           await setDeviceUiAutomator(resolved.id, true);
           return { content: [{ type: 'text', text: `✅ UIAutomator is back with the platform on ${label}; automation sessions can start again.` }] };
         }
@@ -944,7 +945,7 @@ export function registerDeviceTools(server: McpServer): void {
       includeDoNotUse: z
         .boolean()
         .optional()
-        .describe('Devices whose tags or name mark them do-not-use ("DoNotTake", "DONTTAKE", "Do Not Use", "Reserved"…) are skipped by default — another team has set them aside. They are returned only when no other device matches (with a warning), or always when this is true.'),
+        .describe('Devices whose tags or name mark them do-not-use ("DoNotTake", "DONTTAKE", "Do Not Use", "Reserved"…) are skipped by default — another team has set them aside. So are devices whose name starts with "acknowledged" (flagged by the lab\'s monitor as possibly faulty). They are returned only when no other device matches (with a warning), or always when this is true.'),
       outputFormat: outputFormatParam,
     },
     async ({ os, osVersion, manufacturer, model, tags, category, preferRegions, requireAudioLine, includeDoNotUse, applicationId, outputFormat }) => {
@@ -987,11 +988,14 @@ export function registerDeviceTools(server: McpServer): void {
         const allAvailable = filtered.filter(
           (d) => d.displayStatus.toLowerCase() === 'available'
         );
-        const usable = includeDoNotUse ? allAvailable : allAvailable.filter((d) => !isDoNotUse(d));
-        const skippedDoNotUse = allAvailable.length - usable.length;
-        // Fall back to set-aside devices only when nothing else is free — and say so.
+        const usable = includeDoNotUse ? allAvailable : allAvailable.filter((d) => !skipReason(d));
+        const skippedLabFlagged = includeDoNotUse ? 0 : allAvailable.filter((d) => skipReason(d) === 'lab-flagged').length;
+        const skippedDoNotUse = allAvailable.length - usable.length - skippedLabFlagged;
+        // Fall back to skipped devices only when nothing else is free — and say so. A device the lab monitor flagged
+        // comes after one another team set aside: the first is likely to fail, the second only needs its owner's OK.
         const onlyDoNotUseLeft = usable.length === 0 && allAvailable.length > 0;
-        const available = onlyDoNotUseLeft ? allAvailable : usable;
+        const setAsideOnly = allAvailable.filter((d) => skipReason(d) !== 'lab-flagged');
+        const available = onlyDoNotUseLeft ? (setAsideOnly.length > 0 ? setAsideOnly : allAvailable) : usable;
 
         if (available.length > 0) {
           // Apply region preference: pick first available device in the highest-priority region.
@@ -1010,6 +1014,12 @@ export function registerDeviceTools(server: McpServer): void {
             }
           }
 
+          const pickedReason = onlyDoNotUseLeft ? skipReason(d) : undefined;
+          const fallbackWarning = pickedReason === 'lab-flagged'
+            ? `Only skipped devices are free — this one's name starts with "acknowledged": the lab's monitor flagged it as possibly faulty. A failure on it may be the device's, not the app's.`
+            : pickedReason === 'do-not-use'
+              ? 'Only devices marked do-not-use (tag or name) are free — this one was set aside by another team. Confirm with its owner before using it.'
+              : undefined;
           // iPhones carry their serial in iosUdid (udid can be empty there), as debug-tools and the health tools read it.
           const serial = /ios/i.test(d.deviceOs ?? '') ? (d.iosUdid || d.udid) : d.udid;
           const structured = {
@@ -1033,7 +1043,9 @@ export function registerDeviceTools(server: McpServer): void {
             alternativesAvailable: available.length - 1,
             ...(minOsNote ? { minOsNote } : {}),
             ...(skippedDoNotUse > 0 && !onlyDoNotUseLeft ? { skippedDoNotUse } : {}),
-            ...(onlyDoNotUseLeft ? { doNotUseWarning: 'Only devices marked do-not-use (tag or name) are free — this one was set aside by another team. Confirm with its owner before using it.' } : {}),
+            ...(skippedLabFlagged > 0 && !onlyDoNotUseLeft ? { skippedLabFlagged } : {}),
+            ...(fallbackWarning ? { doNotUseWarning: fallbackWarning } : {}),
+            ...(pickedReason === 'lab-flagged' ? { labFlagged: true } : {}),
             regionPreferenceApplied,
             preferredRegionUsed,
             preferRegionsDefaulted: regionsDefaulted,
@@ -1058,7 +1070,8 @@ export function registerDeviceTools(server: McpServer): void {
             requireAudioLine ? `\n${TELEPHONY_REFERENCE}` : '',
             minOsNote ?? '',
             skippedDoNotUse > 0 && !onlyDoNotUseLeft ? `${skippedDoNotUse} available device(s) marked do-not-use (tag or name) were skipped — pass includeDoNotUse: true to consider them.` : '',
-            onlyDoNotUseLeft ? '⚠️  Only devices marked do-not-use (tag or name) are free — this one was set aside by another team. Confirm with its owner before using it.' : '',
+            skippedLabFlagged > 0 && !onlyDoNotUseLeft ? `${skippedLabFlagged} available device(s) whose name starts with "acknowledged" (flagged by the lab's monitor as possibly faulty) were skipped — pass includeDoNotUse: true to consider them.` : '',
+            fallbackWarning ? `⚠️  ${fallbackWarning}` : '',
             regionNote,
           ].filter(Boolean).join('\n');
           return respond(outputFormat, structured, humanText);

@@ -70,6 +70,19 @@ if (process.argv[2] === 'setup') {
   await new Promise<void>((r) => process.stdout.write('', () => r())); // flush before exiting
   process.exit(code);
 }
+// Any other arguments in a terminal: a setup command typed without "setup" would otherwise start the server, which
+// waits silently on stdin and looks hung. Say what to run instead and exit (src/cli/misdirected.ts).
+if (process.argv.length > 2) {
+  const { misdirectedArgs } = await import('./cli/misdirected.js');
+  const { setupCommand } = await import('./cli/clients.js');
+  const hit = misdirectedArgs(process.argv.slice(2), process.stdin.isTTY === true, setupCommand(), getServerVersion() ?? '');
+  if (hit) {
+    const out = hit.code === 0 ? process.stdout : process.stderr;
+    // Wait for the stream that was written: on a pipe the write is asynchronous and process.exit would drop it.
+    await new Promise<void>((r) => out.write(hit.text.endsWith('\n') ? hit.text : `${hit.text}\n`, () => r()));
+    process.exit(hit.code);
+  }
+}
 
 dotenv.config({ quiet: true });
 // Options saved with `setup options` (a smaller tool list, the report pointer, feedback reporting, …): set here, before anything

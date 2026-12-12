@@ -18,7 +18,7 @@ import { judgeFailure, judgeHeal, parseHealedLocators, type HistoryRun, type Hea
 import { scriptIntent, type ScriptFile, type ScriptIntent } from '../utils/test-intent.js';
 import { causeGroupKey, causeQuote, stripAnsi } from '../utils/failure-cause.js';
 import { redact } from '../utils/remediation.js';
-import { isDoNotUse } from '../utils/do-not-use.js';
+import { isDoNotUse, isLabFlagged } from '../utils/do-not-use.js';
 import type { TestFilterField } from '../types/digital-ai.js';
 
 export interface DebugRequest {
@@ -82,7 +82,7 @@ export interface Diagnosis {
     note?: string;
   };
   sameDevice?: { total: number; failed: number; windowHours: number };
-  deviceNow?: { status?: string; setAside?: boolean; note?: string };
+  deviceNow?: { status?: string; setAside?: boolean; labFlagged?: boolean; note?: string };
   healed: HealedLocator[];
   selfHealing?: boolean;
   rca?: { status: string; hypothesis?: string };
@@ -146,6 +146,7 @@ async function resolveReport(req: DebugRequest): Promise<{ raw: RawReport; picke
   let name = req.testName;
   let runs = (await listTestsSortedDesc({ filter: [{ property: 'name', operator: '=', value: name }], limit: 25 }, undefined, req.projectName)).data ?? [];
   let byPart = false;
+  let nearCut = false;
   if (!runs.length) {
     // The name as the user or the script says it ("test_login", "LoginTest") is often only part of the report name
     // ("LoginTest.test_login (Pixel 7)"): two calls were wasted guessing it. The reporter's contains ignores letter case;
@@ -154,7 +155,7 @@ async function resolveReport(req: DebugRequest): Promise<{ raw: RawReport; picke
     const near = (await listTestsSortedDesc({ filter: [{ property: 'name', operator: 'contains', value: name }], limit: 100 }, undefined, req.projectName)).data ?? [];
     const names = [...new Set(near.map((t) => String(t.name ?? '')).filter((n) => n.toLowerCase().includes(name.toLowerCase())))];
     if (names.length === 1) {
-      name = names[0]; byPart = true;
+      name = names[0]; byPart = true; nearCut = near.length >= 100;
       runs = near.filter((t) => t.name === name);
     } else if (names.length > 1) {
       throw new Error(`no run named exactly "${req.testName}"${req.projectName ? ` in project ${req.projectName}` : ''}. ${names.length} test names contain it${near.length >= 100 ? ' (among the newest 100 runs that match)' : ''}: ${names.slice(0, 10).map((n) => `"${n}"`).join(', ')}${names.length > 10 ? ', …' : ''}. Ask the user which one, then call again with that exact name.`);
@@ -167,7 +168,7 @@ async function resolveReport(req: DebugRequest): Promise<{ raw: RawReport; picke
       : `no run named "${req.testName}", and no test name contains it,${req.projectName ? ` in project ${req.projectName}` : ' in this key\'s project (give projectName for another project)'}.`);
   }
   const raw = await getRawReport(pick.uuid).catch((e: Error) => { throw reportError(e, pick.uuid); });
-  return { raw, picked: `the newest failed run of "${name}"${byPart ? ` (the only test name that contains "${req.testName}")` : ''} (#${pick.test_id}, ${String(pick.start_time ?? '').slice(0, 16).replace('T', ' ')})` };
+  return { raw, picked: `the newest failed run of "${name}"${byPart ? ` (the only test name that contains "${req.testName}"${nearCut ? ' among the newest 100 runs that match: an older test may hold it too' : ''})` : ''} (#${pick.test_id}, ${String(pick.start_time ?? '').slice(0, 16).replace('T', ' ')})` };
 }
 
 type Row = Record<string, unknown>;
@@ -282,7 +283,7 @@ export async function diagnoseFailure(req: DebugRequest, deps: DebugDeps = {}): 
   let deviceNow: Diagnosis['deviceNow'];
   if (Array.isArray(devices)) {
     const d = devices.find((x) => [x.udid, x.iosUdid].some((u) => u && u.toLowerCase() === serial));
-    if (d) deviceNow = { status: d.displayStatus || d.currentStatus, ...(isDoNotUse(d) ? { setAside: true } : {}) };
+    if (d) deviceNow = { status: d.displayStatus || d.currentStatus, ...(isDoNotUse(d) ? { setAside: true } : {}), ...(isLabFlagged(d) ? { labFlagged: true } : {}) };
     else deviceNow = { note: 'not in the device list this key can see.' };
   } else if (devices instanceof Error) deviceNow = { note: `the device list could not be read (${redact(devices.message).slice(0, 120)}).` };
 
@@ -452,7 +453,7 @@ export function formatDiagnosis(d: Diagnosis): string {
     lines.push(`History (same ${h.by === 'flow' ? 'flow' : 'test'}, from ${h.days} days before this run to now, this run included): by build ${builds}. By phone (passed/failed): ${devs}.${h.lastPass ? ` Last pass #${h.lastPass.testId}${h.lastPass.device ? ` on ${h.lastPass.device}` : ''}${h.lastPass.build ? `, build ${h.lastPass.build}` : ''}.` : ' No pass in that time.'}`);
   } else lines.push(`History: no other run of this ${h.by === 'flow' ? 'flow' : 'test'} in ${h.days} days${h.note ? ` (${h.note})` : ''}.`);
   if (d.sameDevice) lines.push(`Same phone, ±${d.sameDevice.windowHours} h: ${d.sameDevice.failed} of ${d.sameDevice.total} other test runs failed for a phone or environment reason.`);
-  if (d.deviceNow) lines.push(`The phone now: ${d.deviceNow.note ?? `${d.deviceNow.status ?? 'status unknown'}${d.deviceNow.setAside ? ', set aside by a team (do-not-use tag or name)' : ''}`}`);
+  if (d.deviceNow) lines.push(`The phone now: ${d.deviceNow.note ?? `${d.deviceNow.status ?? 'status unknown'}${d.deviceNow.setAside ? ', set aside by a team (do-not-use tag or name)' : ''}${d.deviceNow.labFlagged ? ', flagged by the lab\'s monitor as possibly faulty (name starts with "acknowledged")' : ''}`}`);
   if (d.healed.length) {
     lines.push(`Platform heals in this run (evidence that the app changed at those steps): ${d.healed.map((x) => `${x.from} → ${x.to}${x.confidence != null ? ` (${x.confidence})` : ''}${x.contradicts ? ` — CONTRADICTS THE STEP'S INTENT: ${x.contradicts}` : ''}`).join('; ')}.`);
   }

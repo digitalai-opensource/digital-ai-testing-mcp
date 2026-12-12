@@ -267,6 +267,9 @@ async function buildPlan(plan: PrunePlan, input: PlanInput): Promise<PrunePlan> 
         months.forEach((m, i) => {
           const lo = bounds[i];
           if (lo == null || lo > maxId) return;
+          // A later month with the same first id: no id of this month comes before it, so this month's range would be
+          // the later month's again and its reports would be counted (and listed) twice.
+          if (bounds.slice(i + 1).some((b) => b === lo)) return;
           const later = bounds.slice(i + 1).find((b): b is number => b != null && b > lo);
           unitJobs.push({ project, month: m, loId: lo, hiId: Math.min(later ?? maxId + 1, maxId + 1) });
         });
@@ -537,13 +540,33 @@ function auditResults(planId: string): Map<number, string> {
   const out = new Map<number, string>();
   let text = '';
   try { text = readFileSync(auditPath(planId), 'utf8'); } catch { return out; }
-  for (const line of text.split('\n').slice(1)) {
-    if (!line.trim()) continue;
-    const id = Number(line.slice(0, line.indexOf(',')));
-    const last = line.lastIndexOf(',');
-    const prev = line.lastIndexOf(',', last - 1);
-    if (Number.isInteger(id)) out.set(id, line.slice(prev + 1, last));
+  // Records, not lines: a quoted test name can hold a line break.
+  let row: string[] = [];
+  let field = '';
+  let quoted = false;
+  let first = true;
+  const endRow = () => {
+    row.push(field);
+    field = '';
+    if (!first && row.length >= 8) {
+      const id = Number(row[0]);
+      if (Number.isInteger(id) && row[0] !== '') out.set(id, row[row.length - 2]);
+    }
+    first = false;
+    row = [];
+  };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quoted) {
+      if (ch === '"' && text[i + 1] === '"') { field += '"'; i++; }
+      else if (ch === '"') quoted = false;
+      else field += ch;
+    } else if (ch === '"') quoted = true;
+    else if (ch === ',') { row.push(field); field = ''; }
+    else if (ch === '\n') endRow();
+    else if (ch !== '\r') field += ch;
   }
+  if (field || row.length) endRow();
   return out;
 }
 
@@ -575,7 +598,8 @@ export async function verifyIdPlan(plan: PrunePlan): Promise<Verification> {
     rangeReportsBefore: before.size,
     rangeReportsAfter: after.size,
   };
-  v.ok = v.deleted === v.planned && !v.stillPresent.length && !v.unexpectedlyGone.length && !v.controlsGone.length && !v.auditMismatch.length;
+  // A listed report someone else deleted before the job began is gone as asked: it is named, not a failure.
+  v.ok = v.deleted + v.goneBeforeJob.length === v.planned && !v.stillPresent.length && !v.unexpectedlyGone.length && !v.controlsGone.length && !v.auditMismatch.length;
   return v;
 }
 
@@ -639,6 +663,8 @@ export interface PruneJob {
   storageBefore?: Record<string, number>;
   storageAfter?: Record<string, number>;
   runs: number;
+  /** counts.deleted when this run began: maxDeletes counts this run's deletions. */
+  deletedAtRunStart?: number;
   /** Id-list plans: what the reporter shows after the job. */
   verification?: Verification;
 }
@@ -721,8 +747,8 @@ export function startJob(plan: PrunePlan, options: JobOptions, hooks: EngineHook
   const prior = readJob(plan.planId);
   const now = new Date().toISOString();
   const job: PruneJob = prior && prior.status !== 'completed'
-    ? { ...prior, status: 'running', runner: hooks.runner, pid: process.pid, updatedAt: now, options, stopReason: undefined, finishedAt: undefined, runs: (prior.runs ?? 1) + 1 }
-    : { planId: plan.planId, status: 'running', runner: hooks.runner, pid: process.pid, startedAt: now, updatedAt: now, options, doneUnits: [], counts: emptyJobCounts(), perProject: {}, activeMs: 0, errors: [], runs: 1 };
+    ? { ...prior, status: 'running', runner: hooks.runner, pid: process.pid, updatedAt: now, options, stopReason: undefined, finishedAt: undefined, runs: (prior.runs ?? 1) + 1, deletedAtRunStart: prior.counts.deleted }
+    : { planId: plan.planId, status: 'running', runner: hooks.runner, pid: process.pid, startedAt: now, updatedAt: now, options, doneUnits: [], counts: emptyJobCounts(), perProject: {}, activeMs: 0, errors: [], runs: 1, deletedAtRunStart: 0 };
   mkdirSync(join(planDir(plan.planId), 'units'), { recursive: true });
   writeJson(lockPath(plan.cloud), { pid: process.pid, planId: plan.planId, at: now });
   try { rmSync(controlPath(plan.planId), { force: true }); } catch { /* none */ }
@@ -768,7 +794,7 @@ async function runJob(plan: PrunePlan, job: PruneJob, hooks: EngineHooks): Promi
   const ruleLabel = (i: number) => (i < 0 ? '' : spec.rules[i]?.name ?? `rule ${i + 1}`);
   const timeoutMs = job.options.requestTimeoutMs ?? 60_000;
   // maxDeletes counts this run's deletions, not the job's.
-  const deletedBefore = job.counts.deleted;
+  const deletedBefore = job.deletedAtRunStart ?? job.counts.deleted;
 
   /** pause / cancel from the tools or another process; true = stop now. */
   const checkControl = async (): Promise<boolean> => {
@@ -971,7 +997,7 @@ export function progressOf(plan: PrunePlan, job: PruneJob): { scopeToDelete: num
   const handled = c.deleted + c.skippedProtected + c.skippedNew + c.skippedGone + c.skippedTransaction + c.failed;
   const minutes = job.activeMs / 60_000;
   const ratePerMinute = minutes > 0.05 ? Math.round(c.deleted / minutes) : null;
-  const cap = job.options.maxDeletes != null ? Math.max(0, job.options.maxDeletes - c.deleted) : Infinity;
+  const cap = job.options.maxDeletes != null ? Math.max(0, job.options.maxDeletes - (c.deleted - (job.deletedAtRunStart ?? 0))) : Infinity;
   const left = Math.min(cap, Math.max(0, scopeToDelete - handled));
   return { scopeToDelete, handled, ratePerMinute, etaMinutes: ratePerMinute ? Math.round(left / ratePerMinute) : null };
 }

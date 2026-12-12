@@ -49,7 +49,7 @@ export interface VerdictInput {
   /** Other tests on the same device around this run. */
   sameDevice?: { total: number; failed: number };
   /** The device's state now: status and whether a team set it aside. */
-  deviceNow?: { status?: string; setAside?: boolean };
+  deviceNow?: { status?: string; setAside?: boolean; labFlagged?: boolean };
   /** The run kept the app's data from earlier sessions (noReset): what an earlier run left can be on screen. */
   keptAppData?: boolean;
   /** When the failing run started (ISO): evidence about passing "before" uses only runs that started earlier. */
@@ -198,6 +198,7 @@ export function judgeFailure(i: VerdictInput): VerdictResult {
     add('device-or-environment', 2, `This phone failed ${i.sameDevice.failed} of ${i.sameDevice.total} other tests around the same time, for a phone or environment reason.`);
   }
   if (i.deviceNow?.setAside) add('device-or-environment', 1, 'A team has set this phone aside (its name or tags say do not use).');
+  if (i.deviceNow?.labFlagged) add('device-or-environment', 1, 'The lab\'s monitor has flagged this phone as possibly faulty (its name starts with "acknowledged").');
   if (i.deviceNow?.status && /offline|error|unavailable|cleanup failed/i.test(i.deviceNow.status)) add('device-or-environment', 1, `The phone is ${i.deviceNow.status} now.`);
 
   // Heals: evidence that the app changed at those steps (evidence only, never advice against healing).

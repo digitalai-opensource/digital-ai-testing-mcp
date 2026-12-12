@@ -184,6 +184,36 @@ describe('find_available_device skips devices marked do-not-use', () => {
     assert.equal(j.skippedDoNotUse, 1);
   });
 
+  it('skips a phone the lab monitor flagged ("acknowledged…" name) and counts it apart', async () => {
+    const base = { deviceOs: 'Android', osVersion: '14.0', manufacturer: 'Samsung', model: 'S23', modelName: 'S23', displayStatus: 'Available', region: 'US1', agentName: 'a', bluetooth: null };
+    devicesFixture = [{ id: 1, deviceName: 'acknowledged - Galaxy S23', tags: [], ...base }, { id: 2, deviceName: 'Galaxy S23 DoNotTake', tags: [], ...base }, { id: 3, deviceName: 'Galaxy S23', tags: [], ...base }];
+    const j = await tools.callJson('find_available_device', { os: 'Android', preferRegions: [] });
+    assert.equal((j.device as { id: number }).id, 3);
+    assert.equal(j.skippedLabFlagged, 1);
+    assert.equal(j.skippedDoNotUse, 1);
+  });
+
+  it('with only skipped phones free, a set-aside phone comes before a flagged one; a flagged one is named as such', async () => {
+    const base = { deviceOs: 'Android', osVersion: '14.0', manufacturer: 'Samsung', model: 'S23', modelName: 'S23', displayStatus: 'Available', agentName: 'a', bluetooth: null };
+    // The flagged phone is in the preferred region; the set-aside one is not, and still wins.
+    devicesFixture = [{ id: 1, deviceName: 'Acknowledged Galaxy', tags: [], region: 'US1', ...base }, { id: 2, deviceName: 'Galaxy', tags: ['DoNotTake'], region: 'EU1', ...base }];
+    let j = await tools.callJson('find_available_device', { os: 'Android', preferRegions: ['US1'] });
+    assert.equal((j.device as { id: number }).id, 2);
+    assert.match(String(j.doNotUseWarning), /set aside by another team/);
+    devicesFixture = [devicesFixture[0]];
+    j = await tools.callJson('find_available_device', { os: 'Android', preferRegions: [] });
+    assert.equal((j.device as { id: number }).id, 1);
+    assert.equal(j.labFlagged, true);
+    assert.match(String(j.doNotUseWarning), /monitor flagged it as possibly faulty/);
+  });
+
+  it('a name that only contains "acknowledged" later is not flagged', async () => {
+    devicesFixture = [{ id: 1, deviceName: 'Galaxy acknowledged', deviceOs: 'Android', osVersion: '14.0', manufacturer: 'Samsung', model: 'S23', modelName: 'S23', tags: [], displayStatus: 'Available', region: 'US1', agentName: 'a', bluetooth: null }];
+    const j = await tools.callJson('find_available_device', { os: 'Android', preferRegions: [] });
+    assert.equal(j.skippedLabFlagged, undefined);
+    assert.equal(j.doNotUseWarning, undefined);
+  });
+
   it('includeDoNotUse: true considers them like any other device', async () => {
     devicesFixture = [{ id: 1, deviceName: 'iPad A', deviceOs: 'iOS', osVersion: '17.0', manufacturer: 'Apple', model: 'iPhone', modelName: 'iPhone', tags: ['DoNotTake'], displayStatus: 'Available', region: 'US1', agentName: 'a', bluetooth: null }, { id: 3, deviceName: 'iPhone C', deviceOs: 'iOS', osVersion: '17.0', manufacturer: 'Apple', model: 'iPhone', modelName: 'iPhone', tags: [], displayStatus: 'Available', region: 'US1', agentName: 'a', bluetooth: null }];
     const j = await tools.callJson('find_available_device', { os: 'iOS', preferRegions: [], includeDoNotUse: true });
