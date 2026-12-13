@@ -130,7 +130,17 @@ describe('get_test_boilerplate — orchestration defaults', () => {
     assert.doesNotMatch(file(json, 'build.gradle')!.content, /javaagent/);
     assert.doesNotMatch(file(json, 'pom.xml')!.content, /orchestrator/);
     assert.equal(file(json, 'orchestrator/config.template.yml'), undefined);
-    assert.equal(json.files.length, 4, 'build file, test, instructions, .env.example');
+    assert.equal(json.files.length, 5, 'build files, test, .mvn/jvm.config, .env.example');
+  });
+
+  it('every Maven build comes with .mvn/jvm.config (UTF-8 test output on a Windows console)', async () => {
+    account.isAppiumOss = true; account.fail = false;
+    for (const language of ['java-junit5', 'java-testng'] as const) {
+      const { json } = await gen({ platform: 'ios', language, orchestration: 'off', projectType: 'standalone-maven' });
+      assert.equal(file(json, '.mvn/jvm.config')?.content.trim(), '-Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8');
+    }
+    const { json: node } = await gen({ platform: 'android', language: 'nodejs' });
+    assert.equal(file(node, '.mvn/jvm.config'), undefined);
   });
 
   it('Appium Grid (auto): classic output, no warning', async () => {
@@ -447,6 +457,43 @@ describe('get_test_boilerplate — appReset, deviceLanguage, autoAcceptAlerts, p
     assert.equal(bad.isError, true);
   });
 
+  it('appLanguage: Android sets the app\'s own language, restores it in a finally and asks for Android 13+; iOS uses the session caps', async () => {
+    account.isAppiumOss = true; account.fail = false;
+    for (const language of ['java-junit5', 'java-testng', 'python', 'nodejs']) {
+      const g = await gen({ platform: 'android', language, appLanguage: 'fr_FR', orchestration: 'off' });
+      const t = test(g.json);
+      assert.match(t, /cmd locale set-app-locales com\.experitest\.ExperiBank --locales fr-FR; am force-stop com\.experitest\.ExperiBank; cmd locale get-app-locales/, language);
+      assert.match(t, /mobile: activateApp/, language);
+      assert.match(t, /finally/, language);
+      assert.match(t, /--locales \\?"\\?"/, `${language}: the app's language is cleared at the end`);
+      assert.match(t, /digitalai:appLanguage['"]?(?:, |\] = |: |=)['"]fr-FR/, language);
+      assert.match(t, /@version>='13\.0'/, `${language}: per-app languages need Android 13`);
+      assert.doesNotMatch(t, /appium:language/, `${language}: the device language is left alone`);
+      assert.match(notes(g.json), /Android 13 or later/);
+      for (const f of g.json.files.filter((f) => /\.(py|java|js)$/.test(f.filename) && !/Report\.py$|wdio\.conf\.js$/.test(f.filename))) {
+        const v = await call('validate_test_script', { scriptContent: f.content, fileName: f.filename, outputFormat: 'json' });
+        const j = JSON.parse(v.content.map((c) => c.text ?? '').join('')) as { verdict: string; issues: Array<{ severity: string; label: string; detail: string }> };
+        assert.equal(j.verdict, 'pass', f.filename);
+        assert.deepEqual(j.issues.filter((i) => i.severity === 'warn').map((w) => `${w.label}: ${w.detail}`), [], f.filename);
+      }
+    }
+    const pinned = test((await gen({ platform: 'android', language: 'python', appLanguage: 'fr_FR', osVersion: '15', orchestration: 'off' })).json);
+    assert.match(pinned, /@version>='15\.0' and @version<'16\.0'/, 'an OS version the caller gave wins');
+    const iGen = await gen({ platform: 'ios', language: 'nodejs', appLanguage: 'ja_JP', orchestration: 'off' });
+    const i = test(iGen.json);
+    assert.match(notes(iGen.json), /on iOS the language \(appium:language \/ appium:locale\) applies to the app only, for that session/);
+    assert.match(i, /'appium:language': 'ja'/);
+    assert.match(i, /'digitalai:appLanguage': 'ja-JP'/);
+    assert.doesNotMatch(i, /set-app-locales/);
+    assert.equal((await call('get_test_boilerplate', { platform: 'ios', language: 'python', appLanguage: 'fr_FR', deviceLanguage: 'en_US', confirmedByUser: true })).isError, true);
+    assert.equal((await call('get_test_boilerplate', { platform: 'android', language: 'robot', appLanguage: 'fr_FR', confirmedByUser: true, demo: true })).isError, true);
+    account.isAppiumOss = false;
+    const grid = await gen({ platform: 'android', language: 'python', appLanguage: 'fr_FR' });
+    assert.doesNotMatch(test(grid.json), /set-app-locales|appLanguage/);
+    assert.match(notes(grid.json), /appLanguage ignored/);
+    account.isAppiumOss = true;
+  });
+
   it('autoAcceptAlerts is iOS only; booleans are typed per language', async () => {
     account.isAppiumOss = true; account.fail = false;
     const expect: Record<string, RegExp> = {
@@ -519,6 +566,16 @@ describe('get_web_test_boilerplate — file naming', () => {
     const names = j.files.map((f) => f.filename);
     assert.ok(names.some((n) => /ExampleWebTest.java$/.test(n)), names.join(', '));
     assert.ok(!names.some((n) => /TestTest/.test(n)), names.join(', '));
+  });
+
+  it('the Maven pom sets the source encoding, as the mobile Appium Server poms do', async () => {
+    for (const language of ['java-junit5', 'java-testng']) {
+      const res = await call('get_web_test_boilerplate', { language, outputFormat: 'json' });
+      const j = JSON.parse(res.content.map((c) => c.text ?? '').join('')) as { files: Array<{ filename: string; content: string }> };
+      const pom = j.files.find((f) => /pom\.xml$/.test(f.filename));
+      assert.ok(pom, j.files.map((f) => f.filename).join(', '));
+      assert.match(pom!.content, /<properties>\s*<project\.build\.sourceEncoding>UTF-8<\/project\.build\.sourceEncoding>\s*<\/properties>/);
+    }
   });
 });
 
@@ -680,6 +737,9 @@ describe('a scaffold whose fail-guard was stripped is still refused ("scaffold w
       for (const f of files) {
         assert.deepEqual(await labelsOf(f.content, f.filename), ['scaffold guard present'], `${f.filename} unmodified`);
         assert.deepEqual(await labelsOf(stripGuard(f.content), f.filename), ['scaffold with no steps'], `${f.filename} guard stripped`);
+        // Like the mobile scaffolds, the web ones carry their intent lines, so the server's own check does not call them missing.
+        assert.ok(!detectFabricationIssues(f.content).some((i) => i.label === 'test intent missing'), `${f.filename}: test intent missing`);
+        assert.match(f.content, /Use case: <what the user said this test is for>/);
       }
     });
   }
@@ -902,6 +962,9 @@ describe('get_web_test_boilerplate — fixes found running the templates live', 
     const r = await call('get_web_test_boilerplate', { language: 'robot', targetBrowser: 'opera' });
     assert.equal(r.isError, true);
     assert.match(r.content[0].text ?? '', /cannot drive Opera/);
+    // The Robot keyword takes SeleniumLibrary's name "edge"; "MicrosoftEdge" is the capability it sends.
+    assert.match(r.content[0].text ?? '', /choose chrome, firefox, edge or safari/i);
+    assert.match(source((await webGen({ language: 'robot', targetBrowser: 'MicrosoftEdge' })).json), /\$\{BROWSER\}\s+edge\n/);
   });
 });
 

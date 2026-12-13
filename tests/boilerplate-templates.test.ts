@@ -402,7 +402,7 @@ describe('detectFabricationIssues: Android ids an app sets itself', () => {
       assert.equal(issue!.severity, 'warn');
       assert.match(issue!.detail, /does not match ids an app sets itself/);
       assert.match(issue!.detail, /\/\/\*\[@resource-id='login\.username'\]/);
-      assert.match(issue!.detail, /new UiSelector\(\)\.resourceId\("login\.username"\)/);
+      assert.match(issue!.detail, /UiSelector.*deprecated upstream/);
     }
   });
 

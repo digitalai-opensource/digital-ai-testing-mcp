@@ -4,7 +4,7 @@
  */
 import { describe, it } from 'vitest';
 import assert from 'node:assert/strict';
-import { stripAnsi, causeText, causeGroupKey, causeQuote } from '../src/utils/failure-cause.js';
+import { stripAnsi, causeText, causeGroupKey, causeQuote, maskCauseIds } from '../src/utils/failure-cause.js';
 import { suggestDeviceNames } from '../src/api/device-name-hint.js';
 
 describe('failure causes', () => {
@@ -49,7 +49,14 @@ describe('failure causes', () => {
     assert.equal(causeGroupKey('HttpHostConnectException: Connect to http://10.0.0.7:32313 failed: Connection refused'), causeGroupKey('HttpHostConnectException: Connect to http://10.0.0.7:32276 failed: Connection refused'));
     assert.equal(causeGroupKey("Unable to locate element: //*[text()='India'] (Chrome 158.0.8127.42)"), causeGroupKey("Unable to locate element: //*[text()='India'] (Chrome 158.0.8127.92)"));
     assert.equal(causeGroupKey("no such element - Unable to locate element: //*[@data-auto='transfer-funds']"), causeGroupKey("Unable to locate element: //*[@data-auto='transfer-funds'] (Session info: chrome=158.0.8127.42)"));
-    assert.notEqual(causeGroupKey('Connect to http://10.0.0.7:80 failed'), causeGroupKey('Connect to http://10.0.0.8:80 failed'), 'another host is another cause');
+    // The same timeout to several agent hosts is one cause (one row per host:port filled the Causes table).
+    assert.equal(causeGroupKey('Connect to http://10.0.0.7:80 failed'), causeGroupKey('Connect to http://10.0.0.8:4723 failed'));
+    assert.equal(causeGroupKey('Connect to http://10.0.0.7 failed'), causeGroupKey('Connect to http://172.18.2.36 failed'));
+    // A dashed iPhone UDID is one device however it appears, and a quote masks it whole, not its second half only.
+    assert.equal(causeGroupKey('Device 00008101-001A2C3E0E21001E is not responding'), causeGroupKey('Device 00008110-000C55D41E91401E is not responding'));
+    assert.equal(maskCauseIds('Device 00008101-001A2C3E0E21001E is not responding'), 'Device <device> is not responding');
+    // Host names keep their name; only the port goes.
+    assert.notEqual(causeGroupKey('Connect to agent-a.lab:443 failed'), causeGroupKey('Connect to agent-b.lab:443 failed'));
     assert.equal(causeGroupKey('Run 20261125211403 failed at 21:14:03'), causeGroupKey('Run 20261124090000 failed at 09:00:00'));
     assert.notEqual(causeGroupKey('Element not found: pay_button'), causeGroupKey('Element not found: login_button'));
     // The same build refused on Android 12 and 14: one cause (the build's own floor is kept).

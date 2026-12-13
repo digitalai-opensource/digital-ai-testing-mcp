@@ -9,6 +9,8 @@ import { getMyAccountInfo } from '../api/users.js';
 import { getApplicationInfo, getApplications } from '../api/applications.js';
 import { missingBuildText, BUILD_NOT_FOUND_RE } from '../utils/missing-build.js';
 import type { Application } from '../types/digital-ai.js';
+import { buildsForRef } from '../api/app-builds.js';
+import { chooseDemoBuild } from '../api/demo-builds.js';
 import { getActiveUrl } from '../api/client.js';
 import { listActiveSessions, AUTOMOTIVE_RESOLUTIONS, type AutomotiveResolution } from '../api/webdriver.js';
 import { outputFormatParam, respond } from '../utils/output-format.js';
@@ -84,6 +86,12 @@ interface BoilerplateFile {
   sharedDir?: string;
 }
 
+/**
+ * Maven's own JVM prints the test output and assertion messages. On Windows it wrote them in the ANSI code page, so an
+ * app's "••3563" came out as "��3563" in Git Bash (Maven 3.9, JDK 21; the surefire argLine did not help, this file did).
+ */
+const MAVEN_JVM_CONFIG: BoilerplateFile = { filename: '.mvn/jvm.config', diskName: 'jvm.config', lang: 'text', sharedDir: 'maven' };
+
 const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const BOILERPLATE_DIR = join(PACKAGE_ROOT, 'resources', 'boilerplate');
 
@@ -146,6 +154,7 @@ function getFilesForVariant(
           { filename: javaPath,   diskName: testDisk,            lang: 'java' },
           ...(po ? javaScreens('src/test/java/') : []),
           { filename: 'pom.xml',  diskName: `maven${ossSuffix}`, lang: 'xml' },
+          MAVEN_JVM_CONFIG,
         ];
       }
       // standalone-gradle (default) — also return pom.xml so users have both options
@@ -154,6 +163,7 @@ function getFilesForVariant(
         ...(po ? javaScreens('src/test/java/') : []),
         { filename: 'build.gradle', diskName: `gradle${ossSuffix}`, lang: 'groovy' },
         { filename: 'pom.xml',      diskName: `maven${ossSuffix}`,  lang: 'xml' },
+        MAVEN_JVM_CONFIG,
       ];
     }
     case 'nodejs': {
@@ -416,7 +426,7 @@ export function bareAndroidIdIssue(content: string, iosScript: boolean): ScriptI
     label: 'id the app sets itself',
     detail: `${appSet.length} Android locator(s) use the id strategy with an id that has no ":id/" (${appSet.slice(0, 3).join(', ')}): an id the app sets itself, such as a Compose testTag. ` +
       `On Appium Server the id strategy does not match ids an app sets itself (it looks for "<app package>:id/${v}"), so the step finds nothing. ` +
-      `Use //*[@resource-id='${v}'] (XPath) or the UiSelector new UiSelector().resourceId("${v}") (-android uiautomator) instead. The Appium Grid accepts the bare id.`,
+      `Use //*[@resource-id='${v}'] (XPath) instead (a UiSelector, -android uiautomator, also finds it but is deprecated upstream and will eventually stop working). The Appium Grid accepts the bare id.`,
   };
 }
 
@@ -610,6 +620,80 @@ function wrapWithPerformanceTransaction(language: Language, indent: string, core
     `${indent}await browser.execute('seetest:client.startPerformanceTransaction', 'Monitor');`,
     core,
     `${indent}await browser.execute('seetest:client.endPerformanceTransaction', 'My Transaction');`,
+  ].join('\n');
+}
+
+/**
+ * Android 13 or later: runs the app in `tag` (e.g. fr-FR) while the device keeps its own language. The per-app locale
+ * is set through the shell, the app is stopped and brought back so it reads it, and the steps run inside a
+ * try/finally that clears it again: the setting stays on the phone otherwise. An older Android has no per-app
+ * language; the read-back then fails the test with that reason before any step. Appium Server only (mobile: shell).
+ */
+function wrapWithAppLanguage(language: Language, indent: string, core: string, pkg: string, tag: string): string {
+  const set = `cmd locale set-app-locales ${pkg} --locales ${tag}; am force-stop ${pkg}; cmd locale get-app-locales ${pkg}`;
+  const reset = `cmd locale set-app-locales ${pkg} --locales ""`;
+  const inner = core.split('\n').map((l) => (l.trim() ? `    ${l}` : l)).join('\n');
+  const why = `the app's own language (Android 13 or later; the device keeps its language)`;
+  const fail = `appLanguage ${tag} needs Android 13 or later (per-app languages): run on a newer phone`;
+  // The set runs inside the try: if it half-worked and then failed, the finally still clears it. The clearing step
+  // swallows its own error, so it never hides the test's real failure.
+  const i2 = `${indent}    `;
+  if (language === 'java-junit5' || language === 'java-testng') {
+    return [
+      `${indent}try {`,
+      `${i2}// Run the app in ${tag}: ${why} -> expect: the read-back names ${tag}`,
+      `${i2}Object appLocales = driver.executeScript("mobile: shell", java.util.Map.of("command", "${set}", "args", java.util.List.of()));`,
+      `${i2}if (!String.valueOf(appLocales).contains("${tag}")) throw new IllegalStateException("${fail}");`,
+      `${i2}// Bring the app back so it starts in ${tag} -> expect: the app's first screen, in ${tag}`,
+      `${i2}driver.executeScript("mobile: activateApp", java.util.Map.of("appId", "${pkg}"));`,
+      inner,
+      `${indent}} finally {`,
+      `${i2}// Clear the app's language again -> expect: the app follows the device language for the next test`,
+      `${i2}try {`,
+      `${i2}    driver.executeScript("mobile: shell", java.util.Map.of("command", "${reset.replace(/"/g, '\\"')}", "args", java.util.List.of()));`,
+      `${i2}} catch (RuntimeException clearFailed) {`,
+      `${i2}    // The session may be gone already -> expect: the test's own result is kept`,
+      `${i2}    System.err.println("Could not clear the app language: " + clearFailed.getMessage());`,
+      `${i2}}`,
+      `${indent}}`,
+    ].join('\n');
+  }
+  if (language === 'python') {
+    return [
+      `${indent}try:`,
+      `${i2}# Run the app in ${tag}: ${why} -> expect: the read-back names ${tag}`,
+      `${i2}app_locales = self.driver.execute_script("mobile: shell", {"command": "${set}", "args": []})`,
+      `${i2}if "${tag}" not in str(app_locales):`,
+      `${i2}    raise RuntimeError("${fail}")`,
+      `${i2}# Bring the app back so it starts in ${tag} -> expect: the app's first screen, in ${tag}`,
+      `${i2}self.driver.execute_script("mobile: activateApp", {"appId": "${pkg}"})`,
+      inner,
+      `${indent}finally:`,
+      `${i2}# Clear the app's language again -> expect: the app follows the device language for the next test`,
+      `${i2}try:`,
+      `${i2}    self.driver.execute_script("mobile: shell", {"command": '${reset}', "args": []})`,
+      `${i2}except Exception as clear_failed:  # the session may be gone already -> expect: the test's own result is kept`,
+      `${i2}    print(f"Could not clear the app language: {clear_failed}")`,
+    ].join('\n');
+  }
+  // nodejs
+  return [
+    `${indent}try {`,
+    `${i2}// Run the app in ${tag}: ${why} -> expect: the read-back names ${tag}`,
+    `${i2}const appLocales = await browser.execute('mobile: shell', { command: '${set}', args: [] });`,
+    `${i2}if (!String(appLocales).includes('${tag}')) throw new Error('${fail}');`,
+    `${i2}// Bring the app back so it starts in ${tag} -> expect: the app's first screen, in ${tag}`,
+    `${i2}await browser.execute('mobile: activateApp', { appId: '${pkg}' });`,
+    inner,
+    `${indent}} finally {`,
+    `${i2}// Clear the app's language again -> expect: the app follows the device language for the next test`,
+    `${i2}try {`,
+    `${i2}    await browser.execute('mobile: shell', { command: '${reset}', args: [] });`,
+    `${i2}} catch (clearFailed) {`,
+    `${i2}    // The session may be gone already -> expect: the test's own result is kept`,
+    `${i2}    console.error('Could not clear the app language:', clearFailed);`,
+    `${i2}}`,
+    `${indent}}`,
   ].join('\n');
 }
 
@@ -1055,8 +1139,12 @@ function substitute(
     automotiveProjection?: AutomotiveResolution;
     /** Wrap the steps so the platform report shows the real outcome (and a steps group on Appium Server). */
     reportStatus?: boolean;
+    /** Android, Appium Server: run the app in this language (e.g. fr-FR) through the per-app language of Android 13+. */
+    appLanguage?: string;
     /** Extra capabilities (appiumVersion, newSessionWaitTimeout, report keys, reset/language/alert/platform options), already validated. */
     extraCaps?: Record<string, CapValue>;
+    /** Replaces the app reference: the build to install named by its unique name (an Appium Grid project). */
+    appRef?: string;
     /** appReset "keep-data": drop the app capability and launch the installed app instead of reinstalling it. */
     keepAppData?: boolean;
     /** Android, installed app, activity unknown: leave out the appActivity capability (Appium Server launches the default one). */
@@ -1083,6 +1171,7 @@ function substitute(
       if (vars.axeScan) content += '\n' + appendAxeScan(language, indent, vars.axeApiKey ?? '');
       if (vars.automotiveProjection) content += '\n' + appendAutomotiveCheck(language, indent);
       if (vars.performanceTransactions) content = wrapWithPerformanceTransaction(language, indent, content);
+      if (vars.appLanguage && platform === 'android') content = wrapWithAppLanguage(language, indent, content, appIdentity(platform, language, vars).packageName, vars.appLanguage);
       // Tests from exploration flows open one steps group per phase of the flow (log in, go to, fill in, check).
       if (vars.reportStatus) content = wrapWithReporting(language, indent, content, !!vars.isAppiumOss, !vars.flowTests);
       return content;
@@ -1126,7 +1215,7 @@ function substitute(
   // validate_test_script reports, never the demo's.
   const ident = appIdentity(platform, language, vars);
   result = result
-    .replaceAll('[APP_CLOUD_REF]', ident.cloudRef)
+    .replaceAll('[APP_CLOUD_REF]', vars.appRef ?? ident.cloudRef)
     .replaceAll('[APP_PACKAGE]', ident.packageName)
     .replaceAll('[APP_ACTIVITY]', ident.activity)
     .replaceAll('[BUNDLE_ID]', ident.bundleId)
@@ -1435,7 +1524,7 @@ export function webBrowserGuidance(targetBrowser: string | undefined, language: 
   if (language === 'robot') {
     return targetBrowser
       ? `The browser is set to ${targetBrowser} in the suite's \${BROWSER} variable; the BROWSER environment variable is not read. Override it for one run with robot --variable BROWSER:firefox.`
-      : 'Choose the browser at run time with the BROWSER environment variable: chrome | firefox | edge | safari (SeleniumLibrary names; default chrome).';
+      : 'Choose the browser at run time with the BROWSER environment variable: chrome | firefox | edge | safari (SeleniumLibrary names, so edge and not MicrosoftEdge: Open Browser sends edge as browserName "MicrosoftEdge"; default chrome).';
   }
   return targetBrowser
     ? `The browser is fixed to ${targetBrowser} (targetBrowser); the BROWSER environment variable is not read. To choose the browser at run time instead, generate the test again without targetBrowser.`
@@ -1515,11 +1604,12 @@ export function registerBoilerplateTools(server: McpServer): void {
       confirmedByUser: z
         .boolean()
         .optional()
-        .describe('true only when the USER chose this language (you asked them). Saves it as the project\'s framework; later calls reuse it.'),
+        .describe('true only when the USER chose this language (you asked them). Saves it as the project\'s framework; later calls reuse it. Over an earlier saved choice it is used for that call only, unless replaceChoice.'),
       newFramework: z
         .boolean()
         .optional()
         .describe('true only when the user wants a SECOND test framework in a project that already has one.'),
+      replaceChoice: z.boolean().optional().describe('true only when the user changed the project\'s framework: the confirmed language replaces the saved choice.'),
       demo: z
         .boolean()
         .optional()
@@ -1714,6 +1804,18 @@ export function registerBoilerplateTools(server: McpServer): void {
           'change PERSISTS after the test — on shared devices pin the language you expect, usually ' +
           'en_US, and pin it back after a localisation run.'
         ),
+      appLanguage: z
+        .string()
+        .regex(DEVICE_LANGUAGE_RE, 'Use language_COUNTRY, e.g. "fr_FR", "de_DE", "ja_JP".')
+        .optional()
+        .describe(
+          'Appium Server projects only: run the APP in this language while the device keeps its own, e.g. "fr_FR", and ' +
+          'record it in the report (digitalai:appLanguage → the appLanguage column, which the language coverage report ' +
+          'counts at the app layer). ANDROID 13 or later: the test sets the app\'s own language through the shell, ' +
+          'restarts the app, and clears it again at the end; the deviceQuery asks for Android 13+ unless an OS version is ' +
+          'given. iOS: appium:language + appium:locale (the app only, for that session); not with deviceLanguage on iOS. ' +
+          'Robot Framework: iOS only.'
+        ),
       autoAcceptAlerts: z
         .boolean()
         .optional()
@@ -1776,7 +1878,7 @@ export function registerBoilerplateTools(server: McpServer): void {
         ),
       outputFormat: outputFormatParam,
     },
-    async ({ platform, language: requestedLanguage, confirmedByUser, newFramework, demo: demoRequested, mapId: givenJobId, explorationFile, mapContent, includeMap, mapOutputDir, flows: flowIds, appId, deviceCategory, testName, packageName, mainActivity, bundleIdentifier, structure, projectType, region, osVersion, minOsVersion, includePerformanceTransactions, includeAxeScan, reportStatus, appiumVersion, newSessionWaitTimeout, reportKeys, appReset, deviceLanguage, autoAcceptAlerts, platformOptions, automotiveProjection, orchestration, orchestrationMaxRetries, outputFormat }) => {
+    async ({ platform, language: requestedLanguage, confirmedByUser, newFramework, replaceChoice, demo: demoRequested, mapId: givenJobId, explorationFile, mapContent, includeMap, mapOutputDir, flows: flowIds, appId, deviceCategory, testName, packageName, mainActivity, bundleIdentifier, structure, projectType, region, osVersion, minOsVersion, includePerformanceTransactions, includeAxeScan, reportStatus, appiumVersion, newSessionWaitTimeout, reportKeys, appReset, deviceLanguage, appLanguage, autoAcceptAlerts, platformOptions, automotiveProjection, orchestration, orchestrationMaxRetries, outputFormat }) => {
       // Parameter errors come before the framework question: nobody is asked about a call that cannot run.
       if (osVersion && minOsVersion) {
         return { content: [{ type: 'text', text: 'Error: pass osVersion (one major OS version) or minOsVersion (that version or newer), not both. Nothing was generated.' }], isError: true };
@@ -1788,7 +1890,7 @@ export function registerBoilerplateTools(server: McpServer): void {
         if (bad) return { content: [{ type: 'text', text: `Error: mapOutputDir: ${bad} Give the full path of the project folder. Nothing was generated.` }], isError: true };
       }
       // ── The framework is the USER's choice, once per project ──
-      const choice = await decideFramework({ kind: 'mobile', options: MOBILE_LANGUAGES, requested: requestedLanguage, confirmedByUser, newFramework, tool: 'get_test_boilerplate' });
+      const choice = await decideFramework({ kind: 'mobile', options: MOBILE_LANGUAGES, requested: requestedLanguage, confirmedByUser, newFramework, replaceChoice, tool: 'get_test_boilerplate' });
       if (!choice.ok) return respond(outputFormat, choice.answer, choice.text);
       const language = choice.language as Language;
 
@@ -1938,7 +2040,7 @@ export function registerBoilerplateTools(server: McpServer): void {
         if (!isAppiumOss) {
           return { content: [{ type: 'text', text: `Error: Robot Framework boilerplate supports Appium Server projects only — ${detectedAppiumOss === undefined ? 'this project\'s mode could not be determined' : 'this project runs on Appium Grid'}. AppiumLibrary 3 sends W3C capabilities, which the Grid rejects. Use python, java-junit5, java-testng or nodejs, or switch to an Appium Server project.` }], isError: true };
         }
-        const unsupported = [includePerformanceTransactions && 'includePerformanceTransactions', includeAxeScan && 'includeAxeScan', automotiveProjection && 'automotiveProjection'].filter(Boolean);
+        const unsupported = [includePerformanceTransactions && 'includePerformanceTransactions', includeAxeScan && 'includeAxeScan', automotiveProjection && 'automotiveProjection', platform === 'android' && appLanguage && 'appLanguage on Android'].filter(Boolean);
         if (unsupported.length) {
           return { content: [{ type: 'text', text: `Error: ${unsupported.join(', ')} ${unsupported.length > 1 ? 'are' : 'is'} not available for Robot Framework yet — use python, java-junit5, java-testng or nodejs for that.` }], isError: true };
         }
@@ -1952,6 +2054,10 @@ export function registerBoilerplateTools(server: McpServer): void {
       }
       const extraCaps: Record<string, CapValue> = {};
       const capNotes: string[] = [];
+      if (appLanguage && deviceLanguage && platform === 'ios') {
+        return { content: [{ type: 'text', text: 'Error: on iOS appLanguage and deviceLanguage both set the app\'s language (appium:language); give one of them.' }], isError: true };
+      }
+      let appLanguageTag: string | undefined;
       if (appiumVersion) {
         if (isAppiumOss) extraCaps['digitalai:appiumVersion'] = appiumVersion;
         else capNotes.push(`appiumVersion ignored: this project runs on Appium Grid, which does not choose an Appium Server version.`);
@@ -1989,6 +2095,7 @@ export function registerBoilerplateTools(server: McpServer): void {
       const serverOnly = [
         appReset === 'keep-data' && !launchesInstalled && 'appReset',
         deviceLanguage && 'deviceLanguage',
+        appLanguage && 'appLanguage',
         autoAcceptAlerts && 'autoAcceptAlerts',
         platformOptions && Object.keys(platformOptions).length > 0 && 'platformOptions',
       ].filter(Boolean) as string[];
@@ -2006,6 +2113,15 @@ export function registerBoilerplateTools(server: McpServer): void {
       if (!isAppiumOss && serverOnly.length) {
         capNotes.push(`${serverOnly.join(', ')} ignored: supported on Appium Server projects only, and this project runs on Appium Grid.`);
       } else {
+        if (appLanguage) {
+          const m = DEVICE_LANGUAGE_RE.exec(appLanguage)!;
+          appLanguageTag = `${m[1]}-${m[2]}`;
+          extraCaps['digitalai:appLanguage'] = appLanguageTag;
+          if (platform === 'ios') {
+            Object.assign(extraCaps, languageCaps(platform, appLanguage));
+            capNotes.push(`appLanguage ${appLanguageTag}: on iOS the language (appium:language / appium:locale) applies to the app only, for that session; the device keeps its own language.`);
+          } else capNotes.push(`appLanguage ${appLanguageTag}: the test sets the app's own language (Android 13 or later), restarts the app, and clears the setting at the end; the device keeps its language. A phone older than Android 13 fails the test before its first step.`);
+        }
         if (deviceLanguage) {
           Object.assign(extraCaps, languageCaps(platform, deviceLanguage));
           if (platform === 'android') capNotes.push(`deviceLanguage ${deviceLanguage}: on Android this changes the whole device and stays after the test — on shared devices pin back to the usual language afterwards.`);
@@ -2029,6 +2145,7 @@ export function registerBoilerplateTools(server: McpServer): void {
       let resolvedFromAppId = false;
 
       let appIsDemo = false;
+      let namedDemoBuild: Application | undefined;
       let pinnedBuild: { releaseVersion?: string; buildVersion?: string } | undefined;
       if (appId !== undefined) {
         let app: Awaited<ReturnType<typeof getApplicationInfo>>;
@@ -2059,6 +2176,7 @@ Nothing was generated; no other app is used in its place.`,
           resolvedBundleIdentifier = app.bundleIdentifier ?? undefined;
         }
         appIsDemo = isDemoId(id);
+        if (appIsDemo) namedDemoBuild = app;
         resolvedFromAppId = true;
         // The platform installs a build by its identifier and these versions, never by repository id: without them a
         // run can install any other build of the app the project holds.
@@ -2082,6 +2200,21 @@ Nothing was generated; no other app is used in its place.`,
         return { content: [{ type: 'text', text: 'Error: demo: true builds the ExperiBank sample app; it cannot be combined with another app. Leave out demo for the user’s own app.' }], isError: true };
       }
       const demo = demoRequested === true || namesDemo || appIsDemo;
+      // The sample app is installed by its package alone, which takes the project's newest upload: a build demo runs
+      // skip is not taken just because it is the newest (src/api/demo-builds.ts), and a build named by appId is pinned.
+      let demoAppRef: string | undefined;
+      if (demo && !keepAppData && !flowTests && !('digitalai:appReleaseVersion' in extraCaps) && !('digitalai:appBuildVersion' in extraCaps)) {
+        const builds = await buildsForRef(platform, { kind: 'package', id: DEMO_APP.packageName }, activeProject?.id);
+        const pick = chooseDemoBuild(builds, { named: namedDemoBuild, gridProject: detectedAppiumOss === false });
+        if (pick.status === 'named') {
+          if (pick.appRef) demoAppRef = pick.appRef;
+          else {
+            if (pick.use.releaseVersion) extraCaps['digitalai:appReleaseVersion'] = pick.use.releaseVersion;
+            if (pick.use.buildVersion) extraCaps['digitalai:appBuildVersion'] = pick.use.buildVersion;
+          }
+          capNotes.push(pick.note);
+        } else if (pick.status === 'only-avoided') capNotes.push(pick.note);
+      }
       const clearTestBody = !demo;
       const placeholder = clearTestBody && !flowTests;
       const pageObjectsRequested = structure === 'page-objects' && !flowTests;
@@ -2095,12 +2228,16 @@ Nothing was generated; no other app is used in its place.`,
       // An app launched from the phone with no known activity: Appium Server starts the package's launcher activity, so
       // the appActivity line is left out instead of carrying a placeholder that fails the session.
       const omitAppActivity = !!installedNotInRepo && isAppiumOss && platform === 'android' && !resolvedMainActivity;
-      const versionClause = osVersion ? osVersionQuery(osVersion) : minOsVersion ? minOsVersionQuery(minOsVersion) : learnedMin?.clause;
+      // Per-app languages arrived in Android 13: a test that sets one asks for such a phone unless an OS version is given.
+      const appLanguageMin = appLanguageTag && platform === 'android' && !osVersion && !minOsVersion
+        && !(learnedMin && Number(/[\d.]+/.exec(learnedMin.clause)?.[0]) >= 13) ? minOsVersionQuery('13') : undefined;
+      const versionClause = osVersion ? osVersionQuery(osVersion) : minOsVersion ? minOsVersionQuery(minOsVersion) : appLanguageMin ?? learnedMin?.clause;
       const osLabel = platform === 'android' ? 'Android' : 'iOS';
       const versionNote = !versionClause ? undefined
         : osVersion ? `deviceQuery pinned to OS ${osLabel} ${versionClause.match(/\d+/)![0]} (${versionClause}).`
           : minOsVersion ? `deviceQuery asks for ${osLabel} ${versionClause.match(/[\d.]+/)![0]} or newer (${versionClause}), with no upper bound.`
-            : learnedMin!.note;
+            : appLanguageMin ? `deviceQuery asks for Android 13 or newer (${versionClause}): appLanguage needs per-app languages.`
+              : learnedMin!.note;
       const vars = {
         instanceUrl: rawBaseUrl,
         instanceHost,
@@ -2121,9 +2258,11 @@ Nothing was generated; no other app is used in its place.`,
         automotiveProjection: automotive?.applied ? automotive.resolution : undefined,
         reportStatus: reportStatus !== false,
         extraCaps,
+        appRef: demoAppRef,
         keepAppData,
         omitAppActivity,
         versionClause,
+        ...(appLanguageTag && platform === 'android' ? { appLanguage: appLanguageTag } : {}),
         pageObjects: pageObjectsApplied,
         ...(flowTests ? { flowTests } : {}),
       };
@@ -2393,6 +2532,16 @@ Nothing was generated; no other app is used in its place.`,
         for (const note of capNotes) lines.push(`> **Capabilities:** ${note}`, '');
         if (flowTests) {
           lines.push(`> ✅ **Tests from exploration ${mapId}:** one test per flow the user accepted (${flowTests.flows.map((f) => f.title).join('; ')}), steps from verified locators. Test data from: ${envVarsFor(flowTests.flows, flowTests.login).join(', ') || 'none'}.${optionalEnvVarsFor(flowTests.flows).length ? ` Optional (drop-downs keep the value shown unless set to an option's text; optional fields are typed only when set): ${optionalEnvVarsFor(flowTests.flows).join(', ')}.` : ''} Runs carry digitalai:explorationRun = ${mapId}; afterwards app_map_flows lists them.${flowSkipped.length ? ` Skipped: ${flowSkipped.join('; ')}.` : ''}`, '');
+          // The same facts the structured answer carries: the plain-text answer left out where the map went, so the
+          // agent had to list the project folder to find it.
+          const ex = structured.exploration as { map: string; build?: { note: string }; loginNote?: string; buildWarning?: string; next: string } | undefined;
+          if (ex) {
+            lines.push(`> **Map:** ${ex.map}`, '');
+            if (ex.build) lines.push(`> **Build:** ${ex.build.note}`, '');
+            if (ex.buildWarning) lines.push(`> ⚠️ **Build:** ${ex.buildWarning}`, '');
+            if (ex.loginNote) lines.push(`> **Login:** ${ex.loginNote}`, '');
+            lines.push(`> **Next:** ${ex.next}`, '');
+          }
         }
         if (placeholder) {
           lines.push(
@@ -2665,6 +2814,7 @@ Nothing was generated; no other app is used in its place.`,
     {
       confirmedByUser: z.boolean().optional().describe('true only when the USER chose this language (you asked them). Saves it as the project’s framework.'),
       newFramework: z.boolean().optional().describe('true only when the user wants a SECOND test framework in a project that already has one.'),
+      replaceChoice: z.boolean().optional().describe('true only when the user changed the project\'s framework: the confirmed language replaces the saved choice (without it, another confirmed language is used for that call only).'),
       language: z
         .enum(['java-junit5', 'java-testng', 'nodejs', 'python', 'robot', 'playwright'])
         .optional()
@@ -2710,7 +2860,7 @@ Nothing was generated; no other app is used in its place.`,
       outputFormat: outputFormatParam,
     },
     async (args) => {
-      const choice = await decideFramework({ kind: 'web', options: WEB_LANGUAGES, requested: args.language, confirmedByUser: args.confirmedByUser, newFramework: args.newFramework, tool: 'get_web_test_boilerplate' });
+      const choice = await decideFramework({ kind: 'web', options: WEB_LANGUAGES, requested: args.language, confirmedByUser: args.confirmedByUser, newFramework: args.newFramework, replaceChoice: args.replaceChoice, tool: 'get_web_test_boilerplate' });
       if (!choice.ok) return respond(args.outputFormat, choice.answer, choice.text);
       const language = choice.language;
       const insecure = args.acceptInsecureCerts === true;
@@ -2766,7 +2916,13 @@ Nothing was generated; no other app is used in its place.`,
           `${indent}${c}   start_browser_inspection_session -> get_page_dom / find_web_elements`,
           `${indent}${c} NEVER guess CSS selectors from the page title or URL.`,
           `${indent}${c} NEVER invent credentials: the test reads them from environment variables the user sets (never ask for a password in the chat).`,
+          `${indent}${c} State the intent: keep the two lines below, filled in with what the USER said the test is for, and`,
+          `${indent}${c} comment every step with what it does and what should happen ("Click Pay -> expect: the receipt").`,
+          `${indent}${c} A test broken by a page change is then repaired from its intent, not guessed from an old selector.`,
           `${indent}${c} ============================================================================`,
+          // The same intent lines as the mobile scaffolds.
+          `${indent}${c} Use case: <what the user said this test is for>`,
+          `${indent}${c} Expected outcome: <what the page shows when the test passes>`,
         ].join('\n');
 
         const nav = url ? `"${url}"` : '"[Enter target URL here]"';
@@ -2978,6 +3134,9 @@ Nothing was generated; no other app is used in its place.`,
           `  <groupId>com.example</groupId>`,
           `  <artifactId>selenium-tests</artifactId>`,
           `  <version>1.0</version>`,
+          `  <properties>`,
+          `    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>`,
+          `  </properties>`,
           `  <dependencies>`,
           `    <dependency>`,
           `      <groupId>org.seleniumhq.selenium</groupId>`,
@@ -3011,6 +3170,7 @@ Nothing was generated; no other app is used in its place.`,
           files: [
             { filename, language: 'java', content: code },
             { filename: 'pom.xml', language: 'xml', content: pom },
+            { filename: MAVEN_JVM_CONFIG.filename, language: 'text', content: readBoilerplateFile('android', 'java-junit5', MAVEN_JVM_CONFIG.diskName, MAVEN_JVM_CONFIG.sharedDir) },
             ENV_EXAMPLE_FILE,
           ],
           credentialSetup: CREDENTIAL_SETUP,
@@ -3147,7 +3307,7 @@ Nothing was generated; no other app is used in its place.`,
         // "MicrosoftEdge" on the wire). Opera has no SeleniumLibrary driver.
         const slBrowser = targetBrowser === 'MicrosoftEdge' ? 'edge' : targetBrowser;
         if (slBrowser === 'opera') {
-          return { content: [{ type: 'text', text: 'Error: SeleniumLibrary cannot drive Opera — choose chrome, firefox, MicrosoftEdge or safari for Robot Framework.' }], isError: true };
+          return { content: [{ type: 'text', text: 'Error: SeleniumLibrary cannot drive Opera. Choose chrome, firefox, edge or safari for Robot Framework (targetBrowser "MicrosoftEdge" is read as "edge": Open Browser takes "edge" and sends browserName "MicrosoftEdge" to the cloud).' }], isError: true };
         }
         const suiteFile = `tests/${testName.replace(/[^\w-]/g, '_')}.robot`;
         const body = webPlaceholderBody(language, '    ', targetUrl);
@@ -3166,7 +3326,7 @@ Nothing was generated; no other app is used in its place.`,
           `\${ACCESS_KEY}     ${ROBOT_KEY_EXPR}`,
           slBrowser
             ? `\${BROWSER}        ${slBrowser}`
-            : `# BROWSER-NEUTRAL: set BROWSER=chrome / firefox / edge / safari (SeleniumLibrary names) at run time.\n\${BROWSER}        %{BROWSER=chrome}`,
+            : `# BROWSER-NEUTRAL: set BROWSER=chrome / firefox / edge / safari (SeleniumLibrary names; edge reaches the cloud as MicrosoftEdge) at run time.\n\${BROWSER}        %{BROWSER=chrome}`,
           `\${TEST_NAME}      ${testName}`,
           ``,
           `*** Test Cases ***`,

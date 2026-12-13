@@ -1377,3 +1377,50 @@ describe('a list of options with one selected: choosing a row is a write', async
     assert.equal(dataChange(parseScreen(iosOptions('On foot'), 'ios'), parseScreen(iosOptions('On foot'), 'ios')), null);
   });
 });
+
+describe('screenTitle: a heading or a plain text names the screen, never a chip, a button or an e-mail address', async () => {
+  const { screenTitle } = await import('../src/utils/app-exploration.js');
+  // A chat screen of a made-up app: the top bar holds only a logo and Back, the body a long message, a row of suggestion
+  // chips (each a clickable container with its text in a child) and a field with its placeholder in a child.
+  const tv = (text: string, y: number, extra = '') => `<android.widget.TextView class="android.widget.TextView" package="com.acme.help" text="${text}" bounds="[60,${y}][900,${y + 60}]" clickable="false" enabled="true"${extra}/>`;
+  const chip = (text: string, id: string, x: number) => `<android.view.View class="android.view.View" package="com.acme.help" resource-id="com.acme.help:id/chat.suggestion.${id}" bounds="[${x},1800][${x + 300},1900]" clickable="true" enabled="true"><android.widget.TextView class="android.widget.TextView" package="com.acme.help" text="${text}" bounds="[${x + 20},1820][${x + 280},1880]" clickable="false" enabled="true"/></android.view.View>`;
+  const chat = (extra = '') => `<hierarchy><android.widget.FrameLayout class="android.widget.FrameLayout" package="com.acme.help" bounds="[0,0][1080,2340]" clickable="false" enabled="true">
+${extra}
+<android.view.View class="android.view.View" package="com.acme.help" resource-id="com.acme.help:id/chat.message.0" bounds="[40,300][1000,500]" clickable="false" enabled="true">${tv('Hi, I am the assistant of this app. Ask me anything about your accounts.', 320)}</android.view.View>
+<android.widget.HorizontalScrollView class="android.widget.HorizontalScrollView" package="com.acme.help" bounds="[0,1780][1080,1920]" scrollable="true" clickable="false" enabled="true">
+${chip('Check my orders', 'orders', 20)}${chip('Track a parcel', 'parcel', 340)}
+</android.widget.HorizontalScrollView>
+<android.widget.EditText class="android.widget.EditText" package="com.acme.help" bounds="[20,2000][900,2120]" clickable="true" enabled="true">${tv('Ask a question', 2030)}</android.widget.EditText>
+<android.widget.Button class="android.widget.Button" package="com.acme.help" content-desc="Back" resource-id="com.acme.help:id/topBar.back" bounds="[0,80][140,200]" clickable="true" enabled="true"/>
+</android.widget.FrameLayout></hierarchy>`;
+
+  it('a screen whose only short texts are chips and a placeholder is untitled (it was titled after its first chip)', () => {
+    const els = parseScreen(chat(), 'android');
+    assert.ok(els.find((e) => e.text === 'Check my orders')?.inTappable, 'the chip text is part of a control');
+    assert.equal(screenTitle(els), '(untitled screen)');
+  });
+
+  it('a plain text after the chips in the tree still names the screen; a heading wins over both', () => {
+    // Compose places a scaffold's top bar after its body: the title can come after the chips in the page source.
+    assert.equal(screenTitle(parseScreen(chat().replace('</android.widget.FrameLayout></hierarchy>', `${tv('Help chat', 100)}</android.widget.FrameLayout></hierarchy>`), 'android')), 'Help chat');
+    assert.equal(screenTitle(parseScreen(chat(`${tv('Today', 240)}${tv('Support', 100, ' heading="true"')}`), 'android')), 'Support');
+  });
+
+  it('a text that is only an e-mail address is never the title (an account screen showed the signed-in address first)', () => {
+    const account = `<hierarchy><android.widget.FrameLayout class="android.widget.FrameLayout" package="com.acme.help" bounds="[0,0][1080,2340]" clickable="false" enabled="true">${tv('someone@example.com', 100)}${tv('Your account', 200)}</android.widget.FrameLayout></hierarchy>`;
+    assert.equal(screenTitle(parseScreen(account, 'android')), 'Your account');
+  });
+
+  it('a clickable screen-sized container does not make its texts a control', () => {
+    const page = `<hierarchy><android.widget.FrameLayout class="android.widget.FrameLayout" package="com.acme.help" bounds="[0,0][1080,2340]" clickable="false" enabled="true"><android.widget.ScrollView class="android.widget.ScrollView" package="com.acme.help" bounds="[0,0][1080,2340]" clickable="true" enabled="true">${tv('Order 42', 100)}</android.widget.ScrollView></android.widget.FrameLayout></hierarchy>`;
+    assert.equal(screenTitle(parseScreen(page, 'android')), 'Order 42');
+  });
+
+  it('an iOS table drawn without its navigation bar is still titled by its first row', () => {
+    const ios = `<?xml version="1.0"?><AppiumAUT><XCUIElementTypeApplication type="XCUIElementTypeApplication" name="Catalog" enabled="true" visible="true" x="0" y="0" width="390" height="844">
+<XCUIElementTypeTable type="XCUIElementTypeTable" enabled="true" visible="true" x="0" y="100" width="390" height="700">
+<XCUIElementTypeCell type="XCUIElementTypeCell" enabled="true" visible="true" x="0" y="100" width="390" height="44"><XCUIElementTypeStaticText type="XCUIElementTypeStaticText" name="Buttons" label="Buttons" enabled="true" visible="true" x="20" y="110" width="200" height="24"/></XCUIElementTypeCell>
+</XCUIElementTypeTable></XCUIElementTypeApplication></AppiumAUT>`;
+    assert.equal(screenTitle(parseScreen(ios, 'ios')), 'Buttons');
+  });
+});

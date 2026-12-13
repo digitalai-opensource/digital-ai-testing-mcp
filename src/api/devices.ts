@@ -1,4 +1,5 @@
-import { apiGet, apiPost, apiPut, apiDelete, apiDownload } from './client.js';
+import FormData from 'form-data';
+import { apiGet, apiPost, apiPut, apiDelete, apiDownload, apiPostForm } from './client.js';
 import { writeDownloadFile } from '../utils/write-download.js';
 import type {
   ApiResponse,
@@ -240,5 +241,42 @@ export async function getDeviceCaCertificates(deviceId: string): Promise<string[
     return res.data;
   } catch (e) {
     throw new Error(`getDeviceCaCertificates failed: ${(e as Error).message}`);
+  }
+}
+
+/**
+ * Installs one CA certificate on an Android device (Cloud Admin): multipart field
+ * `file`, ~0.7 s, the device stays Available and needs no reservation. Project roles get 403. The platform has no
+ * single-certificate removal; its only removal takes away every user-installed certificate on the device.
+ */
+export async function installDeviceCaCertificate(deviceId: string, fileName: string, content: Buffer): Promise<void> {
+  try {
+    const form = new FormData();
+    form.append('file', content, { filename: fileName, contentType: 'application/x-x509-ca-cert' });
+    await apiPostForm(`/api/v1/devices/${deviceId}/install-certs`, form);
+  } catch (e) {
+    throw new Error(`installDeviceCaCertificate failed: ${(e as Error).message}`);
+  }
+}
+
+/**
+ * Takes UIAutomator away from the platform (`disable=true`) or gives it back. While disabled
+ * every automation session on the device fails to start ("Could not setup device control"); after re-enabling (~6 s)
+ * sessions start again. No read-back exists.
+ */
+export async function setDeviceUiAutomator(deviceId: string, enabled: boolean): Promise<void> {
+  try {
+    await apiPost(`/api/v1/devices/${deviceId}/UIAutomator`, undefined, { disable: !enabled });
+  } catch (e) {
+    throw new Error(`setDeviceUiAutomator failed: ${(e as Error).message}`);
+  }
+}
+
+/** Starts the platform's device cleanup. The route takes the device's UDID, not its numeric id. */
+export async function startDeviceCleanup(udid: string): Promise<void> {
+  try {
+    await apiPost(`/api/v1/devices/${encodeURIComponent(udid)}/cleanup`);
+  } catch (e) {
+    throw new Error(`startDeviceCleanup failed: ${(e as Error).message}`);
   }
 }

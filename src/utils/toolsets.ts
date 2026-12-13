@@ -104,7 +104,7 @@ export const TOOLSETS: Record<string, { modules: string[]; description: string }
   inspection: { modules: ['inspection', 'web-inspection', 'debug', 'exploration'], description: 'live device and browser inspection sessions, app exploration, Android Auto/CarPlay, remote debug' },
   authoring: { modules: ['boilerplate', 'test-runs'], description: 'test boilerplate, Espresso/XCUITest/Maestro test runs' },
   browsers: { modules: ['browsers'], description: 'browser listing and Selenium sessions' },
-  admin: { modules: ['users', 'projects', 'backup', 'usage-reports', 'workflows'], description: 'users, projects, backups, usage reports, usage, utilization and license reports, project setup workflows' },
+  admin: { modules: ['users', 'projects', 'backup', 'usage-reports', 'workflows', 'report-retention'], description: 'users, projects, backups, usage reports, test report clean-up, usage, utilization and license reports, project setup workflows' },
 };
 
 /** Always loaded in full: connection/environment basics, toolset control, and the test-delivery backstop. */
@@ -121,7 +121,7 @@ export const CORE_TOOLS = ['validate_test_script'];
 export const TOOL_TOOLSETS: Record<string, string> = {
   create_test_summary_report: 'reporting', create_failure_analysis_report: 'reporting', create_test_inventory_report: 'reporting',
   create_test_breakdown_report: 'reporting', create_test_trend_report: 'reporting', create_test_reliability_report: 'reporting',
-  create_release_readiness_report: 'reporting',
+  create_release_readiness_report: 'reporting', create_language_coverage_report: 'reporting',
   create_device_health_report: 'devices', create_device_coverage_report: 'devices',
   create_usage_summary_report: 'admin', create_device_utilization_report: 'admin', create_license_usage_report: 'admin',
   create_performance_overview_report: 'performance',

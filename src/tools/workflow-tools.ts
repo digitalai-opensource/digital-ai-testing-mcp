@@ -102,6 +102,15 @@ export function registerWorkflowTools(server: McpServer): void {
         .enum(['appium-server', 'appium-grid'])
         .optional()
         .describe('"appium-server" (default, recommended) or "appium-grid".'),
+      appiumServerVersion: z
+        .string()
+        .regex(/^\d+\.\d+\.\d+$/, 'a version such as "3.5.2"')
+        .optional()
+        .describe('Appium Server version the project starts sessions with by default (e.g. "3.5.2"; Appium Server only). The platform takes this setting only in its web console: the workflow ends with the step for the operator.'),
+      disableFeatures: z
+        .array(z.enum(['web-sessions', 'virtual-devices', 'shared-devices']))
+        .optional()
+        .describe('Project features to turn off (limit set to 0): "web-sessions" (browser sessions, set by the workflow), "virtual-devices" (emulators and simulators) and "shared-devices" (both set by the operator in the web console; the workflow ends with the steps).'),
       salesforceUrl: z
         .string()
         .describe('Opportunity or tracking URL, recorded in project notes.'),
@@ -134,14 +143,25 @@ export function registerWorkflowTools(server: McpServer): void {
         .optional()
         .describe('iOS bundle identifier used to locate the IPA in the repository (default: "com.experitest.ExperiBank"). Searched via the bundleIdentifier filter — more reliable than display name.'),
     },
-    ({ customerName, region, deviceCount, iosCount, androidCount, automationType, salesforceUrl, endDate, users, appName, androidPackageName, iosBundleId }) => {
+    ({ customerName, region, deviceCount, iosCount, androidCount, automationType, appiumServerVersion, disableFeatures, salesforceUrl, endDate, users, appName, androidPackageName, iosBundleId }) => {
       const guard = preflightCheck('create_poc');
       if (guard) return guard;
 
       const pocName = `${customerName.trim()} POC`;
       const pocTag = customerName.toLowerCase().replace(/[^a-z0-9]/g, '') + 'poc';
       const appiumOSS = (automationType ?? 'appium-server') !== 'appium-grid';
-      const automationLabel = appiumOSS ? 'Appium Server (appiumOSS: true)' : 'Appium Grid (appiumOSS: false)';
+      if (appiumServerVersion && !appiumOSS) {
+        return { content: [{ type: 'text', text: 'Error: appiumServerVersion is for Appium Server projects; this POC uses Appium Grid (automationType: "appium-grid"). Leave one of them out.' }], isError: true };
+      }
+      const automationLabel = (appiumOSS ? 'Appium Server (appiumOSS: true)' : 'Appium Grid (appiumOSS: false)') +
+        (appiumServerVersion ? `, default version ${appiumServerVersion}` : '');
+      const off = new Set(disableFeatures ?? []);
+      const consoleSettings = [
+        ...(appiumServerVersion ? [`Default Appium Server version: ${appiumServerVersion} (the project's automation settings)`] : []),
+        ...(off.has('virtual-devices') ? ['Virtual devices (emulators and simulators): license limit 0 (the project\'s license limits)'] : []),
+        ...(off.has('shared-devices') ? ['Shared devices: license limit 0 (the project\'s license limits)'] : []),
+      ];
+      const featuresLabel = off.size ? [...off].join(', ') + ' turned off' : 'none turned off';
 
       const total = deviceCount ?? 6;
       const ios = iosCount ?? Math.ceil(total / 2);
@@ -170,6 +190,7 @@ export function registerWorkflowTools(server: McpServer): void {
         `Target Region    : ${region}`,
         `Device Mix       : ${deviceDesc}`,
         `Automation Type  : ${automationLabel}`,
+        `Features         : ${featuresLabel}`,
         `Tracking URL     : ${salesforceUrl}`,
         `POC End Date     : ${resolvedEndDate}`,
         `Users to create  :`,
@@ -395,6 +416,24 @@ export function registerWorkflowTools(server: McpServer): void {
         `NOTE: assign_app_to_project grants the POC project access to the shared binary.`,
         `It is not an independent copy — both projects reference the same record.`,
         ``,
+        ...(off.has('web-sessions') ? [
+          `─── STEP 11 — Turn off web (browser) sessions ──────────────────────────`,
+          `Call: update_project_settings`,
+          `  projectId: POC_PROJECT_ID`,
+          `  maxConcurrentBrowserSessions: 0`,
+          `Then call get_project_admin_settings (projectId: POC_PROJECT_ID) and check maxSeleniumSessions is 0.`,
+          ``,
+        ] : []),
+        ...(consoleSettings.length ? [
+          `─── STEP ${off.has('web-sessions') ? 12 : 11} — Settings only the web console can change ───────────────`,
+          `The platform takes these settings only in its web console (its API refuses them for access keys),`,
+          `so no tool call can make them. Do NOT try another route. Hand them to the operator, word for word,`,
+          `in the completion summary, to set in the Digital.ai Testing web console on project "${pocName}":`,
+          ...consoleSettings.map((s) => `  • ${s}`),
+          `Ask the operator to confirm when done; get_project_admin_settings then shows them`,
+          `(defaultAppiumServerVersion, maxEmulatorsLicense; the shared-device limit is not in that answer).`,
+          ``,
+        ] : []),
         `═══════════════════════════════════════════════`,
         `IF ANY STEP FAILS`,
         `═══════════════════════════════════════════════`,
@@ -422,6 +461,8 @@ export function registerWorkflowTools(server: McpServer): void {
         `  ✅ Users created    : <count> — for each user list: name, role, and tag status`,
         `                        e.g. "Jane Doe (ProjectAdmin) — tagged ✅" or "tagged ⚠️ FAILED"`,
         `  ✅ ${targetAppName}: Android and/or iOS assigned to project (or ⚠️ not found — see above)`,
+        ...(off.has('web-sessions') ? [`  ✅ Web sessions     : turned off (maxSeleniumSessions 0)`] : []),
+        ...(consoleSettings.length ? [`  ⚠️  For the operator, in the web console: ${consoleSettings.length} setting${consoleSettings.length === 1 ? '' : 's'} (listed in full)`] : []),
         `  ⚠️  Any warnings, shortfalls, skipped steps, or individual step failures`,
         `  ⚠️  If any user tag failed: explicitly name each untagged user — they must be tracked manually`,
       ].join('\n');

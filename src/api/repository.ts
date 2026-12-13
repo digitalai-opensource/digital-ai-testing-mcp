@@ -2,18 +2,32 @@ import { createReadStream } from 'fs';
 import { writeDownloadFile } from '../utils/write-download.js';
 import FormData from 'form-data';
 import { createHash } from 'crypto';
-import { apiGet, apiDelete, apiPostForm, apiDownload, getActiveUrl, getActiveAccessKey } from './client.js';
+import { apiGet, apiDelete, apiPostForm, apiPatchForm, apiDownload, getActiveUrl, getActiveAccessKey } from './client.js';
 import type { ApiResponse, RepositoryFile, RepositoryFileFilters } from '../types/digital-ai.js';
 
 /**
  * GET /api/v1/files does not filter by uniqueName / projectName / projectId, so every filter is applied here.
- * Both name matches are exact, case-insensitive.
+ * Both name matches are exact, case-insensitive. `nameContains` is a case-insensitive part of the unique name;
+ * `extensions` matches the record's extension (or, when it has none, the end of the unique name), with or without a dot.
  */
-export function filterRepositoryFiles(files: RepositoryFile[], filters: { projectName?: string; uniqueName?: string }): RepositoryFile[] {
+export function filterRepositoryFiles(
+  files: RepositoryFile[],
+  filters: { projectName?: string; uniqueName?: string; nameContains?: string; extensions?: string[] },
+): RepositoryFile[] {
   const eq = (a: string | null | undefined, b: string) => (a ?? '').toLowerCase() === b.toLowerCase();
+  const part = filters.nameContains?.trim().toLowerCase();
+  const exts = (filters.extensions ?? []).map((e) => e.trim().toLowerCase().replace(/^\./, '')).filter(Boolean);
+  const extOf = (f: RepositoryFile): string => {
+    const own = (f.extension ?? '').toLowerCase().replace(/^\./, '');
+    if (own) return own;
+    const m = /\.([a-z0-9]+)$/i.exec(f.uniqueName ?? '');
+    return m ? m[1].toLowerCase() : '';
+  };
   return files.filter((f) =>
     (!filters.uniqueName || eq(f.uniqueName, filters.uniqueName)) &&
-    (!filters.projectName || eq(f.projectName, filters.projectName))
+    (!filters.projectName || eq(f.projectName, filters.projectName)) &&
+    (!part || (f.uniqueName ?? '').toLowerCase().includes(part)) &&
+    (exts.length === 0 || exts.includes(extOf(f)))
   );
 }
 
@@ -63,7 +77,12 @@ export async function listFiles(filters?: RepositoryFileFilters, opts: { fresh?:
       if (!match) throw new Error(`project ${filters.projectId} is not visible to this credential — use projectName`);
       projectName = match.name;
     }
-    return filterRepositoryFiles(all, { projectName, uniqueName: filters?.uniqueName });
+    return filterRepositoryFiles(all, {
+      projectName,
+      uniqueName: filters?.uniqueName,
+      nameContains: filters?.nameContains,
+      extensions: filters?.extensions,
+    });
   } catch (e) {
     throw new Error(`listFiles failed: ${(e as Error).message}`);
   }
@@ -88,9 +107,11 @@ export async function uploadFile(
   }
 ): Promise<number> {
   try {
+    // The platform names a repository file by the uploaded part's FILE NAME and ignores a `uniqueName` field (and the
+    // other spellings tried: unique_name, alias, fileName, a query parameter). So a chosen unique name is sent as the
+    // part's file name.
     const form = new FormData();
-    form.append('file', createReadStream(localPath));
-    if (params?.uniqueName) form.append('uniqueName', params.uniqueName);
+    form.append('file', createReadStream(localPath), params?.uniqueName ? { filename: params.uniqueName } : undefined);
     if (params?.description) form.append('description', params.description);
     if (params?.projectId) form.append('projectId', params.projectId);
     if (params?.projectName) form.append('projectName', params.projectName);
@@ -112,17 +133,18 @@ export async function downloadFile(fileId: number, localPath: string): Promise<v
   }
 }
 
+/** A file's unique name cannot be changed: PATCH ignores a `uniqueName` field and the new content's file name alike.
+ *  Only the content and the description change. */
 export async function updateFile(
   fileId: number,
-  params: { localPath?: string; uniqueName?: string; description?: string }
+  params: { localPath?: string; description?: string }
 ): Promise<void> {
   try {
     const form = new FormData();
     if (params.localPath) form.append('file', createReadStream(params.localPath));
-    if (params.uniqueName) form.append('uniqueName', params.uniqueName);
     if (params.description) form.append('description', params.description);
 
-    await apiPostForm(`/api/v1/files/${fileId}`, form);
+    await apiPatchForm(`/api/v1/files/${fileId}`, form);
     invalidateRepositoryCache();
   } catch (e) {
     throw new Error(`updateFile failed: ${(e as Error).message}`);

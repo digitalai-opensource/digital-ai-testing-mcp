@@ -353,6 +353,8 @@ export async function decideFramework(args: {
   requested?: FrameworkLanguage;
   confirmedByUser?: boolean;
   newFramework?: boolean;
+  /** The user changed the project's framework: a confirmed language replaces the saved choice. */
+  replaceChoice?: boolean;
   tool: string;
 }): Promise<FrameworkDecision> {
   // MCP_FRAMEWORK_CHOICE=trust-caller: no user to ask (a CI pipeline, an evaluation harness, the test suite): the
@@ -407,7 +409,12 @@ export async function decideFramework(args: {
     return done(stored.language, `${LANGUAGE_LABELS[stored.language]}: the user chose it for ${projectLabel} on ${localDay(stored.chosenAt)}. To use another language, call again with that language and confirmedByUser: true after asking the user.`);
   }
   if (args.requested && args.confirmedByUser) {
-    // A confirmed choice of another language replaces the earlier one: said, so the change is never silent.
+    // Another language over a saved choice is used for THIS call only unless replaceChoice says the user changed the
+    // project's framework: an agent comparing four languages' structure replaced the saved choice with each.
+    if (stored && stored.language !== args.requested && !args.replaceChoice) {
+      return done(args.requested, `${LANGUAGE_LABELS[args.requested]}: used for this call only. ${projectLabel} keeps its saved choice, ${LANGUAGE_LABELS[stored.language]} ` +
+        `(${localDay(stored.chosenAt)}). If the user wants ${LANGUAGE_LABELS[args.requested]} from now on, call again with replaceChoice: true.`);
+    }
     const replaced = stored && stored.language !== args.requested ? ` It replaces the earlier choice, ${LANGUAGE_LABELS[stored.language]} (${localDay(stored.chosenAt)}): tell the user.` : '';
     return done(args.requested, `${LANGUAGE_LABELS[args.requested]}: confirmed by the user for ${projectLabel}; later calls in this project use it without asking.${replaced}`, 'confirmed');
   }

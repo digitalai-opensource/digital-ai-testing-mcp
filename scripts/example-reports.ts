@@ -21,6 +21,7 @@ import {
 } from '../src/utils/report-recipes.js';
 import { buildPerformanceOverview, buildPerformanceComparison } from '../src/utils/report-performance.js';
 import { toSelector } from '../src/utils/performance-comparison.js';
+import { buildLanguageCoverage } from '../src/utils/report-language.js';
 import { renderReport, type ReportSpec } from '../src/utils/report-render.js';
 import { emptyStatusCounts, type StatusCounts } from '../src/utils/test-status.js';
 import type { Transaction } from '../src/types/digital-ai.js';
@@ -234,6 +235,48 @@ reports['failure-analysis'] = buildFailureAnalysis({ failures: since(from7).filt
   const from = rangeStart(30), runs = since(from);
   reports['device-coverage'] = buildDeviceCoverage({ devices: DEVICES, byDevice: grouped(runs, (r) => r.serial), byVersion: breakdown(runs, (r) => r.deviceOs, (r) => r.osVersion),
     from, to: NOW, days: 30, projectName: 'Mobile Banking' });
+}
+{ // Language coverage: some suites set the language (four languages); the rest ran in the device's default.
+  // Its own draws leave the shared sequence as it was, so the examples after it stay the same.
+  const savedSeed = seed;
+  const from = rangeStart(30);
+  const mobile = TESTS.filter((t) => !t.web).map((t) => t.name), web = TESTS.filter((t) => t.web).map((t) => t.name);
+  const SCANNED = new Set(['Login with valid user', 'View account balance', 'Transfer between accounts', 'Pay a bill', 'Checkout as guest']);
+  const PERF = ['Login', 'Account balance', 'Transfer'];
+  const plan: Array<{ value: string; key: 'language' | 'digitalai:language'; tests: string[]; scanned: number; perf: number; failShare: number }> = [
+    { value: 'en', key: 'language', tests: mobile, scanned: 4, perf: 3, failShare: 0.05 },
+    { value: 'en-US', key: 'digitalai:language', tests: web, scanned: 1, perf: 0, failShare: 0.06 },
+    { value: 'de', key: 'language', tests: mobile, scanned: 4, perf: 3, failShare: 0.06 },
+    { value: 'de-DE', key: 'digitalai:language', tests: web, scanned: 1, perf: 0, failShare: 0.07 },
+    { value: 'fr', key: 'language', tests: mobile.slice(0, 8), scanned: 2, perf: 2, failShare: 0.09 },
+    { value: 'fr_FR', key: 'language', tests: mobile.slice(8, 9), scanned: 0, perf: 0, failShare: 0.1 },
+    { value: 'ja', key: 'language', tests: mobile.slice(0, 6), scanned: 0, perf: 0, failShare: 0.22 },
+  ];
+  const counts = (total: number, failShare: number): StatusCounts => { const failed = Math.round(total * failShare); return { ...emptyStatusCounts(), passed: total - failed, failed, total }; };
+  let runId = 900_000;
+  const byLanguage: BreakdownRow[] = [], langRuns: Array<{ key: string; value: string; rows: BreakdownRow[] }> = [], transactions: Array<{ name: string; testId: number }> = [];
+  for (const p of plan) {
+    const rows: BreakdownRow[] = [];
+    for (const t of p.tests) {
+      const scan = [...SCANNED].filter((x) => p.tests.includes(x)).slice(0, p.scanned).includes(t);
+      const n = int(4, 9);
+      for (let k = 0; k < n; k++) rows.push({ values: [t, String(scan && k === 0), String(++runId)], counts: counts(1, rnd() < p.failShare ? 1 : 0) });
+      if (p.key === 'language') {
+        // iOS sets the app's language, Android the device's: about a third of the runs are on iPhones.
+        const ios = Math.round(n / 3);
+        byLanguage.push({ values: [p.value, null, 'Android', String(scan)], counts: counts(n - ios, p.failShare) });
+        if (ios) byLanguage.push({ values: [p.value, null, 'iOS', 'false'], counts: counts(ios, p.failShare) });
+      } else byLanguage.push({ values: [null, p.value, null, String(scan)], counts: counts(n, p.failShare) });
+    }
+    langRuns.push({ key: p.key, value: p.value, rows });
+    for (const name of PERF.slice(0, p.perf)) transactions.push({ name, testId: Number(rows[int(0, rows.length - 1)].values[2]) });
+  }
+  const unrecorded = since(from);
+  const LANG_DEVICES = DEVICES.map((d, k) => ({ ...d, ...(k % 7 === 3 ? {} : { language: k % 5 === 1 ? 'de' : 'en' }) }));
+  byLanguage.push(...breakdown(unrecorded, () => null, () => null, (r) => r.deviceOs, () => 'false'));
+  reports['language-coverage'] = buildLanguageCoverage({ byLanguage, bySerial: breakdown(unrecorded, () => null, () => null, (r) => r.serial), runs: langRuns,
+    devices: LANG_DEVICES, transactions, from, to: NOW, days: 30, projectName: 'Mobile Banking' });
+  seed = savedSeed;
 }
 
 // Reserved hours per device and project (Devices Usage), for a range of days.

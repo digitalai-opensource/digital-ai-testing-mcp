@@ -38,7 +38,7 @@ export const REGISTERED_TOOLS = [
   'open_mobile_studio', 'create_mobile_manual_test', 'download_ios_app_container',
   'get_ios_app_container_download_command',
   'get_device_tags', 'add_device_tag', 'remove_device_tag', 'remove_all_device_tags',
-  'get_device_ca_certificates', 'get_device_health_summary', 'find_unhealthy_devices',
+  'get_device_ca_certificates', 'device_maintenance', 'get_device_health_summary', 'find_unhealthy_devices',
   'find_available_device', 'release_orphaned_sessions',
   // Device Groups
   'list_device_groups', 'get_devices_in_group', 'get_projects_in_group',
@@ -139,6 +139,7 @@ export const REGISTERED_TOOLS = [
   'detect_performance_outliers', 'performance_transaction_control',
   // Usage reports (v2, Cloud Admin only)
   'download_usage_report', 'get_usage_report_download_command', 'summarize_usage_report',
+  'plan_test_report_prune', 'start_test_report_prune', 'get_test_report_prune_status', 'control_test_report_prune',
   // Test runs — Espresso / XCUITest / Maestro executed by the platform
   'execute_test_run', 'get_test_run_status', 'cancel_test_run', 'get_test_run_command', 'generate_maestro_flow',
   'execute_playwright_run',
@@ -147,7 +148,7 @@ export const REGISTERED_TOOLS = [
   // Reports — branded self-contained HTML from a compact spec (core)
   'render_report', 'create_report', 'create_test_summary_report', 'create_failure_analysis_report', 'create_device_health_report', 'create_usage_summary_report', 'create_test_inventory_report', 'create_test_breakdown_report', 'create_test_trend_report',
   'create_test_reliability_report', 'create_device_coverage_report', 'create_device_utilization_report', 'create_performance_overview_report', 'create_release_readiness_report', 'create_license_usage_report',
-  'create_performance_comparison_report',
+  'create_performance_comparison_report', 'create_language_coverage_report',
 ] as const;
 
 export const TOOL_COUNT = REGISTERED_TOOLS.length;

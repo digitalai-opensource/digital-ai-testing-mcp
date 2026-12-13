@@ -12,7 +12,7 @@ describe('classifyShellCommand', () => {
   it('read-only commands run without confirmation', () => {
     for (const c of [
       'getprop ro.build.version.release', 'dumpsys battery', 'dumpsys activity activities', 'settings get global airplane_mode_on',
-      'settings list secure', 'pm list packages com.experitest', 'pm path com.experitest.ExperiBank', 'cmd package list packages',
+      'settings list secure', 'pm list packages com.experitest', 'pm path com.experitest.ExperiBank', 'cmd package list packages', 'cmd locale get-app-locales com.x',
       'wm size', 'wm density', 'ls /sdcard/Download', 'cat /proc/meminfo', 'df', 'ps -A', 'id', 'ip addr',
     ]) assert.equal(ro(c), true, c);
   });
@@ -20,7 +20,7 @@ describe('classifyShellCommand', () => {
   it('commands that change the device need confirmation', () => {
     for (const c of [
       'reboot', 'setprop debug.x 1', 'settings put global airplane_mode_on 1', 'settings delete global x', 'pm uninstall com.x',
-      'pm clear com.x', 'pm grant com.x android.permission.CAMERA', 'cmd package install-existing com.x', 'rm -rf /sdcard/x',
+      'pm clear com.x', 'pm grant com.x android.permission.CAMERA', 'cmd package install-existing com.x', 'cmd locale set-app-locales com.x --locales fr-FR', 'cmd locale path com.x', 'rm -rf /sdcard/x',
       'am start -n com.x/.Main', 'am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS', 'wm size 1080x1920',
       'wm density reset', 'dumpsys battery set level 5', 'dumpsys battery unplug', 'svc wifi disable', 'input keyevent 26',
       'logcat -c', 'ip link set wlan0 down', 'ip addr add 10.0.0.2/24 dev wlan0', 'ip route del default', 'ip route flush table main',

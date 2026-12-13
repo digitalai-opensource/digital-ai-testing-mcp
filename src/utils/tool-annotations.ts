@@ -14,7 +14,7 @@ export const READ_ONLY_TOOL_RE = /^(list_|get_|find_|check_|summarize_|compare_|
  * Tools that delete, release or cancel something that cannot be undone. Every tool that calls checkDestructiveGuard
  * must match (tests/toolsets.test.ts asserts it).
  */
-export const DESTRUCTIVE_TOOL_RE = /^(delete_|release_|cancel_|uninstall_|remove_|unassign_|cleanup_)/;
+export const DESTRUCTIVE_TOOL_RE = /^(delete_|release_|cancel_|uninstall_|remove_|unassign_|cleanup_)|^start_test_report_prune$/;
 
 /**
  * Read-only by name, but with an opt-in mode that changes the tenant — so NOT read-only: no readOnlyHint, and the

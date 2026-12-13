@@ -33,6 +33,7 @@ import { registerTestDebugTools } from './tools/test-debug-tools.js';
 import { registerWebInspectionTools } from './tools/web-inspection-tools.js';
 import { registerPerformanceTools } from './tools/performance-tools.js';
 import { registerUsageReportTools } from './tools/usage-report-tools.js';
+import { registerReportPruneTools } from './tools/report-prune-tools.js';
 import { registerTestRunTools } from './tools/test-run-tools.js';
 import { registerRemediationTools } from './tools/remediation-tools.js';
 import { registerReportTools, setReportRootsProvider, setLocalClientProvider } from './tools/report-tools.js';
@@ -68,6 +69,19 @@ if (process.argv[2] === 'setup') {
   const code = await runSetupCli(process.argv.slice(3));
   await new Promise<void>((r) => process.stdout.write('', () => r())); // flush before exiting
   process.exit(code);
+}
+// Any other arguments in a terminal: a setup command typed without "setup" would otherwise start the server, which
+// waits silently on stdin and looks hung. Say what to run instead and exit (src/cli/misdirected.ts).
+if (process.argv.length > 2) {
+  const { misdirectedArgs } = await import('./cli/misdirected.js');
+  const { setupCommand } = await import('./cli/clients.js');
+  const hit = misdirectedArgs(process.argv.slice(2), process.stdin.isTTY === true, setupCommand(), getServerVersion() ?? '');
+  if (hit) {
+    const out = hit.code === 0 ? process.stdout : process.stderr;
+    // Wait for the stream that was written: on a pipe the write is asynchronous and process.exit would drop it.
+    await new Promise<void>((r) => out.write(hit.text.endsWith('\n') ? hit.text : `${hit.text}\n`, () => r()));
+    process.exit(hit.code);
+  }
 }
 
 dotenv.config({ quiet: true });
@@ -177,6 +191,7 @@ const modules: Array<[string, RegisterFn]> = [
   ['web-inspection', registerWebInspectionTools],
   ['performance', registerPerformanceTools],
   ['usage-reports', registerUsageReportTools],
+  ['report-retention', registerReportPruneTools],
   ['test-runs', registerTestRunTools],
   ['remediation', registerRemediationTools], // set_feedback_reporting, record_feedback_note (records only while feedback reporting is on)
   ['report', registerReportTools], // render_report — core: reports come from every toolset

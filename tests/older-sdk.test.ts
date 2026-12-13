@@ -160,3 +160,27 @@ const LONG_500 = 'Failed to install application - Failed to install application 
   'applications - Failed installing application: Demo App 1 on device: LAB01SER9X with reason: Failed to install ' +
   'application: INSTALL_FAILED_OLDER_SDK: Requires newer sdk version #35 (current version is #34)\n' +
   '        at com.android.server.pm.InstallPackageHelper.preparePackageLI(InstallPackageHelper.java:1234)';
+
+describe('the learned iOS minimum of a project', () => {
+  it('is kept in the data folder for the next server run, per cloud and project, and expires after 30 days', async () => {
+    const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { rememberIosMin, learnedIosMin, clearIosMinMemoryForTests, IOS_MIN_TTL_MS } = await import('../src/utils/app-min-sdk.js');
+    const dir = mkdtempSync(join(tmpdir(), 'ios-min-'));
+    const env = { MCP_DATA_DIR: dir } as NodeJS.ProcessEnv;
+    try {
+      rememberIosMin('https://cloud.example/', 'Default', '17.0', env);
+      clearIosMinMemoryForTests();
+      // A new server run (nothing in memory) still knows it, read from the file.
+      assert.equal(learnedIosMin('https://CLOUD.example', 'Default', env)?.needs, '17.0');
+      assert.equal(learnedIosMin('https://cloud.example', 'Other', env), undefined, 'another project has its own Appium version');
+      assert.equal(learnedIosMin('https://other.example', 'Default', env), undefined);
+      assert.equal(learnedIosMin('https://cloud.example', 'Default', env, Date.now() + IOS_MIN_TTL_MS + 60_000), undefined, 'a platform upgrade may change it: learned again');
+      const file = JSON.parse(readFileSync(join(dir, 'app-requirements.json'), 'utf-8'));
+      assert.deepEqual(Object.keys(file.ios['https://cloud.example']), ['Default']);
+      rememberIosMin('https://cloud.example', 'Default', 'not a version', env);
+      assert.equal(learnedIosMin('https://cloud.example', 'Default', env)?.needs, '17.0');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});

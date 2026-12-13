@@ -4,6 +4,7 @@
  * (a report folder set with setup outranks it).
  */
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { getDeploymentMode } from './deployment-mode.js';
 import { readReportDirSetting } from './credential-store.js';
 import { dataDir } from './data-dir.js';
@@ -35,3 +36,6 @@ export function reportFolderStatusLine(env: NodeJS.ProcessEnv = process.env): st
     ? 'Report folder: not set (reports go to the folder the client shares, else a temporary file; setup options data-dir <folder> with reports-in-data-dir on saves them in <folder>/reports)'
     : 'Report folder: not set (reports come back to the agent; MCP_DATA_DIR naming a mounted folder, with MCP_REPORTS_IN_DATA_DIR=true, keeps them)';
 }
+
+/** Where reports go when no folder is set (pruned after a day); `setup uninstall` removes it. */
+export const reportTempDir = () => join(tmpdir(), 'digital-ai-testing-reports');
