@@ -276,10 +276,10 @@ function lineChart(b: Extract<Block, { type: 'line' }>): string {
 // ── Blocks ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 const STATUS_TONE: Array<[RegExp, Tone]> = [
-  [/^(pass(ed)?|success(ful)?|ok|online|available|healthy|up|done|complete(d)?)$/i, 'pass'],
-  [/^(fail(ed|ure)?|error|crash(ed)?|offline|down|broken|unhealthy|critical)$/i, 'fail'],
-  [/^(flaky|warn(ing)?|degraded|incomplete|unstable|slow|at risk)$/i, 'warn'],
-  [/^(running|in progress|queued|reserved|in use|pending|started)$/i, 'info'],
+  [/^(pass(ed)?|success(ful)?|ok|online|available|healthy|up|done|complete(d)?|at parity)$/i, 'pass'],
+  [/^(fail(ed|ure)?|error|crash(ed)?|offline|down|broken|unhealthy|critical|gap)$/i, 'fail'],
+  [/^(flaky|warn(ing)?|degraded|incomplete|unstable|slow|at risk|partial)$/i, 'warn'],
+  [/^(running|in progress|queued|reserved|in use|pending|started|baseline)$/i, 'info'],
 ];
 export function statusTone(s: string): Tone {
   return STATUS_TONE.find(([re]) => re.test(s.trim()))?.[1] ?? 'skip';

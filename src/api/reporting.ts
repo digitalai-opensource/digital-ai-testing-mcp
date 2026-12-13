@@ -718,14 +718,15 @@ export async function getDistinctKeyValues(
 export async function deleteTests(
   ids: number[],
   projectId?: number,
-  projectName?: string
+  projectName?: string,
+  opts: { timeoutMs?: number } = {}
 ): Promise<void> {
   try {
     // projectId (numeric) is not accepted on reporter endpoints — use projectName only; an id is mapped to its name.
     projectName = await resolveReporterProjectName(projectId, projectName);
     const params: Record<string, unknown> = {};
     if (projectName) params['projectName'] = projectName;
-    await apiPost('/reporter/api/tests/delete', ids, params);
+    await apiPost('/reporter/api/tests/delete', ids, params, opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : undefined);
   } catch (e) {
     throw new Error(`deleteTests failed: ${(e as Error).message}`);
   }

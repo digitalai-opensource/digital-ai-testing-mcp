@@ -967,3 +967,103 @@ describe('setup app-login (test logins for App Exploration)', () => {
     expect(resolveAppLogin('orphan', 'setup').reason).toContain('no saved test login');
   });
 });
+
+describe('setup uninstall', () => {
+  // Every location sits in the test's temp folder: the OS temp folder, npm's cache and the store; nothing real is touched.
+  const ENV = ['TMP', 'TEMP', 'TMPDIR', 'npm_config_cache', 'MCP_DATA_DIR', 'MCP_INSTALL_DIR', 'MCP_FRAMEWORK_CHOICE_DIR', 'MCP_FEEDBACK_DIR', 'MCP_REPORT_DIR', 'MCP_REPORTS_IN_DATA_DIR'];
+  const keep: Record<string, string | undefined> = {};
+  const store = () => dirname(storeFile());
+  const tmp = () => join(dir, 'tmp');
+  const cursorFile = () => join(dir, 'home', '.cursor', 'mcp.json');
+  const paths = () => ({
+    map: join(store(), 'maps', 'explore-abc123.json'),
+    otherInMaps: join(store(), 'maps', 'my-notes.txt'),
+    frameworks: join(store(), 'test-frameworks.json'),
+    copy: join(store(), 'server', 'current.json'),
+    npx: join(dir, 'npm-cache', '_npx', '0123456789abcdef', 'node_modules', 'digital-ai-testing-mcp', 'package.json'),
+    otherNpx: join(dir, 'npm-cache', '_npx', 'fedcba9876543210', 'node_modules', 'other', 'package.json'),
+    report: join(tmp(), 'digital-ai-testing-reports', 'test-summary-20261208-2130.html'),
+    // Named like the server's files, but not made by it: they stay.
+    lookalikeMap: join(store(), 'maps', 'map-notes.json'),
+    lookalikeReport: join(tmp(), 'digital-ai-testing-reports', 'my-page-20261208-2131.html'),
+    clientBackup: join(dir, 'home', '.cursor', 'mcp.json.digital-ai-testing.bak'),
+  });
+  const content = (name: keyof ReturnType<typeof paths>) => name === 'map' ? JSON.stringify({ app: { id: 'x' }, screens: [] })
+    : name === 'report' ? '<html><footer>Generated from Digital.ai Testing via MCP</footer></html>'
+      : name === 'lookalikeReport' ? '<html>my own page</html>' : '{}';
+  beforeEach(async () => {
+    for (const k of ENV) { keep[k] = process.env[k]; delete process.env[k]; }
+    process.env.TMP = process.env.TEMP = process.env.TMPDIR = tmp();
+    process.env.npm_config_cache = join(dir, 'npm-cache');
+    await add(['team', '--url', URL_A, '--key-stdin']);
+    await runSetupCli(['app-login', 'shop', '--key-stdin'], scripted({ stdin: ['tester', 'loginPass1', ''].join('\n') }).io);
+    for (const [name, f] of Object.entries(paths())) { mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, content(name as keyof ReturnType<typeof paths>)); }
+    kc.entries['old-profile'] = 'leftover';
+    kc.list = () => Object.keys(kc.entries);
+    mkdirSync(dirname(cursorFile()), { recursive: true });
+    writeFileSync(cursorFile(), JSON.stringify({ mcpServers: { 'digital-ai-testing': { command: 'node', args: ['x'] }, mine: { command: 'x' } } }, null, 2));
+  });
+  afterEach(() => { for (const k of ENV) { if (keep[k] === undefined) delete process.env[k]; else process.env[k] = keep[k]; } });
+
+  it('outside a terminal without --yes: shows the plan, never a key, and changes nothing', async () => {
+    const t = scripted();
+    expect(await runSetupCli(['uninstall'], t.io)).toBe(2);
+    expect(t.all()).toMatch(/1\. .*entry in your AI clients[\s\S]*Cursor[\s\S]*local copy[\s\S]*1 map[\s\S]*1 report[\s\S]*profile team; test login shop[\s\S]*1 OS keychain entry .* "old-profile"/);
+    expect(t.all()).not.toContain(KEY);
+    expect(t.all()).not.toContain('loginPass1');
+    for (const f of Object.values(paths())) expect(existsSync(f)).toBe(true);
+    expect(existsSync(storeFile())).toBe(true);
+  });
+
+  it('--yes removes every part but the reports, and only what the server made', async () => {
+    const t = scripted();
+    expect(await runSetupCli(['uninstall', '--yes'], t.io)).toBe(0);
+    const p = paths();
+    expect(JSON.parse(readFileSync(cursorFile(), 'utf8')).mcpServers).toEqual({ mine: { command: 'x' } });
+    expect(existsSync(dirname(p.copy))).toBe(false);
+    expect(existsSync(join(dir, 'npm-cache', '_npx', '0123456789abcdef'))).toBe(false);
+    expect(existsSync(p.otherNpx)).toBe(true);
+    expect(existsSync(p.map)).toBe(false);
+    expect(existsSync(p.otherInMaps)).toBe(true);
+    expect(existsSync(p.frameworks)).toBe(false);
+    expect(existsSync(storeFile())).toBe(false);
+    expect(kc.entries).toEqual({});
+    expect(existsSync(p.report)).toBe(true);
+    expect(t.all()).toMatch(/kept: Reports/);
+    expect(existsSync(p.lookalikeMap)).toBe(true);
+    expect(existsSync(p.lookalikeReport)).toBe(true);
+    expect(existsSync(p.clientBackup)).toBe(false);
+    expect(t.all()).toMatch(/Done: 4 of 5 parts removed/);
+  });
+
+  it('a folder that cannot be renamed is left whole and the part is not counted as removed', async () => {
+    const copy = dirname(paths().copy);
+    const busy = `${copy}.removing-${process.pid}`;
+    mkdirSync(join(busy, 'x'), { recursive: true });
+    writeFileSync(join(busy, 'x', 'f'), 'x'); // a non-empty folder where the rename goes: the rename fails
+    const t = scripted();
+    expect(await runSetupCli(['uninstall', '--yes'], t.io)).toBe(0);
+    expect(existsSync(paths().copy)).toBe(true);
+    expect(t.all()).toMatch(/is in use and was left as it is/);
+    expect(t.all()).toMatch(/Done: 3 of 5 parts removed/);
+  });
+
+  it('warns that the clients stop working when their entries stay but the local copy goes', async () => {
+    const t = scripted({ interactive: true, answers: ['n', 'n', 'n', 'n', 'n'] });
+    expect(await runSetupCli(['uninstall'], t.io)).toBe(0);
+    expect(t.asked[1]).toMatch(/your AI clients still start this copy/);
+  });
+
+  it('in a terminal each part is asked on its own; a no keeps it', async () => {
+    // clients, local copy, server files, reports, profiles
+    const t = scripted({ interactive: true, answers: ['n', 'n', 'n', 'y', 'n'] });
+    expect(await runSetupCli(['uninstall'], t.io)).toBe(0);
+    expect(t.asked).toHaveLength(5);
+    const p = paths();
+    expect(existsSync(p.report)).toBe(false);
+    expect(existsSync(p.map)).toBe(true);
+    expect(existsSync(storeFile())).toBe(true);
+    expect(JSON.parse(readFileSync(cursorFile(), 'utf8')).mcpServers['digital-ai-testing']).toBeTruthy();
+    expect(t.all()).toMatch(/Done: 1 of 5 parts removed/);
+  });
+});

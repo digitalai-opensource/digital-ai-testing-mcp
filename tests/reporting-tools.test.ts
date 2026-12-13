@@ -13,7 +13,7 @@
 import { describe, it, beforeAll, afterAll, afterEach } from 'vitest';
 import assert from 'node:assert/strict';
 import AdmZip from 'adm-zip';
-import { registerReportingTools, mergeReportLists, webUserTwin } from '../src/tools/reporting-tools.js';
+import { registerReportingTools, mergeReportLists, webUserTwin, defaultGroupOrder, utcDayCoverage } from '../src/tools/reporting-tools.js';
 import type { TestReport } from '../src/types/digital-ai.js';
 import { clearReporterProjectNameCacheForTests } from '../src/api/reporter-projects.js';
 import { formatGroupedTestReports } from '../src/utils/response-formatter.js';
@@ -132,6 +132,9 @@ beforeAll(async () => {
       if (userProp === 'digitalai:user') {
         const keys: string[] = req.json.keys ?? [];
         return { count: 1, data: [{ test_id: 62, name: 'web', status: 'Failed', start_time: new Date(NOW).toISOString(), ...(keys.includes('user') && { user: null }), ...(keys.includes('digitalai:user') && { 'digitalai:user': 'me@x.io' }) }] };
+      }
+      if (req.json.searchValue === 'with_files') {
+        return { count: 1, data: [{ test_id: 70, name: 'with_files', status: 'Passed', start_time: new Date(NOW).toISOString(), attachment_count: 4, attachments_size: 30_400_000 }] };
       }
       if ((req.json.filter ?? []).some((f: { operator: string }) => f.operator === '>')) {
         return reply(400, { status: 'ERROR', message: 'Failed to retrieve data. Please check log for details.' });
@@ -434,13 +437,24 @@ describe('get_cross_platform_divergence', () => {
 });
 
 describe('get_grouped_test_reports sortBy and blank values', () => {
-  it('sortBy count puts the most runs first; value sorts A to Z with no value last; default keeps the platform order', async () => {
+  it('sortBy count puts the most runs first (the default); value sorts A to Z with no value last; platform keeps the platform order', async () => {
     const byCount = (await tools.callJson('get_grouped_test_reports', { groupBy: ['browserName'], sortBy: 'count' })).data as Array<Record<string, unknown>>;
     assert.deepEqual(byCount.map((x) => x.browserName), ['Safari', 'chrome', null, 'Edge']);
     const byValue = (await tools.callJson('get_grouped_test_reports', { groupBy: ['browserName'], sortBy: 'value' })).data as Array<Record<string, unknown>>;
     assert.deepEqual(byValue.map((x) => x.browserName), ['chrome', 'Edge', 'Safari', null]);
-    const asIs = (await tools.callJson('get_grouped_test_reports', { groupBy: ['browserName'] })).data as Array<Record<string, unknown>>;
+    // R-2026-12-03-P5: the platform's order is neither by count nor by value, and its first rows were read as "the most".
+    const byDefault = (await tools.callJson('get_grouped_test_reports', { groupBy: ['browserName'] })).data as Array<Record<string, unknown>>;
+    assert.deepEqual(byDefault.map((x) => x.browserName), ['Safari', 'chrome', null, 'Edge']);
+    const asIs = (await tools.callJson('get_grouped_test_reports', { groupBy: ['browserName'], sortBy: 'platform' })).data as Array<Record<string, unknown>>;
     assert.deepEqual(asIs.map((x) => x.browserName), ['chrome', null, 'Safari', 'Edge']);
+  });
+
+  it('a grouping by day or version only is sorted by value by default', () => {
+    assert.equal(defaultGroupOrder(['date']), 'value');
+    assert.equal(defaultGroupOrder(['device.version', 'browserVersion']), 'value');
+    assert.equal(defaultGroupOrder(['date', 'device.os']), 'count');
+    assert.equal(defaultGroupOrder(['project', 'date']), 'count');
+    assert.equal(defaultGroupOrder([]), 'count');
   });
 
   it('says that empty and missing values became one null row', async () => {
@@ -462,6 +476,30 @@ describe('get_daily_execution_trend partial bucket', () => {
     assert.match((await tools.call('get_daily_execution_trend', { lookbackDays: 14, maxRecords: 100, outputFormat: 'human' })).text, /\(partial\) \d{4}-\d\d-\d\d: the scan stopped at maxRecords inside it/);
     const full = await tools.callJson('get_daily_execution_trend', { lookbackDays: 2, maxRecords: 5000 });
     assert.equal(full.partialBucket, undefined);
+    // The window starts 48 h back at this time of day, so its first day holds only the runs after that moment.
+    const fullBuckets = full.buckets as Array<{ date: string; partial?: boolean }>;
+    assert.equal(full.windowStartBucket, fullBuckets[0].date);
+    assert.equal(fullBuckets[0].partial, true);
+    assert.ok(fullBuckets.slice(1).every((b) => !b.partial));
+    assert.match(String(full.windowStartNote), /is partial: the window starts at \d{4}-\d\d-\d\dT\d\d:\d\dZ, inside that day/);
+  });
+
+  it('find_latest_test_for_name says list attachment counts can lag and names the tools with the current ones', async () => {
+    const r = await tools.callJson('find_latest_test_for_name', { name: 'with_files' });
+    assert.equal(r.attachment_count, 4);
+    assert.match(String(r.attachmentNote), /can lag behind the report itself; get_test_report or list_test_attachments give the current numbers/);
+    const { text } = await tools.call('find_latest_test_for_name', { name: 'with_files', outputFormat: 'human' });
+    assert.match(text, /can lag behind the report itself/);
+    const tool = (await tools.client.listTools()).tools.find((t) => t.name === 'list_test_reports')!;
+    assert.match(String(tool.description), /attachment_count \/ attachments_size on list records .* can lag/);
+  });
+
+  it('utcDayCoverage names the first and last UTC days a range covers in part', () => {
+    const now = Date.parse('2026-12-09T17:33:00Z');
+    assert.deepEqual(utcDayCoverage(Date.parse('2026-12-02T05:00:00Z'), undefined, now).partialDays, [
+      { date: '2026-12-02', covers: 'only runs from 05:00Z' }, { date: '2026-12-09', covers: 'only runs until 17:33Z (the day is not over)' }]);
+    assert.deepEqual(utcDayCoverage(Date.parse('2026-12-02T00:00:00Z'), Date.parse('2026-12-05T00:00:00Z'), now).partialDays, []);
+    assert.equal(utcDayCoverage(Date.parse('2026-12-02T00:00:00Z'), Date.parse('2026-12-05T00:00:00Z'), now).note, '"date" groups are UTC days.');
   });
 });
 
@@ -824,6 +862,16 @@ describe('get_grouped_test_reports for a time range (the reporter cannot filter 
     assert.deepEqual(grouped().at(-1)!.filter!.map((f) => f.operator), ['>=']);
   });
 
+  it('a grouping by date says the days are UTC days and names the ones the range covers in part', async () => {
+    const r = await t.call('get_grouped_test_reports', { groupBy: ['date'], startDate: '2026-11-01T19:52:00Z', endDate: '2026-11-08T00:00:00Z', outputFormat: 'json' });
+    assert.notEqual(r.res.isError, true, r.text);
+    const out = JSON.parse(r.text);
+    assert.deepEqual(out.partialDays, [{ date: '2026-11-01', covers: 'only runs from 19:52Z' }], 'an end at UTC midnight ends the day before it in full');
+    assert.match(out.note, /"date" groups are UTC days\. Partial: 2026-11-01 \(only runs from 19:52Z\)/);
+    const other = await t.call('get_grouped_test_reports', { groupBy: ['device.os'], days: 2, outputFormat: 'json' });
+    assert.equal(JSON.parse(other.text).partialDays, undefined, 'only a grouping by date');
+  });
+
   it('a range with no run answers with zero and asks the platform for no counts; the other calls are refused with the reason', async () => {
     const before = grouped().length;
     const none = await t.call('get_grouped_test_reports', { groupBy: ['device.os'], startDate: new Date(NOW + 48 * HOUR).toISOString(), outputFormat: 'json' });
@@ -1046,11 +1094,11 @@ describe('letter case is ignored in filters and groups unless exactCase', () => 
   it('group values that differ only in case are one row, in the spelling most runs have, and the answer names them', async () => {
     const j = await t.callJson('get_grouped_test_reports', { groupBy: ['browserName'], pivotBy: ['status'] });
     assert.deepEqual((j.data as Array<Record<string, unknown>>).map((r) => [r.browserName, r._count_, r.passedCount ?? 0, r.failedCount ?? 0]),
-      [['chrome', 21, 20, 1], ['Chrome Beta', 5, 5, 0], ['firefox', 3, 0, 3], [null, 70, 60, 10]]);
+      [[null, 70, 60, 10], ['chrome', 21, 20, 1], ['Chrome Beta', 5, 5, 0], ['firefox', 3, 0, 3]]);
     assert.equal(j.count, 4);
     assert.deepEqual(j.spellingsMerged, { browserName: [['Chrome', 'chrome']] });
     const os = await t.callJson('get_grouped_test_reports', { groupBy: ['device.os'] });
-    assert.deepEqual((os.data as Array<Record<string, unknown>>).map((r) => [r['device.os'], r._count_]), [[null, 29], ['Android', 50], ['iOS', 20]], 'the platform is Android / iOS whichever spelling has more runs');
+    assert.deepEqual((os.data as Array<Record<string, unknown>>).map((r) => [r['device.os'], r._count_]), [['Android', 50], [null, 29], ['iOS', 20]], 'the platform is Android / iOS whichever spelling has more runs');
   });
 
   it('exactCase: the filter is sent as written and every stored spelling keeps its own row', async () => {
@@ -1059,7 +1107,7 @@ describe('letter case is ignored in filters and groups unless exactCase', () => 
     assert.deepEqual([sent().groupBy, sent().filter], [['test.framework'], [{ property: 'browserName', operator: '=', value: 'Chrome' }]]);
     assert.deepEqual([j.filterMatched, j.caseNote], [undefined, undefined]);
     const groups = await t.callJson('get_grouped_test_reports', { groupBy: ['device.os'], exactCase: true });
-    assert.deepEqual((groups.data as Array<Record<string, unknown>>).map((r) => [r['device.os'], r._count_]), [[null, 29], ['ANDROID', 40], ['Android', 10], ['iOS', 20]]);
+    assert.deepEqual((groups.data as Array<Record<string, unknown>>).map((r) => [r['device.os'], r._count_]), [['ANDROID', 40], [null, 29], ['iOS', 20], ['Android', 10]]);
     assert.equal(groups.spellingsMerged, undefined);
   });
 
@@ -1118,13 +1166,15 @@ describe('get_grouped_test_reports returns the largest groups when there are too
     assert.match(human.text, /700 groups: the 500 with the most runs are returned/);
   });
 
-  it('maxGroups sets the number; an answer that fits is returned whole, in the platform\'s order', async () => {
+  it('maxGroups sets the number; an answer that fits is returned whole, most runs first (sortBy platform: as listed)', async () => {
     const few = await t.callJson('get_grouped_test_reports', { groupBy: ['name'], maxGroups: 3, returnTotalCount: true });
     assert.deepEqual((few.data as Array<{ _count_: number }>).map((r) => r._count_), [700, 699, 698]);
     assert.equal(few.totalRecords, ALL);
     const whole = await t.callJson('get_grouped_test_reports', { groupBy: ['name'], maxGroups: 5000 });
     assert.equal((whole.data as unknown[]).length, 700);
-    assert.equal((whole.data as Array<{ _count_: number }>)[0]._count_, 1, 'not re-sorted');
+    assert.equal((whole.data as Array<{ _count_: number }>)[0]._count_, 700, 'most runs first');
+    const listed = await t.callJson('get_grouped_test_reports', { groupBy: ['name'], maxGroups: 5000, sortBy: 'platform' });
+    assert.equal((listed.data as Array<{ _count_: number }>)[0]._count_, 1, 'not re-sorted');
     assert.deepEqual([whole.groupsReturned, whole.groupsCut], [undefined, undefined]);
     const status = await t.callJson('get_grouped_test_reports', { groupBy: ['status'] });
     assert.deepEqual([(status.data as unknown[]).length, status.groupsCut], [2, undefined]);

@@ -28,6 +28,11 @@ describe('judgeFailure', () => {
     assert.equal(judgeFailure(base({ causeKind: 'no-device' })).verdict, 'device-or-environment');
   });
 
+  it('a phone the lab monitor flagged counts as evidence for the device', () => {
+    const v = judgeFailure(base({ deviceNow: { status: 'Available', labFlagged: true } }));
+    assert.ok(v.evidence.some((e) => /monitor has flagged this phone/.test(e)));
+  });
+
   it('app state: broke on the first command of the login phase while the same build passes elsewhere', () => {
     const v = judgeFailure(base({
       failure: notFound({ phase: 'Log in', phaseIndex: 1, phaseCount: 3, firstInPhase: true }),

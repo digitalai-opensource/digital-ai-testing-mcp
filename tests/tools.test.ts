@@ -378,8 +378,9 @@ describe('Upload-command tools emit a runnable command without any API call', ()
     assert.notEqual(res.isError, true);
     assert.match(text, /curl -X POST/);
     assert.match(text, /api\/v1\/files/);
-    assert.match(text, /-F "file=@\/home\/me\/data\.csv"/);
-    assert.match(text, /-F "uniqueName=mydata"/);
+    // The platform names the file by the uploaded file name; a uniqueName field is ignored.
+    assert.match(text, /-F "file=@\/home\/me\/data\.csv;filename=mydata"/);
+    assert.doesNotMatch(text, /-F "uniqueName=/);
     // Short (non-JWT) key → Bearer plus X-API-KEY
     assert.match(text, /X-API-KEY/);
   });
@@ -725,7 +726,8 @@ describe('get_remote_debug_command never puts the access key in its answer', () 
       const text = textOf(r);
       assert.ok(!r.isError, text);
       assert.ok(!text.includes(FAKE_PROJECT_KEY), 'the active key must never appear in the answer');
-      const { scriptContent } = JSON.parse(text) as { scriptContent: string };
+      const { scriptContent, downloadNote } = JSON.parse(text) as { scriptContent: string; downloadNote?: string };
+      assert.match(String(downloadNote), /signed in to Digital\.ai Testing: without a session it answers 401/, 'the download link needs a signed-in browser');
       assert.match(scriptContent, localPlatform === 'windows' ? /\$env:DIGITAL_AI_ACCESS_KEY/ : /\$\{DIGITAL_AI_ACCESS_KEY:-\}/);
       assert.match(scriptContent, /Set DIGITAL_AI_ACCESS_KEY first/);
       assert.match(scriptContent, /--serial-number TESTSERIAL01/);
@@ -756,6 +758,20 @@ describe('get_remote_debug_command never puts the access key in its answer', () 
       } finally { storeProfiles.value = null; }
     });
   }
+
+  it('macos: without rdbPath the script finds rdb in ~/tools/rdb, the Mac installer folder or PATH, and says so when it is nowhere', async () => {
+    actAs('cloud-admin');
+    const r = await callTool('get_remote_debug_command', { serialNumber: 'TESTSERIAL01', localPlatform: 'macos', outputFormat: 'json' });
+    const { scriptContent } = JSON.parse(textOf(r)) as { scriptContent: string };
+    assert.ok(scriptContent.includes('"$HOME/tools/rdb/SeeTestRemoteDebugging/rdb" "/Applications/SeeTestRemoteDebugging/rdb"'), scriptContent);
+    assert.match(scriptContent, /command -v rdb/);
+    assert.match(scriptContent, /rdb was not found .* rdbPath/);
+    assert.match(scriptContent, /^"\$RDB" start-remote-debug/m);
+    const pinned = await callTool('get_remote_debug_command', { serialNumber: 'TESTSERIAL01', localPlatform: 'macos', rdbPath: '/opt/rdb', outputFormat: 'json' });
+    const { scriptContent: own } = JSON.parse(textOf(pinned)) as { scriptContent: string };
+    assert.match(own, /^RDB="\/opt\/rdb\/rdb"$/m);
+    assert.doesNotMatch(own, /Applications/);
+  });
 });
 
 describe('Cloud Admin gating is independent of key format', () => {

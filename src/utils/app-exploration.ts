@@ -77,6 +77,10 @@ export interface ScreenElement {
   selected?: true;
   /** What an iOS text field holds (its value attribute): its label stays when its content changes. */
   value?: string;
+  /** Inside a tappable element: the words of a chip, a button or a field, never a screen's title when another text is. */
+  inTappable?: true;
+  /** Marked as a heading (Android heading="true", iOS traits holding Header): the screen's own name. */
+  heading?: true;
 }
 
 /** An XML attribute value as the app shows it: entities decoded, numeric references too (iOS writes line breaks as &#13;). */
@@ -183,6 +187,12 @@ export function parseScreen(xml: string, platform: ExplorePlatform, opts: { keep
     for (const s of stack) s.desc.add(short);
     const scroller = [...stack].reverse().find((s) => s.scroll);
     if (scroller) el.inScroll = true;
+    // A control, not a clickable screen-sized container (some apps make a whole page clickable): its texts are still
+    // the page's.
+    const area = (b: ScreenElement['bounds']) => (b ? Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]) : 0);
+    const screenArea = area(out[0]?.bounds ?? null);
+    if (stack.some((s) => s.el?.clickable && !(screenArea && area(s.el.bounds) >= screenArea * 0.4))) el.inTappable = true;
+    if (platform === 'android' ? attr(attrs, 'heading') === 'true' : /\bHeader\b/.test(attr(attrs, 'traits') ?? '')) el.heading = true;
     if (visible) shape.set(el, { parent: stack[stack.length - 1], scroller });
     if (visible && selectedMark(platform, type, attrs)) {
       if (el.clickable) el.selected = true;
@@ -698,7 +708,13 @@ export function classifyTap(e: ScreenElement, allowWritePaths = false): { kind: 
   const label = hasWords(e) ? (e.text ?? e.description ?? e.innerText ?? '').trim() : '';
   if (e.choice) return { kind: 'choice', reason: 'a drop-down or picker: a test picks its value; the crawl only reads the options, never picks one' };
   if (/EditText|TextField|SecureTextField|SearchField|TextView$/.test(e.type) && /Edit|Field/.test(e.type)) return { kind: 'input', reason: 'a text field: typing is never done without the user' };
-  if (e.checkable) return { kind: 'action', reason: 'a switch or check box changes a setting' };
+  // A checkable control that is not a switch or check box (an Android chip, a toggle button such as "Start" or "Order
+  // online") was reported as "a switch or check box", which read as a wrong reason.
+  if (e.checkable) {
+    return /Switch|CheckBox|Toggle/i.test(e.type)
+      ? { kind: 'action', reason: 'a switch or check box changes a setting' }
+      : { kind: 'action', reason: 'a control that turns on or off (marked checkable): tapping it can change a setting or start something' };
+  }
   if (!e.clickable || !e.enabled) return { kind: 'unknown', reason: 'not tappable' };
   // A sheet's drag handle (by label or id) moves the sheet; it opens nothing.
   if (HANDLE_LABEL.test(label) || HANDLE_ID.test(asWords(e.id ?? '').trim())) return { kind: 'unknown', reason: `"${label || (e.id ?? '').split('/').pop()}" is a sheet's drag handle: it moves the sheet and opens nothing` };
@@ -789,6 +805,26 @@ const adSpecific = (words: string): boolean => words.length >= 12 && /\S\s+\S/.t
  * before). A sponsored card is often taller than the part of it a page shows: once its "Sponsored" mark has scrolled
  * away, its tiles and rows look like ordinary rows, and only their words still tie them to the advertisement.
  */
+// A day of a calendar, in any language: a year and a day number in one label ("Tuesday, 1 December 2026",
+// "Dienstag, 1. Dezember 2026", "2026年12月1日").
+const YEAR_IN_LABEL = /(?<!\d)(19|20)\d{2}(?!\d)/;
+const isDayLabel = (t: string) => YEAR_IN_LABEL.test(t) && /(?<!\d)([1-9]|[12]\d|3[01])(?!\d)/.test(t.replace(YEAR_IN_LABEL, ' '));
+
+/**
+ * A calendar's month grid, found by its layout, not its words: at least 20 labels that each name a day (a year and a day
+ * number) laid out in rows of five or more side by side, three rows at least. A list of dated rows (statements,
+ * transactions) has one date per row and is not one. The date picker's other controls (text-entry mode, year list,
+ * previous / next month) show the same picker another way: followed, one picker was mapped as three screens on a phone
+ * set to German, where the English words for those modes did not match.
+ */
+export function calendarGrid(elements: ScreenElement[]): Set<ScreenElement> | null {
+  const days = elements.filter((e) => e.bounds && isDayLabel((e.text ?? e.description ?? e.innerText ?? '').trim()));
+  if (days.length < 20) return null;
+  const rows = new Map<number, number>();
+  for (const d of days) rows.set(d.bounds![1], (rows.get(d.bounds![1]) ?? 0) + 1);
+  return [...rows.values()].filter((n) => n >= 5).length >= 3 ? new Set(days) : null;
+}
+
 export function candidateTaps(elements: ScreenElement[], allowWritePaths = false, earlierAds: string[] = []): { taps: CandidateTap[]; unvisited: Array<{ element: ScreenElement; kind: TapClass; reason: string }>; ads: string[] } {
   const taps: CandidateTap[] = [];
   const unvisited: Array<{ element: ScreenElement; kind: TapClass; reason: string }> = [];
@@ -799,10 +835,15 @@ export function candidateTaps(elements: ScreenElement[], allowWritePaths = false
   const agreeing = goingOnIsAgreeing(elements);
   const pad = keypadKeys(elements);
   const options = allowWritePaths ? new Set<ScreenElement>() : choiceRows(elements);
+  const calendar = calendarGrid(elements);
   for (const e of elements) {
     const said = (e.text ?? e.description ?? e.innerText ?? '').trim();
     const c = pad.size && e.clickable && pad.has(said)
       ? { kind: 'action' as const, reason: keypadReason(said) }
+      : calendar && e.clickable && !e.checkable && !calendar.has(e) && !e.inNavigation && !NAV_WORDS.test(said) && classifyTap(e, allowWritePaths).kind === 'navigation'
+      ? { kind: 'action' as const, reason: `"${said || (e.id ?? '').split('/').pop() || 'this control'}" on a calendar shows the same date picker another way (month, year or text entry): not mapped as a screen` }
+      : calendar && calendar.has(e) && e.clickable
+      ? { kind: 'action' as const, reason: `"${said}" is a day of a calendar: picking it changes the date the form holds` }
       : options.has(e)
       ? { kind: 'action' as const, reason: `"${said || (e.id ?? '').split('/').pop() || 'this row'}" is a row of a list of options with one selected: tapping it selects an option and changes a setting (write paths not allowed for this session)` }
       : form && e.clickable && isCommitLabel(said)
@@ -1276,12 +1317,27 @@ export function distinctTitle(elements: ScreenElement[], title: string, taken: S
   for (let n = 2; ; n++) if (!taken.has(`${title} (${n})`)) return `${title} (${n})`;
 }
 
+/** A text that is only an e-mail address: the signed-in account shown on a screen, never the screen's name. */
+const ONLY_EMAIL = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+
+/**
+ * A screen's title, in this order: the navigation bar's title; a text marked as a heading; the first short text that is
+ * not part of a tappable element; and only when the screen has no such text, the first short text of a list row (an iOS
+ * table drawn without its navigation bar). The words of a chip, a button or a field are a control's, not the screen's:
+ * a chat screen whose top bar shows only a logo was titled after its first suggestion chip ("Check my balances"). Such
+ * a screen is untitled here; the map names it after the route that reached it. A text that is only an e-mail address
+ * is never a title (an account screen was titled with the signed-in user's address).
+ */
 export function screenTitle(elements: ScreenElement[]): string {
-  const nav = elements.find((e) => e.inNavigation === 'navbar' && e.text && /StaticText|TextView|Title/.test(e.type));
   // A row's accessory image name is no part of a title ("Controls chevron" on iOS 26).
   const clean = (s: string) => s.replace(ACCESSORY, '').trim() || s;
+  const usable = (t: string | null | undefined): t is string => !!t && !ONLY_EMAIL.test(t.trim());
+  const nav = elements.find((e) => e.inNavigation === 'navbar' && usable(e.text) && /StaticText|TextView|Title/.test(e.type));
   if (nav?.text) return clean(nav.text);
-  const text = elements.find((e) => e.text && e.text.length >= 2 && e.text.length <= 40 && !e.clickable && !/EditText|TextField/.test(e.type));
+  const heading = elements.find((e) => e.heading && usable(e.text) && e.text!.length <= 60 && !/EditText|TextField/.test(e.type));
+  if (heading?.text) return clean(heading.text);
+  const short = (e: ScreenElement) => usable(e.text) && e.text!.length >= 2 && e.text!.length <= 40 && !e.clickable && !/EditText|TextField/.test(e.type);
+  const text = elements.find((e) => short(e) && !e.inTappable) ?? elements.find((e) => short(e) && (e.inList || !!e.row));
   return text?.text ? clean(text.text) : '(untitled screen)';
 }
 
@@ -1304,6 +1360,9 @@ const WROTE_MESSAGE = /\b(undo|added to|removed from|is now following)\b|^(saved
  * run stops repeating it. Content that changes by itself (distances, times, counts) is not a change: numbers are
  * ignored and only state words count. Null when nothing points at a write.
  */
+/** What a switch's label names once its state ("On", "Off", "Enabled") is left out: equal for one switch in two states. */
+const switchName = (t: string) => t.toLowerCase().replace(new RegExp(STATE_WORDS, 'gi'), ' ').replace(/\b(on|off)\b/g, ' ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
 export function dataChange(before: ScreenElement[], after: ScreenElement[]): string | null {
   const key = (e: ScreenElement, all: ScreenElement[]) => `${e.id ?? e.type}#${all.filter((x) => (x.id ?? x.type) === (e.id ?? e.type)).indexOf(e)}`;
   const words = (e: ScreenElement) => (e.text ?? e.description ?? e.innerText ?? '').trim();
@@ -1312,6 +1371,10 @@ export function dataChange(before: ScreenElement[], after: ScreenElement[]): str
     const b = was.get(key(e, after));
     if (!b) continue;
     if (b.checkable && e.checkable && b.checked !== undefined && e.checked !== undefined && b.checked !== e.checked) {
+      // The same switch only when it says the same thing, state words aside: in a calendar the checked day cell of one
+      // month and the cell in its place after "previous month" are two days ("12 December" selected, "12 November" not),
+      // and the selection did not move.
+      if (switchName(words(b)) !== switchName(words(e))) continue;
       return `the switch "${words(e) || words(b) || e.id || e.type}" turned ${e.checked ? 'on' : 'off'}`;
     }
     const x = baseLabel(words(b)), y = baseLabel(words(e));

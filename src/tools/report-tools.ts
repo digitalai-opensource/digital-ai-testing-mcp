@@ -1,16 +1,16 @@
 import { z } from 'zod';
 import { mkdirSync, writeFileSync, existsSync, statSync, readdirSync, rmSync, readFileSync } from 'node:fs';
 import { dirname, basename, join } from 'node:path';
-import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { getDeploymentMode } from '../utils/deployment-mode.js';
-import { configuredReportFolder } from '../utils/report-folder.js';
+import { configuredReportFolder, reportTempDir } from '../utils/report-folder.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { renderReport, type ReportSpec, type Section } from '../utils/report-render.js';
 import { validateOutputPath } from '../utils/path-guard.js';
 import { REPORT_META_KEY, REPORT_VIEW_URI, VIEW_MIME_TYPE, clientDeclaresUi, noteViewRead, reportViewHtml, viewActive } from '../utils/report-view.js';
 import { buildTestSummary, buildFailureAnalysis, buildDeviceHealth, buildUsageSummary, buildUsageOverview, buildTestInventory, buildTestBreakdown, buildTestTrend, trendPeriods, trendBy, addCounts, emptyCounts, type BreakdownRow, buildTestReliability, buildReleaseReadiness, buildDeviceCoverage, buildDeviceUtilization, buildLicenseUsage, reportKey, reportKeyLabel, addDays, dayStart, isoDate, type RecipeResult, type ReservationRow } from '../utils/report-recipes.js';
 import { buildPerformanceOverview, buildPerformanceComparison } from '../utils/report-performance.js';
+import { buildLanguageCoverage, LANGUAGE_JOIN_MAX_RUNS, LANGUAGE_KEYS, languageCode, MAX_LANGUAGE_VALUES, recordedLanguage, type LanguageRuns } from '../utils/report-language.js';
 import { toSelector, selectsSomething, type PerformanceSideSpec, type PerfMetric } from '../utils/performance-comparison.js';
 import type { ComparisonDimension } from '../types/digital-ai.js';
 import { listTransactions, transactionPool } from '../api/transactions.js';
@@ -227,7 +227,7 @@ export function setLocalClientProvider(fn: (() => boolean) | null): void { local
 export const isLocalClient = (): boolean => { try { return localClient(); } catch { return false; } };
 
 export const SHARED_REPORT_SUBFOLDER = 'digital-ai-reports';
-export const reportTempDir = () => join(tmpdir(), 'digital-ai-testing-reports');
+export { reportTempDir };
 const TEMP_KEEP_MS = 24 * 3_600_000;
 
 type Placement = { kind: 'configured' | 'shared' | 'temp'; dir: string; source?: 'env' | 'data-dir' | 'setup' } | { kind: 'none' };
@@ -509,7 +509,7 @@ const DESCRIPTION =
 
 // ── Recipes ───────────────────────────────────────────────────────────────────────────────────────────────────────
 
-const RECIPES = ['test-summary', 'failure-analysis', 'device-health', 'usage-summary', 'test-inventory', 'test-breakdown', 'test-trend', 'test-reliability', 'device-coverage', 'device-utilization', 'performance-overview', 'performance-comparison', 'release-readiness', 'license-usage'] as const;
+const RECIPES = ['test-summary', 'failure-analysis', 'device-health', 'usage-summary', 'test-inventory', 'test-breakdown', 'test-trend', 'test-reliability', 'device-coverage', 'device-utilization', 'performance-overview', 'performance-comparison', 'release-readiness', 'license-usage', 'language-coverage'] as const;
 type Recipe = (typeof RECIPES)[number];
 
 /** Rendered recipe specs kept for an hour, so the agent can swap in its own interpretation without refetching. */
@@ -544,7 +544,7 @@ const isoDay = (t: number) => isoDate(t);
 const minTestId = (runs: Array<{ test_id: number }>) => runs.length ? runs.reduce((m, r) => (r.test_id && r.test_id < m ? r.test_id : m), Number.MAX_SAFE_INTEGER) : null;
 
 interface RecipeOpts { days?: number; recentDays?: number; projectName?: string; passRateGoal?: number; compare?: boolean; maxRecords?: number; groupBy?: string[]; allDates?: boolean; where?: Record<string, string>; exactCase?: boolean; keysAsWritten?: boolean;
-  sides?: PerformanceSideSpec[]; comparisonAxis?: ComparisonDimension[]; metrics?: PerfMetric[] }
+  sides?: PerformanceSideSpec[]; comparisonAxis?: ComparisonDimension[]; metrics?: PerfMetric[]; baselineLanguage?: string }
 
 /** performance-comparison: two sides, each narrower than "every transaction", or why not. */
 function comparisonSidesError(sides?: PerformanceSideSpec[]): string | null {
@@ -556,7 +556,8 @@ function comparisonSidesError(sides?: PerformanceSideSpec[]): string | null {
 }
 interface RunCtx { signal?: AbortSignal; progress?: (text: string) => void; timeoutMs?: number; prefetched?: ReservationRow[] }
 
-const defaultDays = (r: Recipe) => (r === 'usage-summary' || r === 'test-trend' || r === 'performance-overview' ? 90 : r === 'test-breakdown' || r === 'device-coverage' || r === 'device-utilization' ? 30 : 7);
+const defaultDays = (r: Recipe) => (r === 'usage-summary' || r === 'test-trend' || r === 'performance-overview' ? 90
+  : r === 'test-breakdown' || r === 'device-coverage' || r === 'device-utilization' || r === 'language-coverage' ? 30 : 7);
 /** test-reliability reads counts per test NAME for two periods: a month of a busy project can hold tens of thousands of names. */
 const RELIABILITY_MAX_DAYS = 31;
 /**
@@ -568,7 +569,7 @@ const BREAKDOWN_KEYS_HELP = 'groupBy takes one or two of: platform, device, mode
   'user, test, classification, pool, or any report key as written (for example a custom digitalai:<key> column).';
 
 /** Recipes that count from the reporter's grouped endpoint, where an equality filter on any report column can be added. */
-const WHERE_RECIPES: Recipe[] = ['test-breakdown', 'test-trend', 'test-reliability', 'release-readiness'];
+const WHERE_RECIPES: Recipe[] = ['test-breakdown', 'test-trend', 'test-reliability', 'release-readiness', 'language-coverage'];
 /** A written key as the platform's key: the plain words are read as the built-in keys unless the caller asks for keys as written. */
 const keyOf = (k: string, asWritten?: boolean) => (asWritten ? k.trim() : reportKey(k));
 const whereFilter = (where?: Record<string, string>, asWritten?: boolean) => (where && Object.keys(where).length ? Object.fromEntries(Object.entries(where).map(([k, v]) => [keyOf(k, asWritten), v])) : undefined);
@@ -723,6 +724,58 @@ async function runRecipeUnscoped(recipe: Recipe, o: RecipeOpts, ctx: RunCtx = {}
         groupedCounts('device.serialNumber', minId, o.projectName), breakdownCounts(['device.os', 'device.version'], minId, o.projectName)]);
       return buildDeviceCoverage({ devices, byDevice, byVersion, from: start, to: now, days, projectName: o.projectName ?? own });
     }
+    case 'language-coverage': {
+      const start = o.allDates ? null : dayStart(addDays(now, -(days - 1)));
+      ctx.progress?.('reading the device list and the performance transactions, finding the first run of the range');
+      const [minId, own, devices, transactions] = await Promise.all([
+        start == null ? Promise.resolve(null) : firstTestIdSince(start, o.projectName),
+        o.projectName ? Promise.resolve(undefined) : ownProjectName(),
+        deviceRows().catch(() => []),
+        listTransactions().catch(() => []),
+      ]);
+      if (ctx.signal?.aborted) throw new Error('cancelled');
+      const project = o.projectName ?? own;
+      const empty = start != null && minId == null;
+      ctx.progress?.('counting by language');
+      const [byLanguage, bySerial] = empty ? [[], []] : await Promise.all([
+        breakdownCounts([...LANGUAGE_KEYS, 'device.os', 'accessibility_report'], minId, o.projectName, undefined, where, o.exactCase),
+        breakdownCounts([...LANGUAGE_KEYS, 'device.serialNumber'], minId, o.projectName, undefined, where, o.exactCase),
+      ]);
+      // Every stored spelling of a language (fr, fr_FR, fr-fr) is read test by test, the most used first.
+      const totals = new Map<string, { key: string; value: string; runs: number }>();
+      for (const r of byLanguage) {
+        const rec = recordedLanguage(r.values);
+        if (!rec) continue;
+        const { key, value } = rec;
+        const k = `${key}\u0000${value}`;
+        totals.set(k, { key, value, runs: (totals.get(k)?.runs ?? 0) + r.counts.total });
+      }
+      const values = [...totals.values()].sort((a, b) => b.runs - a.runs);
+      const inRange = transactions.filter((t) => (!project || (t.projectName ?? '').toLowerCase() === project.toLowerCase())
+        && (start == null || Date.parse(t.startTime) >= start));
+      // Run ids only when there is a transaction to join: a grouping by run id has one row per run, so not over a limit.
+      const recordedRuns = values.reduce((s, v) => s + v.runs, 0);
+      const tooManyRuns = recordedRuns > LANGUAGE_JOIN_MAX_RUNS;
+      const withIds = !tooManyRuns && inRange.some((t) => t.testId != null);
+      ctx.progress?.(`counting the tests of ${values.length} stored language value${values.length === 1 ? '' : 's'}`);
+      const base = ['name', 'accessibility_report', ...(withIds ? ['test_id'] : [])];
+      const runs: LanguageRuns[] = await inWaves(values.slice(0, MAX_LANGUAGE_VALUES), 4, async (v) => {
+        // A run that recorded a language in a key read before this one belongs to that one (recordedLanguage), so
+        // those keys are grouped too and their runs left out: a run with appLanguage and language is counted once.
+        const higher = LANGUAGE_KEYS.slice(0, LANGUAGE_KEYS.indexOf(v.key as (typeof LANGUAGE_KEYS)[number]));
+        // The value came back folded (spellings that differ in case are one row), so it is matched the same way even
+        // under exactCase; exactCase still applies to the caller's own `where`.
+        const rows = await breakdownCounts([...base, ...higher], minId, o.projectName, undefined, { ...(where ?? {}), [v.key]: v.value },
+          o.exactCase, [v.key]);
+        return { key: v.key, value: v.value, rows: rows
+          .filter((r) => !higher.some((_, n) => { const h = r.values[base.length + n]; return !!h && !!languageCode(h); }))
+          .map((r) => ({ ...r, values: r.values.slice(0, base.length) })) };
+      }, ctx.signal);
+      return buildLanguageCoverage({ byLanguage, bySerial, runs, valuesNotRead: Math.max(0, values.length - MAX_LANGUAGE_VALUES), devices,
+        ...(tooManyRuns && inRange.some((t) => t.testId != null) ? { perfNotJoined: { recordedRuns, limit: LANGUAGE_JOIN_MAX_RUNS } } : {}),
+        transactions: inRange.map((t) => ({ name: t.name, testId: t.testId ?? null })), baseline: o.baselineLanguage,
+        from: start, to: now, days: o.allDates ? null : days, projectName: project });
+    }
     case 'license-usage': {
       if (days > LICENSE_MAX_DAYS) throw new Error(`license-usage reads every session of the range and takes up to ${LICENSE_MAX_DAYS} days. For a longer range use usage-summary (hours), or run it month by month.`);
       if (o.projectName) throw new Error('license-usage covers every project: licenses are shared by the whole instance. Leave projectName out; the report has a table by project.');
@@ -828,6 +881,8 @@ async function estimateRecipe(recipe: Recipe, o: RecipeOpts): Promise<WorkEstima
   if (recipe === 'release-readiness') return { ms: 14_000 + Math.min(days, RELIABILITY_MAX_DAYS) * 300, basis: 'the platform\'s own counts per test, platform and classification' };
   if (recipe === 'license-usage') return { ms: 7_000 + Math.min(days, LICENSE_MAX_DAYS) * 600, basis: 'a session-by-session usage report' };
   if (recipe === 'device-coverage') return { ms: 15_000, basis: 'the platform\'s own counts per device and the device list' };
+  // Two grouped counts, then one per stored language value (4 at a time); all dates groups the whole project.
+  if (recipe === 'language-coverage') return { ms: o.allDates ? 35_000 : 15_000, basis: 'the platform\'s own counts per language, test and device' };
   // Devices Usage, every project: grows slowly with the range.
   if (recipe === 'device-utilization') return { ms: 14_000 + days * 30, basis: 'the aggregated device usage report' };
   if (recipe === 'usage-summary') {
@@ -900,12 +955,13 @@ const CREATE_DESCRIPTION =
   '• test-inventory (all dates): EVERY test report by project, user and status, storage per project. Use for "how many reports", "all-time" questions.\n' +
   '• device-health (7): pool status, offline and degraded devices, devices failing far more than the pool, offline devices by region and agent.\n' +
   '• device-coverage (30): devices, models and OS versions the tests ran on against the pool; OS versions with no run.\n' +
+  '• language-coverage (30): each recorded language against English: tests, accessibility, performance; OS or app layer.\n' +
   '• device-utilization (30; Cloud Admin): reserved hours per device against the pool\'s hours, never-reserved devices, demand by model.\n' +
   '• license-usage (7, up to 31; Cloud Admin): peak concurrent sessions per license type against the licensed number, session types, busiest hours.\n' +
   '• usage-summary (90; Cloud Admin): reserved hours, users and devices of projectName (weekly), or without it an overview of EVERY project.\n' +
   '• performance-overview (90, or allDates): performance transactions: median Speed Index, duration, CPU, memory per transaction, by network profile and app version.\n' +
   '• performance-comparison: NOT through create_report (it cannot take the sides): call create_performance_comparison_report with sides [{label, transactionName, deviceName | appVersion | deviceOs …}, {…}], baseline first.\n' +
-  'The counts recipes (trend, breakdown, reliability, readiness) take where: only runs whose report column equals a value, e.g. {"digitalai:build": "412"}; letter case is ignored unless exactCase.\n' +
+  'The counts recipes (trend, breakdown, reliability, readiness, language) take where: only runs whose report column equals a value, e.g. {"digitalai:build": "412"}; letter case is ignored unless exactCase.\n' +
   'Every call first MEASURES how long the report will take. If that is longer than a tool call can wait, nothing runs: the answer ' +
   'gives the estimate, a smaller window that fits, and the option to run the full report in the background; ask the user which. ' +
   'background: true starts a job and answers at once with its jobId; the job runs on the server under its own deadline and the ' +
@@ -936,18 +992,20 @@ function readSides(sides: unknown): { sides?: PerformanceSideSpec[]; error?: str
 
 const createShape = {
     recipe: z.enum(RECIPES).optional().describe('Which report to build. Omit with runId or jobId.'),
-    days: z.number().int().min(1).max(365).optional().describe('Length of the window in days (default 7; usage-summary, test-trend and performance-overview 90; test-breakdown, device-coverage and device-utilization 30; test-reliability, release-readiness and license-usage at most 31).'),
+    days: z.number().int().min(1).max(365).optional().describe('Length of the window in days (each recipe\'s default is in the list above; test-reliability, release-readiness and license-usage at most 31).'),
     recentDays: z.number().int().min(1).max(180).optional().describe('usage-summary: the recent window compared with the whole range (default 30).'),
     projectName: z.string().optional().describe("Scope to this project (reporter project name; for usage-summary the cloud project name). Default: the access key's own scope."),
     passRateGoal: z.number().min(0).max(100).optional().describe('test-summary, test-trend, test-breakdown, release-readiness: a pass-rate goal (percent), drawn as a line or counted against (release-readiness: default 95).'),
     groupBy: z.array(z.string().min(1)).min(1).max(2).optional().describe(`test-breakdown: what to break the results down by. ${BREAKDOWN_KEYS_HELP} Two keys add a failure-rate grid of one against the other.`),
-    where: z.record(z.string(), z.string()).optional().describe('test-breakdown, test-trend, test-reliability, release-readiness: count only runs whose report column equals a value, ' +
+    where: z.record(z.string(), z.string()).optional().describe('test-breakdown, test-trend, test-reliability, release-readiness, language-coverage: count only runs whose report column equals a value, ' +
       'for example {"platform": "iOS"}, {"framework": "Appium Server"} or a custom column such as {"digitalai:build": "412"}. Keys as for groupBy; the value is the whole ' +
       'stored value, in any letter case ("ios" counts IOS and iOS). Reports show tidied values (test names without run ids, ' +
       'classification labels), so take the value from a report record or get_distinct_test_key_values, not from a report.'),
     keysAsWritten: z.boolean().optional().describe('With groupBy or where: send every key exactly as written, for a custom column whose name is one of the plain words (a column named "category" or "platform"). Default false.'),
     exactCase: z.boolean().optional().describe('With where: count only the exact spelling written ("Chrome" without "chrome"). Default false: letter case is ignored. Groups in a report are always shown with spellings merged; for counts per stored spelling use get_grouped_test_reports with exactCase.'),
-    allDates: z.boolean().optional().describe('test-breakdown, performance-overview: everything on record, whatever its date, instead of the last days.'),
+    allDates: z.boolean().optional().describe('test-breakdown, performance-overview, language-coverage: everything on record, whatever its date, instead of the last days.'),
+    // Published on create_language_coverage_report only (create_report is in every tool list).
+    baselineLanguage: z.string().min(2).max(20).optional().describe('language-coverage: the language the others are measured against, as a code ("en", "de", "fr-FR"). Default en.'),
     // Published loose here and checked in the handler (like render_report's spec): the full side schema twice over was a
     // sixth of create_report. create_performance_comparison_report publishes it in full.
     sides: z.array(z.record(z.string(), z.unknown())).optional().describe(`performance-comparison: two sides, baseline first: {label, transactionIds} or ` +
@@ -973,7 +1031,7 @@ const createShape = {
   };
 type CreateArgs = { [K in keyof typeof createShape]?: z.infer<(typeof createShape)[K]> };
 
-async function createHandler({ recipe, days, recentDays, projectName, passRateGoal, compare, maxRecords, groupBy, allDates, where, exactCase, keysAsWritten, sides, comparisonAxis, metrics, background, jobId, cancel, runId, whatItMeans, title, outputPath, fileName, attach }: CreateArgs,
+async function createHandler({ recipe, days, recentDays, projectName, passRateGoal, compare, maxRecords, groupBy, allDates, where, exactCase, keysAsWritten, sides, comparisonAxis, metrics, baselineLanguage, background, jobId, cancel, runId, whatItMeans, title, outputPath, fileName, attach }: CreateArgs,
   /** The tool that was called, for the error text: a per-recipe tool's refusal said "create_report failed". */ tool = 'create_report') {
     const text = (t: string, isError = false) => ({ ...(isError ? { isError: true } : {}), content: [{ type: 'text' as const, text: t }] });
     try {
@@ -1029,8 +1087,9 @@ async function createHandler({ recipe, days, recentDays, projectName, passRateGo
       } else if (sides || comparisonAxis || metrics) {
         return text(`sides, comparisonAxis and metrics are for performance-comparison; ${recipe} does not take them.`, true);
       }
+      if (baselineLanguage && recipe !== 'language-coverage') return text(`baselineLanguage is for language-coverage; ${recipe} does not take it.`, true);
       const opts: RecipeOpts = { days, recentDays, projectName, passRateGoal, compare, maxRecords, groupBy, allDates, where, exactCase, keysAsWritten,
-        sides: read.sides, comparisonAxis, metrics: metrics as PerfMetric[] | undefined };
+        sides: read.sides, comparisonAxis, metrics: metrics as PerfMetric[] | undefined, baselineLanguage };
       const d = days ?? defaultDays(recipe);
       const est = await estimateRecipe(recipe, opts);
       const limit = syncLimitMs();
@@ -1148,6 +1207,11 @@ const RECIPE_TOOLS: Array<{ name: string; recipe: Recipe; description: string; k
     description: 'Device coverage report (which devices, models and OS versions the tests ran on; untested devices; coverage gaps before a release) ' +
       'as a finished Digital.ai-branded HTML report in one call: devices with and without a run against the pool, runs and pass rate by OS ' +
       'version and model, OS versions in the pool with no run. days default 30.' },
+  { name: 'create_language_coverage_report', recipe: 'language-coverage', keys: ['days', 'allDates', 'projectName', 'baselineLanguage', 'where', 'exactCase', 'keysAsWritten', 'title', 'outputPath'],
+    description: 'Language coverage report (localization testing, testing parity across languages, which languages are tested, translation or ' +
+      'locale coverage) as a finished Digital.ai-branded HTML report in one call: each language the runs recorded against a baseline (default ' +
+      'English) for function tests, accessibility scans and performance transactions, at parity from 80%; the OS or app layer; runs with no ' +
+      'recorded language by their device\'s default, shown apart. days default 30, or allDates; where scopes it to one app or build.' },
   { name: 'create_device_utilization_report', recipe: 'device-utilization', keys: ['days', 'projectName', 'title', 'outputPath'],
     description: 'Device utilization report (how much of the device lab is used, idle or never reserved devices, demand by model, which devices to ' +
       'add or retire) as a finished Digital.ai-branded HTML report in one call: reserved hours per device against the hours the pool had, ' +
@@ -1182,8 +1246,8 @@ export function registerReportTools(server: McpServer): void {
   // The comparison's sides, axis and metrics are published on create_performance_comparison_report only: create_report is
   // in every tool list, and the three took it from about 8,700 characters to 10,500. That tool runs on its first call
   // under any MCP_TOOLSETS; create_report with recipe performance-comparison answers with its name.
-  const { sides: _sides, comparisonAxis: _axis, metrics: _metrics, ...createPublished } = shape;
-  void _sides; void _axis; void _metrics;
+  const { sides: _sides, comparisonAxis: _axis, metrics: _metrics, baselineLanguage: _baseline, ...createPublished } = shape;
+  void _sides; void _axis; void _metrics; void _baseline;
   server.tool('create_report', CREATE_DESCRIPTION, createPublished, (args) => createHandler(args));
   // Literal names, so a grep (and the REGISTERED_TOOLS sync test) finds every registration.
   // The per-recipe tools carry short parameter texts; the full ones are on create_report. Fourteen copies of the long
@@ -1198,6 +1262,7 @@ export function registerReportTools(server: McpServer): void {
     exactCase: 'With where: count only the exact spelling written. Default: letter case is ignored.',
     keysAsWritten: 'Send keys exactly as written, for a custom column named like a plain word ("category", "platform").',
     allDates: 'Everything on record instead of the last days.',
+    baselineLanguage: 'The language the others are measured against, as a code ("en", "de"). Default en.',
     compare: 'Compare with the previous period (default true).',
     maxRecords: 'Upper bound on runs read (default 10,000).',
     background: 'Run as a background job, after the user agreed; check it with create_report jobId.',
@@ -1225,6 +1290,7 @@ export function registerReportTools(server: McpServer): void {
   server.tool('create_test_reliability_report', ...recipeTool('create_test_reliability_report'));
   server.tool('create_release_readiness_report', ...recipeTool('create_release_readiness_report'));
   server.tool('create_device_coverage_report', ...recipeTool('create_device_coverage_report'));
+  server.tool('create_language_coverage_report', ...recipeTool('create_language_coverage_report'));
   server.tool('create_device_utilization_report', ...recipeTool('create_device_utilization_report'));
   server.tool('create_license_usage_report', ...recipeTool('create_license_usage_report'));
   server.tool('create_performance_overview_report', ...recipeTool('create_performance_overview_report'));

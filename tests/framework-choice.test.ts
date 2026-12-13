@@ -207,9 +207,17 @@ describe('decideFramework: the user decides, once per project', () => {
     assert.match(later.ok ? later.note : '', /the user chose it for cloud project cloud\.example\/Team A/);
     const other = await decide({ requested: 'python' });
     assert.equal(other.ok, false, 'another language needs the user again');
-    // Confirmed: it replaces the earlier choice, and says so.
-    const replaced = await decide({ requested: 'python', confirmedByUser: true });
+    // Confirmed over a saved choice: used for this call only (an agent comparing languages replaced it with each).
+    const once = await decide({ requested: 'python', confirmedByUser: true });
+    assert.equal(once.ok && once.language, 'python');
+    assert.match(once.ok ? once.note : '', /used for this call only\. .* keeps its saved choice, .*TestNG.*replaceChoice: true/);
+    if (once.ok) once.commit();
+    assert.equal(JSON.parse(readFileSync(choiceStorePath(), 'utf-8')).projects['cloud:cloud.example/Team A'].mobile.language, 'java-testng');
+    // replaceChoice: it replaces the earlier choice, and says so.
+    const replaced = await decide({ requested: 'python', confirmedByUser: true, replaceChoice: true });
     assert.match(replaced.ok ? replaced.note : '', /It replaces the earlier choice, .*TestNG.* \(\d{4}-\d{2}-\d{2}\): tell the user\./);
+    if (replaced.ok) replaced.commit();
+    assert.equal(JSON.parse(readFileSync(choiceStorePath(), 'utf-8')).projects['cloud:cloud.example/Team A'].mobile.language, 'python');
     const web = await decideFramework({ kind: 'web', options: WEB_LANGUAGES, tool: 'get_web_test_boilerplate' });
     assert.equal(web.ok, false, 'web tests are chosen separately');
   });

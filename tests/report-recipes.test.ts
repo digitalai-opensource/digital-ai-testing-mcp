@@ -379,17 +379,19 @@ describe('device-health', () => {
       ...Array.from({ length: 6 }, (_, k) => at(`A${k}`, 'Available', 'US1', 'host-1')),
       ...Array.from({ length: 3 }, (_, k) => at(`B${k}`, 'Offline', 'UK1', 'host-2')),
       at('C0', 'Available', 'UK1', 'host-3'), at('C1', 'Offline', 'UK1', 'host-3'), at('C2', 'In Use', 'UK1', 'host-3'),
+      at('D0', 'Offline', 'US1', 'host-4'),
     ];
     const r = buildDeviceHealth({ devices: lab, deviceCounts: null, failures: [], days: 3, now: T0 + 3 * DAY });
     const region = section(r.spec, /Lab Health by Region/);
     const bar = region.blocks[0] as Extract<Section['blocks'][number], { type: 'bar' }>;
     assert.deepEqual(bar.categories, ['US1', 'UK1']);
-    assert.deepEqual(bar.series.map((s) => s.values), [[6, 1], [0, 1], [0, 4]]);
-    assert.match(String(region.whatItMeans), /UK1 has the largest share of devices offline or in error: 4 of 6 \(67%\)\. That is 100% of all offline devices in one region/);
+    assert.deepEqual(bar.series.map((s) => s.values), [[6, 1], [0, 1], [1, 4]]);
+    assert.match(String(region.whatItMeans), /UK1 has the largest share of devices offline or in error: 4 of 6 \(67%\)\. That is 80% of all offline devices in one region/);
     const agents = section(r.spec, /Agents with Offline Devices/);
     const table = agents.blocks[0] as Extract<Section['blocks'][number], { type: 'table' }>;
-    assert.deepEqual(table.rows.map((x) => [x.agent, x.region, x.devices, x.down, x.share]), [['host-2', 'UK1', 3, 3, 100], ['host-3', 'UK1', 3, 1, 33]]);
-    assert.match(String(agents.whatItMeans), /2 agents of 3 have at least one device offline or in error\. On 1 agent every device is down \(host-2\): check the host machine before the devices\./);
+    assert.deepEqual(table.rows.map((x) => [x.agent, x.region, x.devices, x.down, x.share]), [['host-2', 'UK1', 3, 3, 100], ['host-3', 'UK1', 3, 1, 33], ['host-4', 'US1', 1, 1, 100]]);
+    // The sentence accounts for every row: host-4 holds one device, down, and is named apart from the "every device" agents.
+    assert.match(String(agents.whatItMeans), /3 agents of 4 have at least one device offline or in error\. On 1 agent with two or more devices, every device is down \(host-2\): check the host machine before the devices\. 1 agent in the table holds a single device, which is down\./);
     assert.ok(r.highlights.some((h) => /1 agent has every device offline: host-2\./.test(h)), r.highlights.join(' | '));
     assert.match(renderReport(r.spec), /Lab Health by Region/);
   });
@@ -493,7 +495,7 @@ describe('create_report tool (offline paths)', () => {
     const tools = await connectTools(registerReportTools);
     let r = await tools.call('create_report', {});
     assert.equal(r.res.isError, true);
-    assert.match(r.text, /Give a recipe \(test-summary, failure-analysis, device-health, usage-summary, test-inventory, test-breakdown, test-trend, test-reliability, device-coverage, device-utilization, performance-overview, performance-comparison, release-readiness, license-usage\)/);
+    assert.match(r.text, /Give a recipe \(test-summary, failure-analysis, device-health, usage-summary, test-inventory, test-breakdown, test-trend, test-reliability, device-coverage, device-utilization, performance-overview, performance-comparison, release-readiness, license-usage, language-coverage\)/);
     r = await tools.call('create_report', { runId: 'test-summary-zzz', whatItMeans: { a: 'b' } });
     assert.match(r.text, /No report "test-summary-zzz" in this server run/);
     await tools.close();
@@ -725,6 +727,8 @@ describe('test breakdown and trend (counts from the platform, never cut short)',
   it('values that differ only in letter case are one group, in the spelling most runs have', () => {
     const folded = foldBreakdownRows([{ values: ['Chrome', '120'], counts: c(8, 1) }, { values: ['chrome', '120'], counts: c(12) }, { values: ['CHROME', '119'], counts: c(2) }, { values: [null, null], counts: c(4) }]);
     assert.deepEqual(folded.map((r) => [r.values, r.counts.total, r.counts.failed]), [[['chrome', '120'], 21, 1], [['chrome', '119'], 2, 0], [[null, null], 4, 0]]);
+    // An empty value and no value are one row: two "no browser" rows read as two different things.
+    assert.deepEqual(foldBreakdownRows([{ values: [''], counts: c(5) }, { values: [null], counts: c(3) }, { values: ['  '], counts: c(1) }]).map((r) => [r.values, r.counts.total]), [[[null], 9]]);
     // In a report: "Login" and "login" are one test once their run ids are taken off.
     const r = buildTestBreakdown({ rows: [{ values: ['Login 0000811-ABCDE1 1001'], counts: c(30, 10) }, { values: ['login 0000811-ABCDE2 1002'], counts: c(20) }, { values: ['Pay'], counts: c(25, 5) }],
       keys: ['name'], from: T0 - 6 * DAY, to: T0, days: 7 });
@@ -1388,7 +1392,7 @@ describe('release readiness (a period or one build against stated checks)', () =
       assert.doesNotMatch(mineHtml, /get_grouped_test_reports/, 'a tool name is for the AI, not for the report');
       const refused = await tools.call('create_report', { recipe: 'device-health', where: { platform: 'iOS' } });
       assert.equal(refused.res.isError, true);
-      assert.match(refused.text, /where is for test-breakdown, test-trend, test-reliability, release-readiness; device-health does not take it\./);
+      assert.match(refused.text, /where is for test-breakdown, test-trend, test-reliability, release-readiness, language-coverage; device-health does not take it\./);
       const long = await tools.call('create_report', { recipe: 'release-readiness', days: 90 });
       assert.match(long.text, /up to 31 days .* Scope it to a build with where/);
     } finally {

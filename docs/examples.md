@@ -365,6 +365,7 @@ Each report and what it contains is listed in [Ready-made reports](reports.md#re
 - "Break down this month's results by framework and browser" → [example](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/test-breakdown.html)
 - "Which tests are unreliable? Which ones started failing this week?" → [example](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/test-reliability.html)
 - "Are we ready to release build 412? Use a 95% goal." → [example](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/release-readiness.html)
+- "Are we testing every language as well as English?" → [example](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/language-coverage.html)
 - "Why are tests failing this week? Make a failure analysis report." → [example](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/failure-analysis.html)
 - "How many test reports do we have, by project and user?" → [example](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/test-inventory.html)
 - "Show me a device health report" → [example](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/device-health.html)

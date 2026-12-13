@@ -1,6 +1,6 @@
 {
   "name": "digital-ai-testing-mcp",
-  "version": "3.0.2",
+  "version": "3.0.3",
   "description": "MCP server for Digital.ai Testing — device farm, app lifecycle, test runs, reporting and analytics, performance, live mobile and browser inspection, and test authoring",
   "keywords": [
     "mcp",
@@ -52,6 +52,10 @@
     "test:device-tools": "vitest run tests/device-tools.test.ts",
     "test:log-view": "vitest run tests/log-view.test.ts",
     "test:device-health": "vitest run tests/device-health.test.ts",
+    "test:coverage-tools": "vitest run tests/coverage-tools.test.ts",
+    "test:element-diff": "vitest run tests/element-diff.test.ts",
+    "test:demo-builds": "vitest run tests/demo-builds.test.ts",
+    "test:report-language": "vitest run tests/report-language.test.ts",
     "test:audio": "vitest run tests/audio.test.ts",
     "test:repository-tools": "vitest run tests/repository-tools.test.ts",
     "test:device-groups": "vitest run tests/api/device-groups.test.ts",
@@ -79,6 +83,8 @@
     "test:remediation": "vitest run tests/remediation.test.ts",
     "test:report-render": "vitest run tests/report-render.test.ts",
     "test:report-recipes": "vitest run tests/report-recipes.test.ts",
+    "test:report-prune": "vitest run tests/report-prune.test.ts",
+    "test:misdirected-args": "vitest run tests/misdirected-args.test.ts",
     "test:report-jobs": "vitest run tests/report-jobs.test.ts",
     "test:failure-cause": "vitest run tests/failure-cause.test.ts",
     "test:report-case": "vitest run tests/report-case.test.ts",

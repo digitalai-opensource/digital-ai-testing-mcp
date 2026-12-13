@@ -29,7 +29,7 @@ const READ_ONLY: Record<string, ReadonlySet<string> | null> = {
   uptime: null,
   settings: new Set(['get', 'list']),
   pm: new Set(['list', 'path', 'dump']),
-  cmd: new Set(['package']), // checked further below: only "cmd package list|path|resolve-activity"
+  cmd: new Set(['package', 'locale']), // checked further below: only "cmd package list|path|resolve-activity" and "cmd locale get-app-locales"
   wm: new Set(['size', 'density']), // with no value — "wm size 1080x1920" changes it
   ip: new Set(['addr', 'address', 'route', 'link']),
 };
@@ -69,7 +69,8 @@ export function classifyShellCommand(command: string, args: string[] = []): Shel
   if (allowedFirst && !(first && allowedFirst.has(first))) {
     return change(`"${[tool, first].filter(Boolean).join(' ')}" is not a read-only form of ${tool} (read-only: ${[...allowedFirst].join(', ')})`);
   }
-  if (tool === 'cmd' && !['list', 'path', 'resolve-activity'].includes(words[2] ?? '')) return change('only "cmd package list|path|resolve-activity" is treated as read-only');
+  const cmdReadOnly = first === 'locale' ? ['get-app-locales'] : ['list', 'path', 'resolve-activity'];
+  if (tool === 'cmd' && !cmdReadOnly.includes(words[2] ?? '')) return change('only "cmd package list|path|resolve-activity" and "cmd locale get-app-locales" are treated as read-only');
   if (tool === 'wm' && words.length > 2) return change(`"wm ${first}" with a value changes the display`);
   // Flags count too: "dumpsys batterystats --reset", "dumpsys procstats --clear", "--enable full-wake-history".
   const mutating = words.slice(1).find((w) => MUTATING_WORDS.has(w.toLowerCase().replace(/^-+/, '')));

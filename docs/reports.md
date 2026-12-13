@@ -38,6 +38,7 @@ Asking for a report instead of having the AI assemble one also costs far fewer t
 | [Test breakdown](#test-breakdown) | *"test results by platform"* | 30 days, or all dates | Any | [Open](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/test-breakdown.html) |
 | [Test reliability](#test-reliability) | *"which tests are unreliable?"* | 7 days, up to 31 | Any | [Open](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/test-reliability.html) |
 | [Release readiness](#release-readiness) | *"are we ready to release?"* | 7 days, up to 31 | Any | [Open](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/release-readiness.html) |
+| [Language coverage](#language-coverage) | *"are we testing every language as well as English?"* | 30 days, or all dates | Any | [Open](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/language-coverage.html) |
 | [Failure analysis](#failure-analysis) | *"why are tests failing?"* | 7 days | Any | [Open](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/failure-analysis.html) |
 | [Test report inventory](#test-report-inventory) | *"how many test reports do we have?"* | All dates | Any; Cloud Admin covers every project | [Open](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/test-inventory.html) |
 | [Device health](#device-health) | *"a device health report"* | 7 days of results | Any | [Open](https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/device-health.html) |
@@ -146,6 +147,23 @@ Then the tests that stand in the way, results by platform and failures by classi
 The verdict is the outcome of those checks. Whether to release remains a decision for the people who know what the failing tests cover, and the report says so.
 
 Options: days (up to 31), project, pass-rate goal, [scope](#scope-to-one-build-platform-or-column) to one build.
+
+#### Language coverage
+
+<a href="https://digitalai-opensource.github.io/digital-ai-testing-mcp/examples/reports/language-coverage.html"><img src="examples/reports/language-coverage.png" alt="Language coverage example" width="420"></a>
+
+*"Are we testing every language as well as English?"* · *"Create a language coverage report for build 412"*
+
+Whether each language gets the same testing as the baseline language (English unless you name another):
+
+- **Parity** per language: the share of the baseline's tests that also ran in that language, for function tests, accessibility scans and performance transactions. A language is **At parity** when each kind of testing the baseline has reaches 80%, a **Gap** when one never ran at all, otherwise **Partial**
+- Runs, pass rate and tests per language, with every spelling the runs used (fr, fr_FR and fr-fr are one language), and a language passing more than 10 points under the baseline
+- The layer the language was set at: on Android the session's language changes the whole device, on iOS only the app under test, in a desktop browser the page
+- Runs that recorded no language, by the language their device is set to, shown apart
+
+A run records its language when the test sets it for the session: `appium:language` / `appium:locale` on a mobile session, `digitalai:language` on a desktop browser session, `digitalai:appLanguage` when a test runs the app alone in a language (the `appLanguage` column, counted at the app layer on either platform; on Android 13 or later the device keeps its own language). Tests generated with a device or app language set it. Runs without one are not counted toward parity: a device's default is its setting today, not proof of the language a run used, and an Android test that changes the language leaves the device changed for the next session.
+
+Options: days, or all dates; project; baseline language; [scope](#scope-to-one-build-platform-or-column) to one app or build.
 
 #### Failure analysis
 
@@ -381,7 +399,7 @@ A quick question still gets a quick answer. *"How many devices are offline?"* is
 
 ### Scope to one build, platform or column
 
-The test trend, test breakdown, test reliability and release readiness reports can count only the runs that match a value:
+The test trend, test breakdown, test reliability, release readiness and language coverage reports can count only the runs that match a value:
 
 - *"Create a release readiness report for build 412"*
 - *"Show the test trend for iOS only"*
@@ -493,6 +511,7 @@ You do not need tool names to ask for a report. They matter when you write instr
 | `test-breakdown` | `create_test_breakdown_report` | `groupBy` (required), `days`, `allDates`, `passRateGoal`, `where`, `exactCase`, `keysAsWritten` |
 | `test-reliability` | `create_test_reliability_report` | `days`, `compare`, `where`, `exactCase`, `keysAsWritten` |
 | `release-readiness` | `create_release_readiness_report` | `days`, `passRateGoal`, `where`, `exactCase`, `keysAsWritten` |
+| `language-coverage` | `create_language_coverage_report` | `days`, `allDates`, `baselineLanguage` (its own tool only), `where`, `exactCase`, `keysAsWritten` |
 | `failure-analysis` | `create_failure_analysis_report` | `days`, `maxRecords`, `background` |
 | `test-inventory` | `create_test_inventory_report` | none |
 | `device-health` | `create_device_health_report` | `days`, `maxRecords`, `background` |

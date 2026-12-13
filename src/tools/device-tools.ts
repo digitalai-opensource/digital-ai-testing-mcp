@@ -18,12 +18,17 @@ import {
   removeDeviceTag,
   removeAllDeviceTags,
   getDeviceCaCertificates,
+  installDeviceCaCertificate,
+  setDeviceUiAutomator,
+  startDeviceCleanup,
 } from '../api/devices.js';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { basename } from 'node:path';
 import { listVirtualDeviceTemplates } from '../api/virtual-devices.js';
 import { isEmulatorQuery } from '../utils/device-query.js';
 import { checkDestructiveGuard } from '../utils/destructive-guard.js';
-import { validateOutputPath } from '../utils/path-guard.js';
-import { serverFsDownloadNotice, serverFsOutputParam, commandGeneratorNotice, localPlatformParamNotice } from '../utils/locality.js';
+import { validateOutputPath, validateInputPath } from '../utils/path-guard.js';
+import { serverFsDownloadNotice, serverFsOutputParam, serverFsInputParam, commandGeneratorNotice, localPlatformParamNotice } from '../utils/locality.js';
 import { buildDownloadCommand } from '../utils/download-command.js';
 import { applyMaxResults, appendTruncationNotice, withPaging } from '../utils/pagination.js';
 import { formatDeviceList, formatDeviceHealthSummary } from '../utils/response-formatter.js';
@@ -37,7 +42,7 @@ import { getCurrentAndFutureReservations } from '../api/reservations.js';
 import { getActiveSessions } from '../api/sessions.js';
 
 export { DO_NOT_USE_RE, isDoNotUse } from '../utils/do-not-use.js';
-import { isDoNotUse } from '../utils/do-not-use.js';
+import { skipReason } from '../utils/do-not-use.js';
 
 // Region affinity by cloud hostname — used as the preferRegions default so callers
 // get server-proximate devices without passing the param explicitly.
@@ -68,6 +73,51 @@ const MODE_MAP: Record<string, 0 | 1 | 2 | 3> = {
   automation: 2,
   debug: 3,
 };
+
+const MAX_CERT_BYTES = 64 * 1024;
+
+/**
+ * The certificate for device_maintenance install_ca_certificate: from a file (PEM or DER) or PEM text. Refuses anything
+ * holding a private key (it would be sent to the cloud) and anything that is not a certificate.
+ */
+export function readCertificate(path: string | undefined, pem: string | undefined): { fileName: string; content: Buffer } | { error: string } {
+  if (!path === !pem) return { error: 'install_ca_certificate needs exactly one of certificatePath or certificatePem.' };
+  let content: Buffer;
+  let fileName = 'ca-certificate.crt';
+  if (path) {
+    const bad = validateInputPath(path);
+    if (bad) return { error: bad };
+    if (!existsSync(path)) return { error: `No file at "${path}".` };
+    if (statSync(path).size > MAX_CERT_BYTES) return { error: `"${path}" is larger than ${MAX_CERT_BYTES / 1024} KB; a CA certificate is a few KB.` };
+    content = readFileSync(path);
+    fileName = basename(path);
+  } else {
+    content = Buffer.from(pem!.trim() + '\n', 'utf8');
+  }
+  const text = content.toString('latin1');
+  if (/PRIVATE KEY-----/.test(text)) return { error: 'The file holds a PRIVATE KEY. Only the certificate goes to the device: export the certificate alone (-----BEGIN CERTIFICATE----- … -----END CERTIFICATE-----).' };
+  const isPem = /-----BEGIN CERTIFICATE-----[\s\S]+-----END CERTIFICATE-----/.test(text);
+  const isDer = !isPem && content.length > 64 && content[0] === 0x30 && (content[1] & 0x80) !== 0;
+  if (!isPem && !isDer) return { error: 'This is not a certificate: expected PEM (-----BEGIN CERTIFICATE-----) or DER.' };
+  if (!/\.(crt|cer|pem|der)$/i.test(fileName)) fileName += '.crt';
+  return { fileName, content };
+}
+
+/** Polls the device status after a cleanup starts: every change, plus the last reading. */
+async function watchStatus(id: string, first: string): Promise<Array<{ status: string; atSeconds: number }>> {
+  const windowMs = Number(process.env.DEVICE_CLEANUP_WATCH_MS ?? 30000);
+  const everyMs = Math.max(50, Math.min(3000, windowMs / 10));
+  const t0 = Date.now();
+  const seen = [{ status: first, atSeconds: 0 }];
+  while (Date.now() - t0 < windowMs) {
+    await new Promise((r) => setTimeout(r, everyMs));
+    const s = (await getDevice(id).catch(() => null))?.displayStatus;
+    if (s && s !== seen.at(-1)!.status) seen.push({ status: s, atSeconds: Math.round((Date.now() - t0) / 1000) });
+    // Back to where it started after a cleanup status: done.
+    if (seen.length > 2 && s === first) break;
+  }
+  return seen;
+}
 
 export function registerDeviceTools(server: McpServer): void {
   server.tool(
@@ -668,6 +718,108 @@ export function registerDeviceTools(server: McpServer): void {
   );
 
   server.tool(
+    'device_maintenance',
+    'Cloud Admin changes to one device, each previewed until confirmChange: true. Accepts numeric device ID, serial number, UDID, or device name. Actions: ' +
+    '"install_ca_certificate" (Android) installs a CA certificate (a proxy or TLS-test CA) from certificatePath or certificatePem; ' +
+    'the platform cannot remove one certificate on its own, only every user-installed certificate on the device. ' +
+    '"disable_uiautomator" (Android) takes UIAutomator away from the platform so a tool outside it (adb uiautomator dump over remote debug, Espresso) can use it; ' +
+    'every automation session on the device fails to start until "enable_uiautomator" (no confirmation needed) gives it back. ' +
+    '"start_cleanup" runs the platform\'s device cleanup now and watches the status for ~30 s: on a device with whitelist cleanup on it removes the apps ' +
+    'not on the whitelist. A project\'s own cleanup options (media folders, logs, language …; get_project_admin_settings) run when a session of that project ends.',
+    {
+      deviceId: z.string().describe('Numeric device ID, serial number, UDID, or device name.'),
+      action: z.enum(['install_ca_certificate', 'disable_uiautomator', 'enable_uiautomator', 'start_cleanup']),
+      certificatePath: z.string().optional().describe(`install_ca_certificate: a .crt / .cer / .pem certificate file (PEM or DER). ${serverFsInputParam()} When the file is not on this machine, pass certificatePem instead.`),
+      certificatePem: z.string().optional().describe('install_ca_certificate: the certificate itself as PEM text, instead of certificatePath.'),
+      confirmChange: z.boolean().optional().describe('true to make the change. Without it the tool only describes what would change.'),
+    },
+    async ({ deviceId, action, certificatePath, certificatePem, confirmChange }) => {
+      try {
+        const resolved = await resolveDevice(deviceId);
+        const device = await getDevice(resolved.id);
+        const label = `${device.deviceName ?? formatResolvedDevice(resolved, deviceId)} (ID ${resolved.id})`;
+        const user = device.currentUser && !/^(none|null|-)$/i.test(device.currentUser) ? device.currentUser : '';
+        const state = `Status now: ${device.displayStatus}${user ? `, used by ${user}` : ''}.`;
+        const preview = (what: string) => ({
+          content: [{ type: 'text' as const, text: `⚠️  Safety guard triggered. No change was made.\n\n${what}\n\n${state}\n\nCall again with confirmChange: true to go ahead.` }],
+        });
+        const notAndroid = device.deviceOs !== 'Android'
+          ? { content: [{ type: 'text' as const, text: `Error: ${action} works on Android devices only; ${label} is ${device.deviceOs}.` }], isError: true }
+          : null;
+
+        if (action === 'install_ca_certificate') {
+          if (notAndroid) return notAndroid;
+          const cert = readCertificate(certificatePath, certificatePem);
+          if ('error' in cert) return { content: [{ type: 'text', text: `Error: ${cert.error}` }], isError: true };
+          if (confirmChange !== true) {
+            return preview(
+              `Install the CA certificate "${cert.fileName}" on ${label}. It is a shared device: every app of every later user trusts this CA ` +
+              'until it is removed, and some apps (banking, security SDKs) change behaviour when a user-installed CA is present. ' +
+              'The platform cannot remove this one certificate later; its only removal takes away EVERY user-installed certificate on the device.'
+            );
+          }
+          const before = await getDeviceCaCertificates(resolved.id).catch(() => null);
+          await installDeviceCaCertificate(resolved.id, cert.fileName, cert.content);
+          const after = await getDeviceCaCertificates(resolved.id).catch(() => null);
+          const added = before && after ? [...new Set(after.filter((c) => !before.includes(c)))] : null;
+          const lines = [`✅ CA certificate "${cert.fileName}" installed on ${label}.`];
+          if (added) lines.push(added.length > 0 ? `New on the device: ${added.join('; ')}.` : 'The device list of CA certificates shows nothing new (it was there already, or the list has not updated yet).');
+          lines.push('It stays until removed. Removing it removes every user-installed certificate on the device: ask a Cloud Admin to do that in the platform when the test is done.');
+          return { content: [{ type: 'text', text: lines.join('\n') }] };
+        }
+
+        if (action === 'disable_uiautomator') {
+          if (notAndroid) return notAndroid;
+          if (confirmChange !== true) {
+            return preview(
+              `Take UIAutomator away from the platform on ${label}. Until it is given back, every automation session on this device ` +
+              '(yours and other users\') fails to start with "Could not setup device control". Give it back with action "enable_uiautomator" as soon as the outside tool is done.'
+            );
+          }
+          await setDeviceUiAutomator(resolved.id, false);
+          return {
+            content: [{
+              type: 'text',
+              text: `✅ UIAutomator is now free for tools outside the platform on ${label}. Automation sessions on this device fail until you call ` +
+                `device_maintenance with action "enable_uiautomator" and deviceId "${resolved.id}". Do that as soon as you are done, also if the outside tool fails.`,
+            }],
+          };
+        }
+
+        if (action === 'enable_uiautomator') {
+          if (notAndroid) return notAndroid;
+          await setDeviceUiAutomator(resolved.id, true);
+          return { content: [{ type: 'text', text: `✅ UIAutomator is back with the platform on ${label}; automation sessions can start again.` }] };
+        }
+
+        // start_cleanup
+        if (!device.udid) return { content: [{ type: 'text', text: `Error: ${label} has no UDID on record, and the cleanup is started by UDID.` }], isError: true };
+        if (confirmChange !== true) {
+          return preview(
+            `Run the platform's device cleanup on ${label} now. The device is unavailable while it runs (about 10-15 s)` +
+            (device.whitelistCleanup ? ', and it removes every app that is not on the whitelist (whitelist cleanup is on for this device).' : '. Whitelist cleanup is off for this device, so installed apps stay.')
+          );
+        }
+        await startDeviceCleanup(device.udid);
+        const seen = await watchStatus(resolved.id, device.displayStatus);
+        const sawCleanup = seen.some((s) => /clean/i.test(s.status));
+        const end = seen.at(-1)!;
+        return {
+          content: [{
+            type: 'text',
+            text: `✅ Device cleanup started on ${label}.\nStatus: ${seen.map((s) => `${s.status} (${s.atSeconds} s)`).join(' → ')}.\n` +
+              (sawCleanup
+                ? (/clean/i.test(end.status) ? 'The cleanup is still running; check the device status again in a minute.' : 'The cleanup ran and the device is back.')
+                : 'No "Cleanup" status was seen in the watch window: the cleanup may have been too short to see, or the cleanup settings may leave nothing to do.'),
+          }],
+        };
+      } catch (e) {
+        return { content: [{ type: 'text', text: `Error: ${(e as Error).message}` }], isError: true };
+      }
+    }
+  );
+
+  server.tool(
     'get_device_health_summary',
     'Shows a health overview of all devices: counts by status, breakdown by OS, per-agent device counts, and any devices that have been offline unusually long.',
     {
@@ -793,7 +945,7 @@ export function registerDeviceTools(server: McpServer): void {
       includeDoNotUse: z
         .boolean()
         .optional()
-        .describe('Devices whose tags or name mark them do-not-use ("DoNotTake", "DONTTAKE", "Do Not Use", "Reserved"…) are skipped by default — another team has set them aside. They are returned only when no other device matches (with a warning), or always when this is true.'),
+        .describe('Devices whose tags or name mark them do-not-use ("DoNotTake", "DONTTAKE", "Do Not Use", "Reserved"…) are skipped by default — another team has set them aside. So are devices whose name starts with "acknowledged" (flagged by the lab\'s monitor as possibly faulty). They are returned only when no other device matches (with a warning), or always when this is true.'),
       outputFormat: outputFormatParam,
     },
     async ({ os, osVersion, manufacturer, model, tags, category, preferRegions, requireAudioLine, includeDoNotUse, applicationId, outputFormat }) => {
@@ -836,11 +988,14 @@ export function registerDeviceTools(server: McpServer): void {
         const allAvailable = filtered.filter(
           (d) => d.displayStatus.toLowerCase() === 'available'
         );
-        const usable = includeDoNotUse ? allAvailable : allAvailable.filter((d) => !isDoNotUse(d));
-        const skippedDoNotUse = allAvailable.length - usable.length;
-        // Fall back to set-aside devices only when nothing else is free — and say so.
+        const usable = includeDoNotUse ? allAvailable : allAvailable.filter((d) => !skipReason(d));
+        const skippedLabFlagged = includeDoNotUse ? 0 : allAvailable.filter((d) => skipReason(d) === 'lab-flagged').length;
+        const skippedDoNotUse = allAvailable.length - usable.length - skippedLabFlagged;
+        // Fall back to skipped devices only when nothing else is free — and say so. A device the lab monitor flagged
+        // comes after one another team set aside: the first is likely to fail, the second only needs its owner's OK.
         const onlyDoNotUseLeft = usable.length === 0 && allAvailable.length > 0;
-        const available = onlyDoNotUseLeft ? allAvailable : usable;
+        const setAsideOnly = allAvailable.filter((d) => skipReason(d) !== 'lab-flagged');
+        const available = onlyDoNotUseLeft ? (setAsideOnly.length > 0 ? setAsideOnly : allAvailable) : usable;
 
         if (available.length > 0) {
           // Apply region preference: pick first available device in the highest-priority region.
@@ -859,6 +1014,12 @@ export function registerDeviceTools(server: McpServer): void {
             }
           }
 
+          const pickedReason = onlyDoNotUseLeft ? skipReason(d) : undefined;
+          const fallbackWarning = pickedReason === 'lab-flagged'
+            ? `Only skipped devices are free — this one's name starts with "acknowledged": the lab's monitor flagged it as possibly faulty. A failure on it may be the device's, not the app's.`
+            : pickedReason === 'do-not-use'
+              ? 'Only devices marked do-not-use (tag or name) are free — this one was set aside by another team. Confirm with its owner before using it.'
+              : undefined;
           // iPhones carry their serial in iosUdid (udid can be empty there), as debug-tools and the health tools read it.
           const serial = /ios/i.test(d.deviceOs ?? '') ? (d.iosUdid || d.udid) : d.udid;
           const structured = {
@@ -882,7 +1043,9 @@ export function registerDeviceTools(server: McpServer): void {
             alternativesAvailable: available.length - 1,
             ...(minOsNote ? { minOsNote } : {}),
             ...(skippedDoNotUse > 0 && !onlyDoNotUseLeft ? { skippedDoNotUse } : {}),
-            ...(onlyDoNotUseLeft ? { doNotUseWarning: 'Only devices marked do-not-use (tag or name) are free — this one was set aside by another team. Confirm with its owner before using it.' } : {}),
+            ...(skippedLabFlagged > 0 && !onlyDoNotUseLeft ? { skippedLabFlagged } : {}),
+            ...(fallbackWarning ? { doNotUseWarning: fallbackWarning } : {}),
+            ...(pickedReason === 'lab-flagged' ? { labFlagged: true } : {}),
             regionPreferenceApplied,
             preferredRegionUsed,
             preferRegionsDefaulted: regionsDefaulted,
@@ -907,7 +1070,8 @@ export function registerDeviceTools(server: McpServer): void {
             requireAudioLine ? `\n${TELEPHONY_REFERENCE}` : '',
             minOsNote ?? '',
             skippedDoNotUse > 0 && !onlyDoNotUseLeft ? `${skippedDoNotUse} available device(s) marked do-not-use (tag or name) were skipped — pass includeDoNotUse: true to consider them.` : '',
-            onlyDoNotUseLeft ? '⚠️  Only devices marked do-not-use (tag or name) are free — this one was set aside by another team. Confirm with its owner before using it.' : '',
+            skippedLabFlagged > 0 && !onlyDoNotUseLeft ? `${skippedLabFlagged} available device(s) whose name starts with "acknowledged" (flagged by the lab's monitor as possibly faulty) were skipped — pass includeDoNotUse: true to consider them.` : '',
+            fallbackWarning ? `⚠️  ${fallbackWarning}` : '',
             regionNote,
           ].filter(Boolean).join('\n');
           return respond(outputFormat, structured, humanText);

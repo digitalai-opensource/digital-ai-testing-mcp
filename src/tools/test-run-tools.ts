@@ -251,7 +251,7 @@ export function registerTestRunTools(server: McpServer): void {
     'Requires confirmDeletion: true. Cancelling a finished run is harmless.',
     {
       testRunId: z.string().describe('The Test Run Id to cancel.'),
-      confirmDeletion: z.boolean().optional().describe('Must be true to cancel. Omit to preview.'),
+      confirmDeletion: z.boolean().optional().describe('Must be true to cancel. Omit to get the confirmation prompt (it reads nothing about the run; get_test_run_status shows its state).'),
       outputFormat: outputFormatParam,
     },
     async ({ testRunId, confirmDeletion, outputFormat }) => {

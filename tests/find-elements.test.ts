@@ -219,7 +219,7 @@ describe('element tools on a scripted phone', () => {
     assert.deepEqual(finds, ['id=login.username', "xpath=//*[@resource-id='login.username']"]);
     assert.match(r.text, /Found by @resource-id/);
     assert.match(r.text, /xpath \/\/\*\[@resource-id='login\.username'\]/);
-    assert.match(r.text, /new UiSelector\(\)\.resourceId\("login\.username"\)/);
+    assert.match(r.text, /-android uiautomator is deprecated upstream/);
     assert.match(r.text, /el-user/);
   });
 

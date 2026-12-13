@@ -32,8 +32,10 @@ export interface LoosePlan<F extends ReporterFilter> {
 }
 
 /** A plan for the equality filters that can ignore case, or null when the request has none. */
-export function loosePlan<F extends ReporterFilter>(groupBy: string[] | undefined, filter: F[] | undefined): LoosePlan<F> | null {
-  const loose = (filter ?? []).filter((f) => (f.operator ?? '=') === '=' && hasLetters(f.value) && !EXACT_ONLY.has(f.property));
+export function loosePlan<F extends ReporterFilter>(groupBy: string[] | undefined, filter: F[] | undefined,
+  /** Only these properties are loosened; the rest are sent as written. */ only?: (property: string) => boolean): LoosePlan<F> | null {
+  const loose = (filter ?? []).filter((f) => (f.operator ?? '=') === '=' && hasLetters(f.value) && !EXACT_ONLY.has(f.property)
+    && (!only || only(f.property)));
   if (!loose.length) return null;
   const asked = groupBy ?? [];
   const added = [...new Set(loose.map((f) => f.property))].filter((k) => !asked.includes(k));
