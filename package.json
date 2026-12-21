@@ -152,6 +152,6 @@
     "minimatch": "^11.0.6"
   },
   "optionalDependencies": {
-    "@napi-rs/keyring": "2.1.2"
+    "@napi-rs/keyring": "2.1.3"
   }
 }
